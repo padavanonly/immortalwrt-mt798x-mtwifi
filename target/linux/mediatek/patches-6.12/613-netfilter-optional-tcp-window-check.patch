@@ -1,0 +1,90 @@
+Subject: [PATCH] netfilter: make TCP conntrack window checks optional
+
+Adapt MTK OpenWrt feeds 25.12 patch 613 (Bo-Cun Chen, 1c17168e7f00).
+Keep the MTK default but use a single per-netns sysctl for both the
+window check and zero-window timeout selection.
+
+--- a/include/net/netns/conntrack.h
++++ b/include/net/netns/conntrack.h
+@@ -27,6 +27,7 @@
+ 	unsigned int timeouts[TCP_CONNTRACK_TIMEOUT_MAX];
+ 	u8 tcp_loose;
+ 	u8 tcp_be_liberal;
++	u8 tcp_no_window_check;
+ 	u8 tcp_max_retrans;
+ 	u8 tcp_ignore_invalid_rst;
+ #if IS_ENABLED(CONFIG_NF_FLOW_TABLE)
+--- a/net/netfilter/nf_conntrack_proto_tcp.c
++++ b/net/netfilter/nf_conntrack_proto_tcp.c
+@@ -1010,6 +1010,7 @@
+ 	struct nf_tcp_invalid_log log = {};
+ 	unsigned int index, *timeouts;
+ 	bool lowered_timeout = false;
++	bool no_window_check;
+ 	enum nf_ct_tcp_action res;
+ 	enum ip_conntrack_dir dir;
+ 	const struct tcphdr *th;
+@@ -1291,8 +1292,11 @@
+ 		break;
+ 	}
+ 
+-	res = tcp_in_window(ct, dir, index,
+-			    skb, dataoff, th, &log);
++	no_window_check = READ_ONCE(tn->tcp_no_window_check);
++	if (no_window_check)
++		res = NFCT_TCP_ACCEPT;
++	else
++		res = tcp_in_window(ct, dir, index, skb, dataoff, th, &log);
+ 	switch (res) {
+ 	case NFCT_TCP_IGNORE:
+ 		spin_unlock_bh(&ct->lock);
+@@ -1333,7 +1337,7 @@
+ 		 IP_CT_TCP_FLAG_DATA_UNACKNOWLEDGED &&
+ 		 timeouts[new_state] > timeouts[TCP_CONNTRACK_UNACK])
+ 		timeout = timeouts[TCP_CONNTRACK_UNACK];
+-	else if (ct->proto.tcp.last_win == 0 &&
++	else if (!no_window_check && ct->proto.tcp.last_win == 0 &&
+ 		 timeouts[new_state] > timeouts[TCP_CONNTRACK_RETRANS])
+ 		timeout = timeouts[TCP_CONNTRACK_RETRANS];
+ 	else
+@@ -1644,6 +1648,7 @@
+ 	 * If it's non-zero, we mark only out of window RST segments as INVALID.
+ 	 */
+ 	tn->tcp_be_liberal = 0;
++	tn->tcp_no_window_check = 1;
+ 
+ 	/* If it's non-zero, we turn off RST sequence number check */
+ 	tn->tcp_ignore_invalid_rst = 0;
+--- a/net/netfilter/nf_conntrack_standalone.c
++++ b/net/netfilter/nf_conntrack_standalone.c
+@@ -648,6 +648,7 @@
+ #endif
+ 	NF_SYSCTL_CT_PROTO_TCP_LOOSE,
+ 	NF_SYSCTL_CT_PROTO_TCP_LIBERAL,
++	NF_SYSCTL_CT_PROTO_TCP_NO_WINDOW_CHECK,
+ 	NF_SYSCTL_CT_PROTO_TCP_IGNORE_INVALID_RST,
+ 	NF_SYSCTL_CT_PROTO_TCP_MAX_RETRANS,
+ 	NF_SYSCTL_CT_PROTO_TIMEOUT_UDP,
+@@ -862,6 +863,14 @@
+ 		.proc_handler	= proc_dou8vec_minmax,
+ 		.extra1 	= SYSCTL_ZERO,
+ 		.extra2 	= SYSCTL_ONE,
++	},
++	[NF_SYSCTL_CT_PROTO_TCP_NO_WINDOW_CHECK] = {
++		.procname	= "nf_conntrack_tcp_no_window_check",
++		.maxlen		= sizeof(u8),
++		.mode		= 0644,
++		.proc_handler	= proc_dou8vec_minmax,
++		.extra1		= SYSCTL_ZERO,
++		.extra2		= SYSCTL_ONE,
+ 	},
+ 	[NF_SYSCTL_CT_PROTO_TCP_IGNORE_INVALID_RST] = {
+ 		.procname	= "nf_conntrack_tcp_ignore_invalid_rst",
+@@ -1064,6 +1073,7 @@
+ 
+ 	XASSIGN(LOOSE, &tn->tcp_loose);
+ 	XASSIGN(LIBERAL, &tn->tcp_be_liberal);
++	XASSIGN(NO_WINDOW_CHECK, &tn->tcp_no_window_check);
+ 	XASSIGN(MAX_RETRANS, &tn->tcp_max_retrans);
+ 	XASSIGN(IGNORE_INVALID_RST, &tn->tcp_ignore_invalid_rst);
+ #undef XASSIGN
