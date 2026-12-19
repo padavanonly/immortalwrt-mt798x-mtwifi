@@ -1,0 +1,202 @@
+--- a/warp.h
++++ b/warp.h
+@@ -43,6 +43,7 @@
+ 
+ #define MAX_MAP_TABLE_SIZE 32
+ struct warp_entry {
++	enum { WARP_DOWN, WARP_RINGS, WARP_TX_ACTIVE } tx_state;
+ 	u8 idx;
+ 	u8 slot_id;
+ 	struct wifi_entry wifi;
+--- a/warp_wifi.c
++++ b/warp_wifi.c
+@@ -24,7 +24,18 @@
+ #include "warp_wifi.h"
+ #include "warp_utility.h"
+ 
+-/*Gloable function*/
++#ifdef CONFIG_NET_MEDIATEK_PPE_WARP
++#include <linux/mtk_ppe_wifi.h>
++
++void wifi_rx_tuple_add(struct wifi_entry *wifi, u8 idx, u8 *rx_info)
++{
++	struct wlan_rx_info info = {};
++
++	wifi->ops->rxinfo_wrapper(rx_info, &info);
++	if (info.pkt)
++		mtk_warp_rx_save((struct sk_buff *)info.pkt, info.ppe_entry, info.csrn);
++}
++#else
+ #if defined(CONFIG_HW_NAT) || defined(CONFIG_RA_NAT_HW) || defined(CONFIG_NET_MEDIATEK_HNAT) || defined(CONFIG_NET_MEDIATEK_HNAT_MODULE)
+ #ifdef CONFIG_WARP_DBG_SUPPORT
+ /*
+@@ -182,6 +193,7 @@
+ /*
+ *
+ */
++#endif /* CONFIG_NET_MEDIATEK_PPE_WARP */
+ bool
+ wifi_hw_tx_allow(struct wifi_entry *wifi, unsigned char *tx_info)
+ {
+--- a/warp_main.c
++++ b/warp_main.c
+@@ -456,7 +456,7 @@
+ /*
+ *
+ */
+-static int
++static void
+ warp_remove(struct platform_device *pdev)
+ {
+ 	struct warp_entry *warp;
+@@ -469,9 +469,10 @@
+ 	if (warp == NULL) {
+ 		warp_dbg(WARP_DBG_ERR, "%s(): remove faild since can't find warp entry!\n",
+ 			 __func__);
+-		return -1;
+-	}
+-
++		return;
++	}
++
++	WRITE_ONCE(warp->tx_state, WARP_DOWN);
+ 	wed = &warp->wed;
+ 	wdma = &warp->wdma;
+ 	wifi = &warp->wifi;
+@@ -501,8 +502,6 @@
+ 	warp_entry_release_pdev(warp);
+ 	/* unregister warp msg */
+ 	warp_msg_deinit(warp->idx);
+-
+-	return 0;
+ }
+ 
+ /*
+@@ -914,6 +913,17 @@
+ }
+ EXPORT_SYMBOL(warp_get_wed_idx);
+ 
++u8 warp_get_tx_wed_idx(void *priv_data)
++{
++	struct warp_entry *warp = warp_entry_get_by_privdata(priv_data);
++
++	if (!warp || !READ_ONCE(warp->cfg.hw_tx_en) ||
++	    smp_load_acquire(&warp->tx_state) != WARP_TX_ACTIVE)
++		return 0xff;
++	return warp->idx;
++}
++EXPORT_SYMBOL(warp_get_tx_wed_idx);
++
+ /*
+ * use for wifi client read/write CR mapping to wed cr:
+ * wifi driver-> wed cr -> wed hw -> wifi hw cr
+@@ -1075,7 +1085,7 @@
+ 	struct warp_bus *bus = warp_bus_get();
+ 
+ 	if (check_and_update_warp(&warp, &wed, &wdma, &wifi, priv_data) == false)
+-		goto end;
++		return -ENODEV;
+ 
+ #ifdef WED_INTER_AGENT_SUPPORT
+ 	warp_dbg(WARP_DBG_INF, "%s(): wed:%p, wdma:%p, wifi:%p\n", __func__, wed, wdma,
+@@ -1120,7 +1130,7 @@
+ #ifdef WED_PAO_SUPPORT
+ 	warp_pao_init_hw(wed);
+ #endif
+-end:
++	smp_store_release(&warp->tx_state, WARP_RINGS);
+ 	return 0;
+ }
+ EXPORT_SYMBOL(warp_ring_init);
+@@ -1146,6 +1156,7 @@
+ 		warp_atc_set_hw(wifi, bus, warp->idx, false);
+ 	}
+ 
++	WRITE_ONCE(warp->tx_state, WARP_DOWN);
+ 	warp_decrease_ref();
+ 	/*flush all hw path*/
+ 	wifi_tx_tuple_reset(wifi);
+@@ -1183,7 +1194,7 @@
+ 	if (wifi_hw_tx_allow(&warp->wifi, tx_info) == false)
+ 		return 0;
+ 
+-#ifdef WED_HW_TX_SUPPORT
++#if defined(WED_HW_TX_SUPPORT) && !defined(CONFIG_NET_MEDIATEK_PPE_WARP)
+ 	{
+ 		u32 wdma_rx_port = warp->wdma.wdma_rx_port;
+ 
+@@ -1264,7 +1275,11 @@
+ 		return;
+ 
+ 	warp_dbg(WARP_DBG_LOU, "%s(): Set DMA =%d\n", __func__, dma_cfg);
++	if (dma_cfg != WARP_DMA_TX && dma_cfg != WARP_DMA_TXRX)
++		cmpxchg(&warp->tx_state, WARP_TX_ACTIVE, WARP_RINGS);
+ 	warp_dma_ctrl_hw(&warp->wed, dma_cfg);
++	if (dma_cfg == WARP_DMA_TX || dma_cfg == WARP_DMA_TXRX)
++		cmpxchg(&warp->tx_state, WARP_RINGS, WARP_TX_ACTIVE);
+ #endif
+ }
+ EXPORT_SYMBOL(warp_dma_handler);
+@@ -1304,6 +1319,7 @@
+ 
+ 	switch (ser_status) {
+ 	case WIFI_ERR_RECOV_STOP_IDLE: {
++		cmpxchg(&warp->tx_state, WARP_TX_ACTIVE, WARP_RINGS);
+ 		if (warp->cfg.atc_en) {
+ 			wifi_chip_atc_set(wifi, false);
+ 			warp_atc_set_hw(wifi, bus, warp->idx, false);
+@@ -1321,6 +1337,7 @@
+ 		break;
+ 
+ 	case WIFI_ERR_RECOV_STOP_PDMA0: {
++		cmpxchg(&warp->tx_state, WARP_TX_ACTIVE, WARP_RINGS);
+ 		/*flush all hw path*/
+ 		wifi_tx_tuple_reset(wifi);
+ 		wed_tx_ring_reset(wed);
+--- a/warp_wifi.h
++++ b/warp_wifi.h
+@@ -15,9 +15,12 @@
+ */
+ #ifndef _WARP_WIFI_H_
+ #define _WARP_WIFI_H_
++u8 warp_get_tx_wed_idx(void *priv_data);
++#ifndef CONFIG_NET_MEDIATEK_PPE_WARP
+ #include <net/ra_nat.h>
+ 
+ extern int (*ra_sw_nat_hook_tx)(struct sk_buff *skb, int gmac_no);
++#endif
+ 
+ /*TX hook structure*/
+ struct wlan_tx_info {
+--- a/wed.c
++++ b/wed.c
+@@ -908,7 +908,7 @@
+ 
+ 	case WED_PROC_TX_DYNAMIC_FREE: {
+ 		if(IS_WED_HW_CAP(wed, WED_HW_CAP_DYN_TXBM))
+-			buf_free_task((unsigned long)wed);
++			buf_free_task(wed);
+ 		else
+ 			warp_dbg(WARP_DBG_ERR, "DYBM is not enabled!\n");
+ 	}
+--- a/mcu/warp_ccif.c
++++ b/mcu/warp_ccif.c
+@@ -150,7 +150,7 @@
+ 		disable_irq(ccif->irq);
+ 		free_irq(ccif->irq, bus);
+ 		if (ccif->base_addr)
+-			iounmap(ccif->base_addr);
++			iounmap((void __iomem *)ccif->base_addr);
+ 		warp_os_free_mem(ccif);
+ 	}
+ 
+--- a/warp_bm_v2.c
++++ b/warp_bm_v2.c
+@@ -4,6 +4,7 @@
+ #include "wdma.h"
+ #include <linux/version.h>
+ #include <linux/pci.h>
++#include <linux/vmalloc.h>
+ 
+ #define DYBM_RX_EXT_POLLING_CNT	(0)//(50) /*50 times of polling approximately cost 5us */
+ #define TX_BM_HTH_DELAY_INT_INTERVAL	2000	/* 2 seconds */

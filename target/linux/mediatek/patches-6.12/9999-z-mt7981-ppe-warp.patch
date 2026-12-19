@@ -1,0 +1,150 @@
+--- a/drivers/net/ethernet/mediatek/Kconfig
++++ b/drivers/net/ethernet/mediatek/Kconfig
+@@ -10,6 +10,10 @@
+ config NET_MEDIATEK_SOC_WED
+ 	depends on ARCH_MEDIATEK || COMPILE_TEST
+ 	bool "MediaTek Wireless Ethernet Dispatch support"
++
++config NET_MEDIATEK_PPE_WARP
++	bool "MediaTek PPE with vendor WARP"
++	depends on NET_MEDIATEK_SOC && !NET_MEDIATEK_SOC_WED
+ 
+ config NET_MEDIATEK_SOC
+ 	tristate "MediaTek SoC Gigabit Ethernet support"
+--- /dev/null
++++ b/include/linux/mtk_ppe_wifi.h
+@@ -0,0 +1,31 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _LINUX_MTK_PPE_WIFI_H
++#define _LINUX_MTK_PPE_WIFI_H
++
++#include <linux/skbuff.h>
++
++#define MTK_WARP_RX_MAGIC 0x78
++
++struct mtk_warp_rx_meta {
++	u16 entry;
++	u8 reason;
++	u8 magic;
++};
++
++/* Only the RX descriptor owner may write the reserved headroom. */
++static inline bool mtk_warp_rx_writable(struct sk_buff *skb)
++{
++	return skb_headroom(skb) >= sizeof(struct mtk_warp_rx_meta) &&
++	       !skb_shared(skb) && !skb_cloned(skb);
++}
++
++static inline void mtk_warp_rx_save(struct sk_buff *skb, u16 entry, u8 reason)
++{
++	struct mtk_warp_rx_meta meta = { entry, reason, MTK_WARP_RX_MAGIC };
++
++	if (mtk_warp_rx_writable(skb))
++		memcpy(skb->head, &meta, sizeof(meta));
++}
++
++void mtk_ppe_wifi_rx_check(struct sk_buff *skb);
++#endif
+--- a/drivers/net/ethernet/mediatek/mtk_ppe_offload.c
++++ b/drivers/net/ethernet/mediatek/mtk_ppe_offload.c
+@@ -111,7 +111,8 @@
+ 
+ 	ctx.dev = dev;
+ 
+-	if (!IS_ENABLED(CONFIG_NET_MEDIATEK_SOC_WED))
++	if (!IS_ENABLED(CONFIG_NET_MEDIATEK_SOC_WED) &&
++	    !IS_ENABLED(CONFIG_NET_MEDIATEK_PPE_WARP))
+ 		return -1;
+ 
+ 	if (!dev->netdev_ops->ndo_fill_forward_path)
+@@ -365,7 +366,9 @@
+ 		} else {
+ 			pse_port = 3;
+ 		}
+-		*wed_index = info.wdma_idx;
++		/* WARP owns DMA independently of native WED flow references. */
++		if (!IS_ENABLED(CONFIG_NET_MEDIATEK_PPE_WARP))
++			*wed_index = info.wdma_idx;
+ 		goto out;
+ 	}
+ 
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -39,6 +39,43 @@
+ #include "mtk_eth_soc.h"
+ #include "mtk_eth_dbg.h"
+ #include "mtk_wed.h"
++
++#ifdef CONFIG_NET_MEDIATEK_PPE_WARP
++#include <linux/mtk_ppe_wifi.h>
++
++static struct mtk_ppe __rcu *wifi_ppe0;
++
++static void mtk_wifi_ppe_set(struct mtk_ppe *ppe)
++{
++	rcu_assign_pointer(wifi_ppe0, ppe);
++	if (!ppe)
++		synchronize_rcu();
++}
++
++void mtk_ppe_wifi_rx_check(struct sk_buff *skb)
++{
++	struct mtk_warp_rx_meta meta;
++	struct mtk_ppe *ppe;
++
++	if (!skb->dev || !skb_mac_header_was_set(skb) ||
++	    skb_mac_header(skb) < skb->head + sizeof(meta) ||
++	    skb_mac_header(skb) + ETH_HLEN > skb->data)
++		return;
++
++	memcpy(&meta, skb->head, sizeof(meta));
++	if (meta.magic != MTK_WARP_RX_MAGIC ||
++	    meta.reason != MTK_PPE_CPU_REASON_HIT_UNBIND_RATE_REACHED)
++		return;
++
++	rcu_read_lock();
++	ppe = rcu_dereference(wifi_ppe0);
++	mtk_ppe_check_skb(ppe, skb, meta.entry);
++	rcu_read_unlock();
++}
++EXPORT_SYMBOL_GPL(mtk_ppe_wifi_rx_check);
++#else
++static inline void mtk_wifi_ppe_set(struct mtk_ppe *ppe) {}
++#endif
+ 
+ static int mtk_msg_level = -1;
+ module_param_named(msg_level, mtk_msg_level, int, 0);
+@@ -6405,6 +6442,7 @@
+ 
+ 	rtnl_lock();
+ 	set_bit(MTK_RESETTING, &eth->state);
++	mtk_wifi_ppe_set(NULL);
+ 
+ 	mtk_hw_dump_all(eth);
+ 
+@@ -6461,6 +6499,7 @@
+ 
+ 	mtk_wed_fe_reset_complete();
+ 	mtk_restore_qdma_cfg(eth);
++	mtk_wifi_ppe_set(eth->ppe[0]);
+ 
+ 	rtnl_unlock();
+ }
+@@ -7940,6 +7979,7 @@
+ 
+ 	mtk_gso_skb_copy_head = mtk_skb_copy_head;
+ 	mtk_ip_frag_skb_copy_head = mtk_skb_copy_head;
++	mtk_wifi_ppe_set(eth->ppe[0]);
+ 
+ 	return 0;
+ 
+@@ -7976,6 +8016,9 @@
+ 	struct mtk_mac *mac;
+ 	int i;
+ 
++	cancel_delayed_work_sync(&eth->reset.monitor_work);
++	cancel_work_sync(&eth->pending_work);
++	mtk_wifi_ppe_set(NULL);
+ 	mtk_gso_skb_copy_head = NULL;
+ 	mtk_ip_frag_skb_copy_head = NULL;
+ 

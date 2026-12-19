@@ -1,0 +1,298 @@
+--- /dev/null
++++ b/mt_wifi/include/warp_tx.h
+@@ -0,0 +1,37 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef MTWIFI_WARP_TX_H
++#define MTWIFI_WARP_TX_H
++#include <warp_wifi.h>
++
++static inline bool client_tx_allowed(struct wifi_dev *wdev)
++{
++	return wdev && wlan_operate_get_frag_thld(wdev) == DEFAULT_FRAG_THLD;
++}
++
++static inline void client_fill_txinfo(struct wifi_dev *wdev, MAC_TABLE_ENTRY *entry,
++				      u8 ring, struct wlan_tx_info *info)
++{
++	info->bssidx = wdev->bss_info_argument.ucBssIndex;
++	info->ringidx = ring;
++
++#if defined(APCLI_SUPPORT) || defined(CONFIG_STA_SUPPORT)
++	if (entry && (IS_ENTRY_PEER_AP(entry))) {
++			info->wcid = entry->wcid;
++	}
++	else
++#endif
++#ifdef MAC_REPEATER_SUPPORT
++	if (entry && IS_ENTRY_REPEATER(entry))
++		info->wcid = entry->wcid;
++	else
++#endif
++#ifdef A4_CONN
++	if (entry && IS_ENTRY_A4(entry))
++		info->wcid = entry->wcid;
++	else
++#endif /* A4_CONN */
++	{
++		info->wcid = 0x3ff;
++	}
++}
++#endif
+--- a/mt_wifi/embedded/plug_in/warp_proxy/warp_proxy.c
++++ b/mt_wifi/embedded/plug_in/warp_proxy/warp_proxy.c
+@@ -3,6 +3,7 @@
+ #include "warp_proxy.h"
+ #include <rtmp_def.h>
+ #include <warp.h>
++#include "warp_tx.h"
+ 
+ #define DRIVER_DESC "Proxy agent between wifi client card & warp "
+ #define proxy_print(fmt, args...) pr_info(fmt, ## args)
+@@ -175,28 +176,7 @@
+ 	struct _TX_BLK *txblk = (struct _TX_BLK *)tx_info;
+ 
+ 	info->pkt = txblk->pPacket;
+-	info->bssidx = txblk->wdev->bss_info_argument.ucBssIndex;
+-	info->ringidx = txblk->dbdc_band;
+-
+-#if defined(APCLI_SUPPORT) || defined(CONFIG_STA_SUPPORT)
+-	if (txblk->pMacEntry && (IS_ENTRY_PEER_AP(txblk->pMacEntry))) {
+-			info->wcid = txblk->pMacEntry->wcid;
+-	}
+-	else
+-#endif
+-#ifdef MAC_REPEATER_SUPPORT
+-	if (txblk->pMacEntry && IS_ENTRY_REPEATER(txblk->pMacEntry))
+-		info->wcid = txblk->pMacEntry->wcid;
+-	else
+-#endif
+-#ifdef A4_CONN
+-	if (txblk->pMacEntry && IS_ENTRY_A4(txblk->pMacEntry))
+-		info->wcid = txblk->pMacEntry->wcid;
+-	else
+-#endif /* A4_CONN */
+-	{
+-		info->wcid = 0x3ff;
+-	}
++	client_fill_txinfo(txblk->wdev, txblk->pMacEntry, txblk->dbdc_band, info);
+ }
+ 
+ /*
+@@ -215,15 +195,8 @@
+ bool client_hw_tx_allow(u8 *tx_info)
+ {
+ 	struct _TX_BLK *txblk = (struct _TX_BLK *)tx_info;
+-	struct wifi_dev *wdev = txblk->wdev;
+-
+-	if (!wdev)
+-		return false;
+-
+-	if (wlan_operate_get_frag_thld(wdev) != DEFAULT_FRAG_THLD)
+-		return false;
+-
+-	return true;
++
++	return client_tx_allowed(txblk->wdev);
+ }
+ 
+ static void
+@@ -675,6 +648,7 @@
+ 
+ 	hw = warp_alloc_client(chip_id, bus_type, wed_idx, slot_id, client_get_hif_dev(ad));
+ 	if (!hw) {
++		client_whnat_en_set(ad, false);
+ 		proxy_print("%s(): chip allocate warp fail!\n", __func__);
+ 		goto err;
+ 	}
+--- a/mt_wifi/os/linux/rt_linux.c
++++ b/mt_wifi/os/linux/rt_linux.c
+@@ -1947,6 +1947,63 @@
+ #endif
+ 
+ 
++#if defined(WHNAT_SUPPORT) && defined(CONFIG_NET_MEDIATEK_PPE_WARP)
++#include "warp_tx.h"
++
++static int mtwifi_fill_forward_path(struct net_device_path_ctx *ctx,
++				    struct net_device_path *path)
++{
++	struct wlan_tx_info tx = {};
++	struct wifi_dev *wdev;
++	u8 idx;
++	RTMP_ADAPTER *ad;
++	MAC_TABLE_ENTRY *entry;
++	bool allowed = false;
++
++	if (!ctx->dev || !netif_running(ctx->dev) ||
++	    !is_valid_ether_addr(ctx->daddr))
++		return -EOPNOTSUPP;
++
++	ad = RTMP_OS_NETDEV_GET_PRIV((void *)ctx->dev);
++	wdev = RTMP_OS_NETDEV_GET_WDEV((void *)ctx->dev);
++	if (!ad || !ad->CommonCfg.whnat_en || !client_tx_allowed(wdev) ||
++	    wdev->wdev_type != WDEV_TYPE_AP)
++		return -EOPNOTSUPP;
++
++	NdisAcquireSpinLock(&ad->MacTabLock);
++	entry = MacTableLookup2(ad, ctx->daddr, wdev);
++	if (entry && IS_ENTRY_CLIENT(entry) && entry->Sst == SST_ASSOC &&
++#ifdef A4_CONN
++	    !IS_ENTRY_A4(entry) &&
++#endif
++	    VALID_UCAST_ENTRY_WCID(ad, entry->wcid) &&
++	    ad->tr_ctl.tr_entry[entry->wcid].PortSecured == WPA_802_1X_PORT_SECURED)
++		allowed = true;
++	NdisReleaseSpinLock(&ad->MacTabLock);
++	if (!allowed)
++		return -ENOENT;
++
++	idx = warp_get_tx_wed_idx(ad);
++	if (idx > 1)
++		return -EOPNOTSUPP;
++
++	/* Ordinary AP clients use hardware lookup. Do not retain entry. */
++	client_fill_txinfo(wdev, NULL, HcGetBandByWdev(wdev), &tx);
++	if (tx.ringidx > 3 || tx.bssidx > 0x3f)
++		return -ERANGE;
++
++	path->type = DEV_PATH_MTK_WDMA;
++	path->dev = ctx->dev;
++	path->mtk_wdma.wdma_idx = idx;
++	path->mtk_wdma.queue = tx.ringidx;
++	path->mtk_wdma.bss = tx.bssidx;
++	path->mtk_wdma.wcid = tx.wcid;
++	path->mtk_wdma.amsdu = 0;
++	ctx->dev = NULL;
++	return 0;
++}
++#endif
++
+ int RtmpOSNetDevAttach(
+ 	IN UCHAR OpMode,
+ 	IN PNET_DEV pNetDev,
+@@ -1965,6 +2022,9 @@
+ 		RTMP_DRIVER_CFG80211_REGISTER(pNetDev);
+ #endif /* RT_CFG80211_SUPPORT */
+ #if (KERNEL_VERSION(2, 6, 31) <= LINUX_VERSION_CODE)
++#if defined(WHNAT_SUPPORT) && defined(CONFIG_NET_MEDIATEK_PPE_WARP)
++		pNetDevOps->ndo_fill_forward_path = mtwifi_fill_forward_path;
++#endif
+ 		pNetDevOps->ndo_open = pDevOpHook->open;
+ 		pNetDevOps->ndo_stop = pDevOpHook->stop;
+ 		pNetDevOps->ndo_start_xmit =
+@@ -2813,7 +2873,7 @@
+ }
+ #endif /*CONFIG_FAST_NAT_SUPPORT*/
+ 
+-#ifdef WHNAT_SUPPORT
++#if defined(WHNAT_SUPPORT) && !defined(CONFIG_NET_MEDIATEK_PPE_WARP)
+ VOID RtmpOsPktNatMagicTagInvalid(PNDIS_PACKET pNetPkt)
+ {
+ 	struct sk_buff *pRxPkt = RTPKT_TO_OSPKT(pNetPkt);
+--- a/mt_wifi/embedded/common/hif_pci.c
++++ b/mt_wifi/embedded/common/hif_pci.c
+@@ -1549,13 +1549,26 @@
+ 	}
+ }
+ 
+-#if defined(CONFIG_FAST_NAT_SUPPORT) && defined(WHNAT_SUPPORT)
++#if defined(WHNAT_SUPPORT) && (defined(CONFIG_FAST_NAT_SUPPORT) || defined(CONFIG_NET_MEDIATEK_PPE_WARP))
++#ifdef CONFIG_NET_MEDIATEK_PPE_WARP
++#include <linux/mtk_ppe_wifi.h>
++#endif
+ static BOOLEAN gen_tuple(struct _RTMP_ADAPTER *pAd, RXD_STRUC *pRxD, PNDIS_PACKET skb_pkt)
+ {
+ 	BOOLEAN ret = FALSE;
+ 
+ 	UINT32 *dw1 = (UINT32 *)((UCHAR *)pRxD + 4);
+ 	UINT32 *dw3 = (UINT32 *)((UCHAR *)pRxD + sizeof(RXD_STRUC));
++#ifdef CONFIG_NET_MEDIATEK_PPE_WARP
++	struct sk_buff *skb = RTPKT_TO_OSPKT(skb_pkt);
++
++	BUILD_BUG_ON(SKB_BUF_HEADROOM_RSV < sizeof(struct mtk_warp_rx_meta));
++	RTMP_SET_PACKET_TYPE(skb_pkt, TX_DATA);
++	if (!mtk_warp_rx_writable(skb))
++		goto check_drop;
++	/* A recycled RX buffer or an absent proxy must not carry a stale tag. */
++	memset(skb->head, 0, sizeof(struct mtk_warp_rx_meta));
++#endif
+ 	if (*dw3 & RXDMAD_PPE_VLD) {
+ 		struct rxdmad_info info;
+ 		info.pkt = skb_pkt;
+@@ -1563,9 +1576,13 @@
+ 		info.csrn = ((*dw3 & RXDMAD_CSRN_MASK) >> RXDMAD_CSRN_SHIFT);
+ 		WLAN_HOOK_CALL(WLAN_HOOK_RX, pAd, &info);
+ 		RTMP_SET_PACKET_TYPE(skb_pkt, RX_PPE_VALID);
+-	} else {
++	}
++#ifdef CONFIG_NET_MEDIATEK_PPE_WARP
++check_drop:
++#else
++	else
+ 		RtmpOsPktNatMagicTagInvalid(skb_pkt);
+-	}
++#endif
+ 	ret = (*dw1 & (RXDMAD_RXD_DROP
+ 						| RXDMAD_TO_HOST_A)) ? 1 : 0;
+ 
+@@ -1711,7 +1728,7 @@
+ 		}
+ #endif
+ 
+-#if defined(CONFIG_FAST_NAT_SUPPORT) && defined(WHNAT_SUPPORT)
++#if defined(WHNAT_SUPPORT) && (defined(CONFIG_FAST_NAT_SUPPORT) || defined(CONFIG_NET_MEDIATEK_PPE_WARP))
+ 		if (skb_pkt) {
+ 			drop_pkt = gen_tuple(pAd, pRxD, skb_pkt);
+ 		}
+@@ -2217,7 +2234,7 @@
+ 			}
+ #endif
+ 
+-#if defined(CONFIG_FAST_NAT_SUPPORT) && defined(WHNAT_SUPPORT)
++#if defined(WHNAT_SUPPORT) && (defined(CONFIG_FAST_NAT_SUPPORT) || defined(CONFIG_NET_MEDIATEK_PPE_WARP))
+ 			if (skb_pkt)
+ 				drop_pkt = gen_tuple(pAd, pRxD, skb_pkt);
+ 			else
+--- a/mt_wifi/embedded/common/cmm_data.c
++++ b/mt_wifi/embedded/common/cmm_data.c
+@@ -3342,6 +3342,11 @@
+ 	}
+ 
+ 	wdev = pAd->wdev_list[wdev_idx];
++#if defined(WHNAT_SUPPORT) && defined(CONFIG_NET_MEDIATEK_PPE_WARP)
++	/* Software A-MSDU subframes share headroom but not the FOE tuple. */
++	if (RTMP_GET_PACKET_TYPE(pPacket) == RX_PPE_VALID)
++		RTMP_SET_PACKET_TYPE(pPacket, TX_DATA);
++#endif
+ 	/* only MBssid support VLAN.*/
+ 	VLAN_Size = (wdev->VLAN_VID != 0) ? LENGTH_802_1Q : 0;
+ 	nMSDU = 0;
+--- a/mt_wifi/os/linux/rt_profile.c
++++ b/mt_wifi/os/linux/rt_profile.c
+@@ -24,6 +24,9 @@
+  */
+ 
+ #include "rt_config.h"
++#if defined(WHNAT_SUPPORT) && defined(CONFIG_NET_MEDIATEK_PPE_WARP)
++#include <linux/mtk_ppe_wifi.h>
++#endif
+ #include "l1profile.h"
+ 
+ #ifdef RTMP_UDMA_SUPPORT
+@@ -1785,6 +1788,16 @@
+ 	}
+ 
+ #endif /* CONFIG_WIFI_PKT_FWD */
++#if defined(WHNAT_SUPPORT) && defined(CONFIG_NET_MEDIATEK_PPE_WARP)
++	if (RTMP_GET_PACKET_TYPE(pRxPkt) == RX_PPE_VALID) {
++		struct wifi_dev *rx_wdev = RTMP_OS_NETDEV_GET_WDEV(RTPKT_TO_OSPKT(pRxPkt)->dev);
++
++		RTMP_SET_PACKET_TYPE(pRxPkt, TX_DATA);
++		if (pAd->CommonCfg.whnat_en && rx_wdev && rx_wdev->wdev_type == WDEV_TYPE_AP &&
++		    (hc_get_chip_cap(pAd->hdev_ctrl)->tkn_info.feature & TOKEN_RX))
++			mtk_ppe_wifi_rx_check(RTPKT_TO_OSPKT(pRxPkt));
++	}
++#endif
+ 	RtmpOsPktRcvHandle(pRxPkt, napi);
+ }
+ 

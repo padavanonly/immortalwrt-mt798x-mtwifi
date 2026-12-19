@@ -1,0 +1,13 @@
+Subject: [PATCH] net: mediatek: allow disabling WED
+
+--- a/drivers/net/ethernet/mediatek/Kconfig
++++ b/drivers/net/ethernet/mediatek/Kconfig
+@@ -9,7 +9,7 @@ if NET_VENDOR_MEDIATEK
+ 
+ config NET_MEDIATEK_SOC_WED
+ 	depends on ARCH_MEDIATEK || COMPILE_TEST
+-	def_bool NET_MEDIATEK_SOC != n
++	bool "MediaTek Wireless Ethernet Dispatch support"
+ 
+ config NET_MEDIATEK_SOC
+ 	tristate "MediaTek SoC Gigabit Ethernet support"
