@@ -5,7 +5,7 @@ CPU_TYPE:=cortex-a53
 DEFAULT_PACKAGES += fitblk kmod-crypto-hw-safexcel wpad-openssl uboot-envtools \
 	kmod-br-netfilter kmod-nf-flow-netlink kmod-ipt-offload kmod-ipt-core kmod-nf-ipt \
 	kmod-inet-diag kmod-nft-socket kmod-nft-tproxy kmod-tun kmod-dummy \
-	luci-app-ppe-eqos
+	luci-app-ppe-eqos smp_util
 KERNELNAME:=Image dtbs
 DEFAULT_PROFILE:=openwrt_one
 

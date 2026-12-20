@@ -1,0 +1,6 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+
+if [ "$ACTION" = "add" ] && [ -n "$DEVICENAME" ]; then
+	[ -x /sbin/smp.sh ] && /sbin/smp.sh
+fi
