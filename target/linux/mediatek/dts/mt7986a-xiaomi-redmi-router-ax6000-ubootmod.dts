@@ -13,6 +13,12 @@
 	bootargs-append = " root=/dev/fit0 rootwait";
 };
 
+&spi_nand_flash {
+	mediatek,nmbm;
+	mediatek,bmt-max-ratio = <1>;
+	mediatek,bmt-max-reserved-blocks = <64>;
+};
+
 &partitions {
 	partition@580000 {
 		compatible = "linux,ubi";

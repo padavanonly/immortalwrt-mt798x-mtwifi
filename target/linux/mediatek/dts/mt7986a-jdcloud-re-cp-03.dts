@@ -24,7 +24,7 @@
 	};
 
 	chosen {
-		bootargs-override = "root=/dev/fit0 rootwait";
+		bootargs = "root=PARTLABEL=rootfs rootwait rootfstype=squashfs,f2fs";
 		stdout-path = "serial0:115200n8";
 		rootdisk = <&emmc_rootdisk>;
 	};
