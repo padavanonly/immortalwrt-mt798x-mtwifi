@@ -75,7 +75,7 @@ struct spi_op {
 *                              C O N S T A N T S
 ********************************************************************************
 */
-const static char* g_spi_system_name[SYS_SPI_MAX] = {
+static const char *g_spi_system_name[SYS_SPI_MAX] = {
 	"SYS_SPI_WF1",
 	"SYS_SPI_WF",
 	"SYS_SPI_BT",
