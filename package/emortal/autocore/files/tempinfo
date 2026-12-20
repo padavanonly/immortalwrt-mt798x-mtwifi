@@ -4,6 +4,31 @@
 
 IEEE_PATH="/sys/class/ieee80211"
 THERMAL_PATH="/sys/class/thermal"
+DEBUGFS_PATH="/sys/kernel/debug"
+PPE_ENTRIES="16384"
+
+get_mtwifi_temp() {
+	local ifname="$1"
+	local flag
+	if [ -f "/sys/class/net/${ifname}/flags" ]; then
+		flag="$(cat "/sys/class/net/${ifname}/flags")"
+		if [ "$((flag & 0x1))" -eq 1 ]; then
+			iwpriv "$ifname" stat 2>"/dev/null" | awk '/CurrentTemperature/ {printf("%d°C", $3)}'
+		fi
+	fi
+}
+
+get_ppe_info() {
+	local index node count info=""
+	for index in 0 1; do
+		node="$DEBUGFS_PATH/ppe${index}/bind"
+		[ -r "$node" ] || continue
+		count="$(awk 'END {print NR}' "$node" 2>"/dev/null")"
+		[ -n "$count" ] || continue
+		info="${info:+$info, }PPE${index}: ${count}/${PPE_ENTRIES}"
+	done
+	echo -n "$info"
+}
 
 case "$DISTRIB_TARGET" in
 ipq40xx/*|ipq806x/*)
@@ -11,6 +36,14 @@ ipq40xx/*|ipq806x/*)
 	;;
 mediatek/mt7622)
 	wifi_temp="$(awk '{printf("%.1f°C ", $0 / 1000)}' "$IEEE_PATH"/wl*/hwmon*/temp1_input 2>"/dev/null" | awk '$1=$1')"
+	;;
+mediatek/*)
+	wifi_temp1="$(get_mtwifi_temp ra0)"
+	wifi_temp2="$(get_mtwifi_temp rax0)"
+	wifi_temp="$(echo "$wifi_temp1 $wifi_temp2" | xargs)"
+	if [ -z "$wifi_temp" ]; then
+		wifi_temp="$(awk '{printf("%.1f°C ", $0 / 1000)}' "$IEEE_PATH"/phy*/hwmon*/temp1_input 2>"/dev/null" | awk '$1=$1')"
+	fi
 	;;
 *)
 	wifi_temp="$(awk '{printf("%.1f°C ", $0 / 1000)}' "$IEEE_PATH"/phy*/hwmon*/temp1_input 2>"/dev/null" | awk '$1=$1')"
@@ -29,12 +62,13 @@ ipq40xx/*)
 	;;
 esac
 
-if [ -n "$cpu_temp" ] && [ -z "$wifi_temp" ]; then
-	echo -n "CPU: $cpu_temp"
-elif [ -z "$cpu_temp" ] && [ -n "$wifi_temp" ]; then
-	echo -n "WiFi: $wifi_temp"
-elif [ -n "$cpu_temp" ] && [ -n "$wifi_temp" ]; then
-	echo -n "CPU: $cpu_temp, WiFi: $wifi_temp"
-else
-	echo -n "No temperature info"
-fi
+case "$DISTRIB_TARGET" in
+mediatek/*)
+	ppe_info="$(get_ppe_info)"
+	;;
+esac
+
+[ -z "$cpu_temp" ] || info="CPU: $cpu_temp"
+[ -z "$wifi_temp" ] || info="${info:+$info, }WiFi: $wifi_temp"
+[ -z "$ppe_info" ] || info="${info:+$info, }$ppe_info"
+echo -n "${info:-No temperature info}"
