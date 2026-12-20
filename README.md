@@ -58,8 +58,15 @@ To build your own firmware you need a GNU/Linux, BSD or macOS system (case sensi
   2. Run `cd immortalwrt` to enter source directory.
   3. Run `./scripts/feeds update -a` to obtain all the latest package definitions defined in feeds.conf / feeds.conf.default
   4. Run `./scripts/feeds install -a` to install symlinks for all obtained packages into package/feeds/
-  5. Run `make menuconfig` to select your preferred configuration for the toolchain, target system & firmware packages.
-  6. Run `make` to build your firmware. This will download all sources, build the cross-compile toolchain and then cross-compile the GNU/Linux kernel & all chosen applications for your target system.
+  5. For MT798x MTWiFi builds, optionally import a predefined configuration set into an existing `.config`. Select the `mediatek/filogic` target before running one of these commands:
+
+     ```bash
+     ./mtwifi_config/import-mtwifi-config.sh mt7981
+     ./mtwifi_config/import-mtwifi-config.sh mt7986
+     ./mtwifi_config/import-mtwifi-config.sh mt7986-ipa
+     ```
+  6. Run `make menuconfig` to select your preferred configuration for the toolchain, target system & firmware packages.
+  7. Run `make` to build your firmware. This will download all sources, build the cross-compile toolchain and then cross-compile the GNU/Linux kernel & all chosen applications for your target system.
 
   ### Related Repositories
   The main repository uses multiple sub-repositories to manage packages of different categories. All packages are installed via the OpenWrt package manager called opkg. If you're looking to develop the web interface or port packages to ImmortalWrt, please find the fitting repository below.
