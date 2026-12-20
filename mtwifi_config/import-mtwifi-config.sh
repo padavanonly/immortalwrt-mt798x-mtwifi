@@ -53,8 +53,11 @@ awk '
 	/^(# )?CONFIG_MTK_/ ||
 	/^(# )?CONFIG_WARP_/ ||
 	/^(# )?CONFIG_CONNINFRA_/ ||
+	/^(# )?CONFIG_(first|second|third)_card(_name)?(=| )/ ||
+	/^(# )?CONFIG_WIFI_(NORMAL|QUICK)_SETTING(=| )/ ||
 	/^(# )?CONFIG_(FPGA_EARLY_PORTING|WED_HW_RRO_SUPPORT)/ ||
-	/^(# )?CONFIG_PACKAGE_.*(mtwifi|mt_wifi|warp|conninfra|wifi-dats|wifi-scripts|iwinfo)/
+	/^(# )?CONFIG_PACKAGE_(wireless-tools|iw|wireless-regdb)(=| )/ ||
+	/^(# )?CONFIG_PACKAGE_.*(mtwifi|mt_wifi|warp|conninfra|wifi-dats|wifi-profile|wifi-scripts|iwinfo)/
 ' "$REFERENCE" > "$FRAGMENT"
 
 grep -q '^CONFIG_MTK_WIFI_DRIVER=y' "$FRAGMENT" || {
