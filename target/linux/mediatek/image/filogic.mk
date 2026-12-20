@@ -150,7 +150,8 @@ define Device/abt_asr3000
   PAGESIZE := 2048
   KERNEL_IN_UBI := 1
   UBOOTENV_IN_UBI := 1
-  IMAGES := sysupgrade.itb
+  IMAGES := sysupgrade.itb sysupgrade.bin
+  IMAGE/sysupgrade.bin := sysupgrade-tar | append-metadata
   KERNEL_INITRAMFS_SUFFIX := -recovery.itb
   KERNEL := kernel-bin | gzip
   KERNEL_INITRAMFS := kernel-bin | lzma | \
@@ -1393,7 +1394,8 @@ define Device/cudy_tr3000-v1-ubootmod
   PAGESIZE := 2048
   KERNEL_IN_UBI := 1
   UBOOTENV_IN_UBI := 1
-  IMAGES := sysupgrade.itb
+  IMAGES := sysupgrade.itb sysupgrade.bin
+  IMAGE/sysupgrade.bin := sysupgrade-tar | append-metadata
   KERNEL_INITRAMFS_SUFFIX := -recovery.itb
   KERNEL := kernel-bin | gzip
   KERNEL_INITRAMFS := kernel-bin | lzma | \
@@ -2150,7 +2152,8 @@ define Device/jcg_q30-pro
   PAGESIZE := 2048
   KERNEL_IN_UBI := 1
   UBOOTENV_IN_UBI := 1
-  IMAGES := sysupgrade.itb
+  IMAGES := sysupgrade.itb sysupgrade.bin
+  IMAGE/sysupgrade.bin := sysupgrade-tar | append-metadata
   KERNEL_INITRAMFS_SUFFIX := -recovery.itb
   KERNEL := kernel-bin | gzip
   KERNEL_INITRAMFS := kernel-bin | lzma | \
@@ -2178,7 +2181,8 @@ define Device/jdcloud_re-cp-03
   KERNEL_INITRAMFS := kernel-bin | lzma | \
 	fit lzma $$(KDIR)/image-$$(firstword $$(DEVICE_DTS)).dtb with-initrd | pad-to 64k
   KERNEL_INITRAMFS_SUFFIX := -recovery.itb
-  IMAGES := sysupgrade.itb
+  IMAGES := sysupgrade.itb sysupgrade.bin
+  IMAGE/sysupgrade.bin := sysupgrade-tar | append-metadata
   IMAGE_SIZE := $$(shell expr 64 + $$(CONFIG_TARGET_ROOTFS_PARTSIZE))m
   IMAGE/sysupgrade.itb := append-kernel | \
 	fit gzip $$(KDIR)/image-$$(firstword $$(DEVICE_DTS)).dtb external-static-with-rootfs | \
@@ -2768,7 +2772,8 @@ define Device/netcore_n60-pro
   PAGESIZE := 2048
   KERNEL_IN_UBI := 1
   UBOOTENV_IN_UBI := 1
-  IMAGES := sysupgrade.itb
+  IMAGES := sysupgrade.itb sysupgrade.bin
+  IMAGE/sysupgrade.bin := sysupgrade-tar | append-metadata
   KERNEL_INITRAMFS_SUFFIX := -recovery.itb
   KERNEL := kernel-bin | gzip
   KERNEL_INITRAMFS := kernel-bin | lzma | \
@@ -3007,7 +3012,8 @@ define Device/nokia_ea0326gmp
   PAGESIZE := 2048
   KERNEL_IN_UBI := 1
   UBOOTENV_IN_UBI := 1
-  IMAGES := sysupgrade.itb
+  IMAGES := sysupgrade.itb sysupgrade.bin
+  IMAGE/sysupgrade.bin := sysupgrade-tar | append-metadata
   KERNEL_INITRAMFS_SUFFIX := -recovery.itb
   KERNEL := kernel-bin | gzip
   KERNEL_INITRAMFS := kernel-bin | lzma | \
@@ -3138,6 +3144,8 @@ define Device/qihoo_360t7
   DEVICE_MODEL := 360T7
   DEVICE_DTS := mt7981b-qihoo-360t7
   $(call Device/qihoo_360t7-common)
+  IMAGES += sysupgrade.bin
+  IMAGE/sysupgrade.bin := sysupgrade-tar | append-metadata
   ARTIFACT/bl31-uboot.fip := mt7981-bl31-uboot qihoo_360t7
   ARTIFACT/preloader.bin  := mt7981-bl2 spim-nand-ddr3-1866
 endef
@@ -3528,7 +3536,8 @@ define Device/tplink_tl-xdr-common
   PAGESIZE := 2048
   KERNEL_IN_UBI := 1
   UBOOTENV_IN_UBI := 1
-  IMAGES := sysupgrade.itb
+  IMAGES := sysupgrade.itb sysupgrade.bin
+  IMAGE/sysupgrade.bin := sysupgrade-tar | append-metadata
   KERNEL_INITRAMFS_SUFFIX := -recovery.itb
   KERNEL := kernel-bin | gzip
   KERNEL_INITRAMFS := kernel-bin | lzma | \
@@ -3826,7 +3835,8 @@ define Device/xiaomi_mi-router-wr30u-ubootmod
   DEVICE_PACKAGES := kmod-mt7915e kmod-mt7981-firmware mt7981-wo-firmware
   KERNEL_IN_UBI := 1
   UBOOTENV_IN_UBI := 1
-  IMAGES := sysupgrade.itb
+  IMAGES := sysupgrade.itb sysupgrade.bin
+  IMAGE/sysupgrade.bin := sysupgrade-tar | append-metadata
   KERNEL_INITRAMFS_SUFFIX := -recovery.itb
   KERNEL := kernel-bin | gzip
   KERNEL_INITRAMFS := kernel-bin | lzma | \
@@ -3873,7 +3883,8 @@ define Device/xiaomi_redmi-router-ax6000-ubootmod
   DEVICE_DTS_DIR := ../dts
   DEVICE_PACKAGES := kmod-leds-ws2812b kmod-mt7915e kmod-mt7986-firmware mt7986-wo-firmware
   KERNEL_INITRAMFS_SUFFIX := -recovery.itb
-  IMAGES := sysupgrade.itb
+  IMAGES := sysupgrade.itb sysupgrade.bin
+  IMAGE/sysupgrade.bin := sysupgrade-tar | append-metadata
   UBINIZE_OPTS := -E 5
   BLOCKSIZE := 128k
   PAGESIZE := 2048
