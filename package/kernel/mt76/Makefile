@@ -42,14 +42,16 @@ define KernelPackage/mt76-default
 	+kmod-mac80211 \
 	+@DRIVER_11AC_SUPPORT \
 	+@KERNEL_PAGE_POOL \
-	@!TARGET_uml
+	@!TARGET_uml \
+	@!TARGET_mediatek_filogic
 endef
 
 define KernelPackage/mt76
   SUBMENU:=Wireless Drivers
   TITLE:=MediaTek MT76x2/MT7603 wireless driver (metapackage)
   DEPENDS:= \
-	+kmod-mt76-core +kmod-mt76x2 +kmod-mt7603
+	+kmod-mt76-core +kmod-mt76x2 +kmod-mt7603 \
+	@!TARGET_mediatek_filogic
 endef
 
 define KernelPackage/mt76-core
