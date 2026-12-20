@@ -1,0 +1,13 @@
+{
+	"admin/services/ppe-eqos": {
+		"title": "Network Speed Management",
+		"action": {
+			"type": "view",
+			"path": "ppe-eqos"
+		},
+		"depends": {
+			"acl": [ "luci-app-ppe-eqos" ],
+			"uci": { "ppe-eqos": true }
+		}
+	}
+}

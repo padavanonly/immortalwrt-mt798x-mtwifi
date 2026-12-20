@@ -1,0 +1,8 @@
+config ppe-eqos 'config'
+	option enabled '0'
+	option ipv6enabled '1'
+	option schedule_enabled '0'
+	option start_time '00:00'
+	option stop_time '00:00'
+	option download '100000'
+	option upload '20000'

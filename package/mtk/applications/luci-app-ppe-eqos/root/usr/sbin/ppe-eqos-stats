@@ -1,0 +1,150 @@
+#!/bin/sh
+
+STATS="/sys/kernel/debug/mtk_ppe/client_stats"
+STATE="/tmp/ppe-eqos-stats.state"
+MAP="/tmp/ppe-eqos-map.$$"
+CURRENT="/tmp/ppe-eqos-current.$$"
+QOS_CURRENT="/tmp/ppe-eqos-qdma.$$"
+RESOLVED="/tmp/ppe-eqos-resolved.$$"
+NEWSTATE="/tmp/ppe-eqos-state.$$"
+
+exec 9>/tmp/ppe-eqos-stats.lock
+flock -x 9
+
+cleanup() {
+	rm -f "$MAP" "$CURRENT" "$QOS_CURRENT" "$RESOLVED"
+}
+trap cleanup EXIT INT TERM
+
+if [ ! -r "$STATS" ]; then
+	echo '{"clients":[]}'
+	exit 0
+fi
+
+{
+	awk '{
+		name = $4
+		if (name == "*")
+			name = ""
+		gsub(/[^A-Za-z0-9_.-]/, "_", name)
+		print $3, tolower($2), name
+	}' /tmp/dhcp.leases 2>/dev/null
+	ip neigh show 2>/dev/null | awk '{
+		for (i = 1; i <= NF; i++)
+			if ($i == "lladdr") {
+				print $1, tolower($(i + 1))
+				break
+			}
+	}'
+} > "$MAP"
+
+: > "$QOS_CURRENT"
+if [ "$(uci -q get ppe-eqos.config.enabled 2>/dev/null)" = 1 ] && [ -e /tmp/ppe-eqos-running ]; then
+	for section in $(uci -q show ppe-eqos 2>/dev/null | sed -n 's/^ppe-eqos\.\([^.=]*\)=device$/\1/p'); do
+	enabled=$(uci -q get "ppe-eqos.$section.enabled")
+	[ "${enabled:-1}" = 1 ] || continue
+	id=$(uci -q get "ppe-eqos.$section.id")
+	case "$id" in
+		''|*[!0-9]*) continue ;;
+	esac
+	[ "$id" -ge 6 ] && [ "$id" -le 31 ] || continue
+	up=$(awk '/bytes count:/ { print $3; exit }' "/sys/kernel/debug/mtketh/qdma_txq$id" 2>/dev/null)
+	down=$(awk '/bytes count:/ { print $3; exit }' "/sys/kernel/debug/mtketh/qdma_txq$((id + 32))" 2>/dev/null)
+	[ -n "$up" ] && [ -n "$down" ] || continue
+	mac=$(uci -q get "ppe-eqos.$section.mac" | tr 'A-F' 'a-f')
+	[ -n "$mac" ] || continue
+	ip=$(uci -q get "ppe-eqos.$section.ip")
+	[ -n "$ip" ] || ip=$(awk -v mac="$mac" '$2 == mac { print $1; exit }' "$MAP")
+	[ -n "$ip" ] || continue
+	hostname=$(awk -v mac="$mac" 'tolower($2) == mac && $4 != "*" { print $4; exit }' /tmp/dhcp.leases 2>/dev/null)
+	hostname=$(echo "$hostname" | sed 's/[^A-Za-z0-9_.-]/_/g')
+	printf '%s %s %s %s %s q\n' "$ip" "$mac" "$up" "$down" "$hostname" >> "$QOS_CURRENT"
+done
+fi
+
+awk -v mapfile="$MAP" -v qosfile="$QOS_CURRENT" '
+FILENAME == mapfile {
+	if (!($1 in map)) {
+		map[$1] = $2
+		hostname[$1] = $3
+	}
+	next
+}
+FILENAME == qosfile {
+	qosed[$2] = 1
+	next
+}
+{
+	mac = map[$2]
+	if (mac != "" && !(mac in qosed)) {
+		if (!(mac in ip) || ($1 == 4 && family[mac] != 4)) {
+			ip[mac] = $2
+			family[mac] = $1
+		}
+		upload[mac] += $4
+		download[mac] += $6
+		if (hostname[$2] != "")
+			client_hostname[mac] = hostname[$2]
+	}
+}
+END {
+	for (mac in upload)
+		printf "%s %s %.0f %.0f %s p\n", ip[mac], mac, upload[mac], download[mac], client_hostname[mac]
+}
+' "$MAP" "$QOS_CURRENT" "$STATS" > "$CURRENT"
+cat "$QOS_CURRENT" >> "$CURRENT"
+
+now=$(date +%s)
+oldtime=0
+[ -e "$STATE" ] || : > "$STATE"
+read -r oldtime < "$STATE" || oldtime=0
+case "$oldtime" in
+	''|*[!0-9]*) oldtime=0 ;;
+esac
+dt=1
+[ "$oldtime" -lt 1 ] || dt=$((now - oldtime))
+[ "$dt" -ge 1 ] || dt=1
+
+awk -v now="$now" -v dt="$dt" -v statefile="$STATE" -v resolved="$RESOLVED" '
+FILENAME == statefile {
+	if (FNR == 1)
+		next
+	old_upload[$1] = $2
+	old_download[$1] = $3
+	next
+}
+{
+	mac = $2
+	up = $3 + 0
+	down = $4 + 0
+	uprate = 0
+	downrate = 0
+	if ($6 == "q") {
+		uprate = up * 8 / dt
+		downrate = down * 8 / dt
+		if (mac in old_upload)
+			up += old_upload[mac]
+		if (mac in old_download)
+			down += old_download[mac]
+	} else {
+		if (mac in old_upload && up >= old_upload[mac])
+			uprate = (up - old_upload[mac]) * 8 / dt
+		if (mac in old_download && down >= old_download[mac])
+			downrate = (down - old_download[mac]) * 8 / dt
+	}
+	printf "%s %.0f %.0f\n", mac, up, down > resolved
+	clients[++count] = sprintf("{\"ip\":\"%s\",\"mac\":\"%s\",\"hostname\":\"%s\",\"upload_rate\":%.0f,\"download_rate\":%.0f,\"upload\":%.0f,\"download\":%.0f}", $1, mac, $5, uprate, downrate, up, down)
+}
+END {
+	printf "{\"clients\":["
+	for (i = 1; i <= count; i++)
+		printf "%s%s", (i > 1 ? "," : ""), clients[i]
+	print "]}"
+}
+' "$STATE" "$CURRENT" 2>/dev/null
+
+{
+	echo "$now"
+	cat "$RESOLVED"
+} > "$NEWSTATE"
+mv "$NEWSTATE" "$STATE"

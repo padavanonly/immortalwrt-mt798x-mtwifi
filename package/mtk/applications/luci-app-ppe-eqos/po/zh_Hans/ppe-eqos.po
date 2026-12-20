@@ -1,0 +1,89 @@
+msgid ""
+msgstr "Content-Type: text/plain; charset=UTF-8\n"
+
+msgid "PPE Easy QoS"
+msgstr "网速管理"
+
+msgid "Network Speed Management"
+msgstr "网速管理"
+
+msgid "Client Speed"
+msgstr "客户端网速"
+
+msgid "Requires hardware offload to be enabled. Data is stored in RAM and is cleared after a reboot."
+msgstr "依赖启用硬件加速，数据仅保存在内存中，重启后清零。"
+
+msgid "Client IP / MAC"
+msgstr "内网 IP / MAC"
+
+msgid "Upload rate"
+msgstr "上传速度"
+
+msgid "Download rate"
+msgstr "下载速度"
+
+msgid "Total uploaded"
+msgstr "累计上传流量"
+
+msgid "Total downloaded"
+msgstr "累计下载流量"
+
+msgid "No PPE traffic"
+msgstr "暂无 PPE 加速流量"
+
+msgid "Click to sort descending"
+msgstr "点击按此列降序排列"
+
+msgid "Enable time schedule"
+msgstr "启用时间段限速"
+
+msgid "Run bandwidth limits only during the specified daily time period. Overnight periods are supported; identical start and stop times mean all day."
+msgstr "仅在指定的每日时间段内启用限速，支持跨午夜；开始和结束时间相同表示全天。"
+
+msgid "Start time"
+msgstr "开始时间"
+
+msgid "Stop time"
+msgstr "结束时间"
+
+msgid "Invalid time, use HH:MM."
+msgstr "时间格式无效，请使用 HH:MM。"
+
+msgid "Per-client IPv4 and IPv6 bandwidth control using MediaTek QDMA hardware queues."
+msgstr "使用 Mediatek QDMA 硬件队列限速，按客户端限制 IPv4 和 IPv6 上下行速率。"
+
+msgid "Enable"
+msgstr "启用"
+
+msgid "Enable IPv6"
+msgstr "启用 IPv6 限速"
+
+msgid "Match IPv6 clients by MAC address so changing IPv6 addresses do not affect rate limiting."
+msgstr "按 MAC 地址识别 IPv6 客户端，避免 IPv6 地址变化影响限速。"
+
+msgid "Download speed (kbit/s)"
+msgstr "下载速率（kbit/s）"
+
+msgid "Total download bandwidth. Set to 0 to disable the global download limit."
+msgstr "总下载带宽，设为 0 可关闭全局下载限速。"
+
+msgid "Upload speed (kbit/s)"
+msgstr "上传速率（kbit/s）"
+
+msgid "Total upload bandwidth. Set to 0 to disable the global upload limit."
+msgstr "总上传带宽，设为 0 可关闭全局上传限速。"
+
+msgid "Client speed limits"
+msgstr "客户端限速"
+
+msgid "Queue IDs are assigned automatically. Up to 26 clients can use hardware rate limiting."
+msgstr "队列 ID 自动分配，最多支持 26 个客户端使用硬件限速。"
+
+msgid "IPv4 address"
+msgstr "IPv4 地址"
+
+msgid "MAC address (IPv6)"
+msgstr "MAC 地址（IPv6）"
+
+msgid "Comment"
+msgstr "备注"

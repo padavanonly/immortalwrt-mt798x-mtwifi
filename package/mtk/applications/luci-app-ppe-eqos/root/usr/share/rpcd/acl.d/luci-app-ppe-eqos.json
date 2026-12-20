@@ -1,0 +1,14 @@
+{
+	"luci-app-ppe-eqos": {
+		"description": "Grant UCI access for luci-app-ppe-eqos",
+		"read": {
+			"uci": [ "ppe-eqos" ]
+		},
+		"write": {
+			"file": {
+				"/usr/sbin/ppe-eqos-stats": [ "exec" ]
+			},
+			"uci": [ "ppe-eqos" ]
+		}
+	}
+}

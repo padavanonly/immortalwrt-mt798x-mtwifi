@@ -1,0 +1,355 @@
+#!/bin/sh
+
+. /lib/functions.sh
+
+CFG="ppe-eqos"
+QDMA_DIR="/sys/kernel/debug/mtketh"
+PPE_DIR="/sys/kernel/debug/mtk_ppe"
+STATE_FILE="/tmp/ppe-eqos-active-ids"
+RUNNING_FILE="/tmp/ppe-eqos-running"
+NFTMP="/tmp/ppe-eqos.nft.$$"
+ACTIVE_TMP="/tmp/ppe-eqos-active.$$"
+QOS_KEEP="0xffc0ffc0"
+META_MAGIC="0x51000000"
+META_MATCH_MASK="0xff3f003f"
+META_KEEP="0x00c0ffc0"
+
+log_msg() {
+	logger -t ppe-eqos "$*"
+}
+
+time_minutes() {
+	local value="$1" hour minute
+
+	echo "$value" | grep -Eq '^([01][0-9]|2[0-3]):[0-5][0-9]$' || return 1
+	hour=${value%:*}
+	minute=${value#*:}
+	hour=${hour#0}
+	minute=${minute#0}
+	echo $((hour * 60 + minute))
+}
+
+in_schedule() {
+	local now start stop
+
+	now=$(time_minutes "$(date +%H:%M)") || return 1
+	start=$(time_minutes "$1") || return 1
+	stop=$(time_minutes "$2") || return 1
+	[ "$start" -ne "$stop" ] || return 0
+	if [ "$start" -lt "$stop" ]; then
+		[ "$now" -ge "$start" ] && [ "$now" -lt "$stop" ]
+	else
+		[ "$now" -ge "$start" ] || [ "$now" -lt "$stop" ]
+	fi
+}
+
+valid_number() {
+	case "$1" in
+		''|*[!0-9]*) return 1 ;;
+	esac
+	return 0
+}
+
+valid_id() {
+	valid_number "$1" || return 1
+	[ "$1" -ge 6 ] && [ "$1" -le 31 ]
+}
+
+valid_ipv4() {
+	echo "$1" | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}$'
+}
+
+valid_mac() {
+	echo "$1" | grep -Eiq '^([0-9a-f]{2}:){5}[0-9a-f]{2}$'
+}
+
+sanitize_rate() {
+	valid_number "$1" || {
+		echo 0
+		return
+	}
+	[ "$1" -le 1000000 ] || {
+		echo 1000000
+		return
+	}
+	echo "$1"
+}
+
+check_requirements() {
+	[ -x /usr/sbin/nft ] || {
+		log_msg "nftables is unavailable"
+		return 1
+	}
+	[ -e "$PPE_DIR/qos_toggle" ] || {
+		log_msg "MediaTek PPE debugfs is unavailable"
+		return 1
+	}
+	local file
+	for file in qdma_txq0 qdma_txq32 qdma_txq63 qdma_sch2 qdma_sch3; do
+		[ -e "$QDMA_DIR/$file" ] || {
+			log_msg "QDMA debugfs entry $file is unavailable"
+			return 1
+		}
+	done
+	return 0
+}
+
+write_queue() {
+	local id="$1"
+	shift
+	printf '%s\n' "$*" > "$QDMA_DIR/qdma_txq$id"
+}
+
+write_scheduler() {
+	local id="$1" rate="$2"
+	local enable=0
+	[ "$rate" -gt 0 ] && enable=1
+	printf '%s wrr %s\n' "$enable" "$rate" > "$QDMA_DIR/qdma_sch$id"
+}
+
+reset_pair() {
+	local id="$1"
+	write_queue "$id" 0 0 0 0 0 4 4
+	write_queue "$((id + 32))" 0 0 0 0 0 4 4
+}
+
+reset_previous() {
+	local id file
+	for file in "$STATE_FILE" "$ACTIVE_TMP"; do
+		if [ -f "$file" ]; then
+			while read -r id; do
+				valid_id "$id" && reset_pair "$id"
+			done < "$file"
+		fi
+	done
+	write_queue 0 0 0 0 0 0 4 4
+	write_queue 32 1 0 0 0 0 4 4
+	write_scheduler 2 0
+	write_scheduler 3 0
+}
+
+allocate_id() {
+	local section="$1" id candidate
+	config_get id "$section" id
+	if valid_id "$id"; then
+		case " $used_ids " in
+			*" $id "*) id=0 ;;
+			*)
+				used_ids="$used_ids $id"
+				return
+			;;
+		esac
+	fi
+
+	candidate=6
+	while [ "$candidate" -le 31 ]; do
+		case " $used_ids " in
+			*" $candidate "*) ;;
+			*) break ;;
+		esac
+		candidate=$((candidate + 1))
+	done
+
+	if [ "$candidate" -gt 31 ]; then
+		uci -q set "$CFG.$section.id=0"
+		config_set "$section" id 0
+		log_msg "No hardware queue is available for $section"
+	else
+		uci -q set "$CFG.$section.id=$candidate"
+		config_set "$section" id "$candidate"
+		used_ids="$used_ids $candidate"
+	fi
+	ids_changed=1
+}
+
+prepare_ids() {
+	used_ids=""
+	ids_changed=0
+	config_foreach allocate_id device
+	[ "$ids_changed" -eq 0 ] || uci commit "$CFG"
+}
+
+generate_base() {
+	cat > "$NFTMP" <<EOF
+add table inet ppe_eqos
+add chain inet ppe_eqos forward { type filter hook forward priority mangle; policy accept; }
+flush chain inet ppe_eqos forward
+add rule inet ppe_eqos forward ct mark set (ct mark & $QOS_KEEP)
+add table bridge ppe_eqos
+add chain bridge ppe_eqos prerouting { type filter hook prerouting priority -150; policy accept; }
+flush chain bridge ppe_eqos prerouting
+add chain bridge ppe_eqos postrouting { type filter hook postrouting priority -150; policy accept; }
+flush chain bridge ppe_eqos postrouting
+EOF
+}
+
+render_device() {
+	local section="$1" enabled id ip mac mark meta
+	config_get_bool enabled "$section" enabled 1
+	[ "$enabled" -eq 1 ] || return 0
+	config_get id "$section" id
+	valid_id "$id" || {
+		log_msg "Skipping $section: no valid queue ID"
+		return
+	}
+	echo "$id" >> "$ACTIVE_TMP"
+
+	mark=$(printf '0x%08x' $(((id << 16) | (id + 32))))
+	config_get ip "$section" ip
+	if [ -n "$ip" ]; then
+		if valid_ipv4 "$ip"; then
+			printf 'add rule inet ppe_eqos forward ip saddr %s ct mark set (ct mark & %s) | %s\n' \
+				"$ip" "$QOS_KEEP" "$mark" >> "$NFTMP"
+			printf 'add rule inet ppe_eqos forward ip daddr %s ct mark set (ct mark & %s) | %s\n' \
+				"$ip" "$QOS_KEEP" "$mark" >> "$NFTMP"
+		else
+			log_msg "Skipping invalid IPv4 address for $section"
+		fi
+	fi
+
+	[ "$ipv6_enabled" -eq 1 ] || return 0
+	config_get mac "$section" mac
+	[ -n "$mac" ] || return 0
+	if valid_mac "$mac"; then
+		mac=$(echo "$mac" | tr 'A-F' 'a-f')
+		meta=$(printf '0x%08x' $((META_MAGIC | mark)))
+		printf 'add rule inet ppe_eqos forward meta mark & %s == %s ct mark set (ct mark & %s) | %s\n' \
+			"$META_MATCH_MASK" "$meta" "$QOS_KEEP" "$mark" >> "$NFTMP"
+		printf 'add rule inet ppe_eqos forward meta mark & %s == %s meta mark set (meta mark & %s)\n' \
+			"$META_MATCH_MASK" "$meta" "$META_KEEP" >> "$NFTMP"
+		printf 'add rule bridge ppe_eqos prerouting ether type ip6 ether saddr %s meta mark set (meta mark & %s) | %s | %s\n' \
+			"$mac" "$META_KEEP" "$META_MAGIC" "$mark" >> "$NFTMP"
+		printf 'add rule bridge ppe_eqos postrouting ether type ip6 ether daddr %s ct mark set (ct mark & %s) | %s\n' \
+			"$mac" "$QOS_KEEP" "$mark" >> "$NFTMP"
+	else
+		log_msg "Skipping invalid MAC address for $section"
+	fi
+}
+
+configure_device() {
+	local section="$1" enabled id download upload up_enable down_enable
+	config_get_bool enabled "$section" enabled 1
+	[ "$enabled" -eq 1 ] || return 0
+	config_get id "$section" id
+	valid_id "$id" || return
+	config_get download "$section" download 0
+	config_get upload "$section" upload 0
+	download=$(sanitize_rate "$download")
+	upload=$(sanitize_rate "$upload")
+	up_enable=0
+	down_enable=0
+	[ "$upload" -gt 0 ] && up_enable=1
+	[ "$download" -gt 0 ] && down_enable=1
+	write_queue "$id" 2 0 0 "$up_enable" "$upload" 4 1 || qdma_error=1
+	write_queue "$((id + 32))" 3 0 0 "$down_enable" "$download" 4 1 || qdma_error=1
+}
+
+cleanup_tmp() {
+	rm -f "$NFTMP" "$ACTIVE_TMP"
+}
+
+stop_qos() {
+	nft delete table inet ppe_eqos >/dev/null 2>&1
+	nft delete table bridge ppe_eqos >/dev/null 2>&1
+	[ ! -e "$PPE_DIR/qos_toggle" ] || echo 0 > "$PPE_DIR/qos_toggle"
+	if [ -e "$QDMA_DIR/qdma_txq0" ]; then
+		reset_previous
+	fi
+	rm -f "$STATE_FILE" "$RUNNING_FILE"
+	cleanup_tmp
+}
+
+start_qos() {
+	local nft_error
+
+	config_load "$CFG"
+	config_get_bool enabled config enabled 0
+	if [ "$enabled" -ne 1 ]; then
+		stop_qos
+		return 0
+	fi
+
+	check_requirements || return 1
+	config_get download config download 0
+	config_get upload config upload 0
+	config_get_bool ipv6_enabled config ipv6enabled 0
+	download=$(sanitize_rate "$download")
+	upload=$(sanitize_rate "$upload")
+
+	prepare_ids
+	generate_base
+	: > "$ACTIVE_TMP"
+	config_foreach render_device device
+	if ! nft_error=$(nft -c -f "$NFTMP" 2>&1); then
+		log_msg "Generated nftables ruleset failed validation: $nft_error"
+		stop_qos
+		return 1
+	fi
+
+	reset_previous
+	qdma_error=0
+	write_queue 0 0 0 0 0 0 4 4 || qdma_error=1
+	write_queue 32 1 0 0 0 0 4 4 || qdma_error=1
+	write_scheduler 2 "$upload" || qdma_error=1
+	write_scheduler 3 "$download" || qdma_error=1
+	config_foreach configure_device device
+	if [ "$qdma_error" -ne 0 ]; then
+		log_msg "Failed to configure QDMA hardware queues"
+		stop_qos
+		return 1
+	fi
+
+	if ! nft -f "$NFTMP"; then
+		log_msg "Failed to apply nftables ruleset"
+		stop_qos
+		return 1
+	fi
+	echo 1 > "$PPE_DIR/qos_toggle"
+	mv "$ACTIVE_TMP" "$STATE_FILE"
+	touch "$RUNNING_FILE"
+	rm -f "$NFTMP"
+	nft flush flowtable inet fw4 ft >/dev/null 2>&1
+	log_msg "PPE Easy QoS started"
+}
+
+schedule_qos() {
+	local enabled scheduled start stop desired running
+
+	while true; do
+		enabled=$(uci -q get "$CFG.config.enabled")
+		scheduled=$(uci -q get "$CFG.config.schedule_enabled")
+		start=$(uci -q get "$CFG.config.start_time")
+		stop=$(uci -q get "$CFG.config.stop_time")
+		desired=0
+		if [ "${enabled:-0}" = 1 ]; then
+			desired=1
+			if [ "${scheduled:-0}" = 1 ] && ! in_schedule "${start:-00:00}" "${stop:-00:00}"; then
+				desired=0
+			fi
+		fi
+		running=0
+		[ ! -e "$RUNNING_FILE" ] || running=1
+		if [ "$desired" -ne "$running" ]; then
+			if [ "$desired" -eq 1 ]; then
+				start_qos
+			else
+				stop_qos
+			fi
+		fi
+		sleep 30
+	done
+}
+
+case "$1" in
+	start) start_qos ;;
+	stop) stop_qos ;;
+	schedule) schedule_qos ;;
+	reload)
+		stop_qos
+		start_qos
+		;;
+	*)
+		echo "Usage: $0 {start|stop|reload|schedule}"
+		exit 1
+		;;
+esac
