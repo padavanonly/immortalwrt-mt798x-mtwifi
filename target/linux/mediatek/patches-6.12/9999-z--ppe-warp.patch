@@ -57,7 +57,7 @@
  		return -1;
  
  	if (!dev->netdev_ops->ndo_fill_forward_path)
-@@ -365,7 +366,9 @@
+@@ -365,7 +366,15 @@
  		} else {
  			pse_port = 3;
  		}
@@ -65,6 +65,12 @@
 +		/* WARP owns DMA independently of native WED flow references. */
 +		if (!IS_ENABLED(CONFIG_NET_MEDIATEK_PPE_WARP))
 +			*wed_index = info.wdma_idx;
++
++		if (eth->qos_toggle == 1 && f->flow && f->flow->ct) {
++			ct_mark = mtk_flow_get_ct_mark(f->flow->ct);
++			mtk_foe_entry_set_queue(eth, foe,
++						ct_mark & MTK_QDMA_QUEUE_MASK);
++		}
  		goto out;
  	}
  

@@ -24,8 +24,8 @@ source, regardless of the source MAC carried by the flow.
 Rewrite the FOE entry source MAC to the egress device's own address when
 the egress port is a 3-address station.
 ---
- drivers/net/ethernet/mediatek/mtk_ppe_offload.c | 23 +++++++++++++++++++++++
- 1 file changed, 23 insertions(+)
+ drivers/net/ethernet/mediatek/mtk_ppe_offload.c | 24 ++++++++++++++++++++++++
+ 1 file changed, 24 insertions(+)
 
 diff --git a/drivers/net/ethernet/mediatek/mtk_ppe_offload.c b/drivers/net/ethernet/mediatek/mtk_ppe_offload.c
 index 5cbb584..04ff713 100644
@@ -39,7 +39,7 @@ index 5cbb584..04ff713 100644
  #include "mtk_eth_soc.h"
  #include "mtk_wed.h"
  
-@@ -458,6 +459,21 @@ mtk_flow_is_valid_idev(const struct mtk_eth *eth, const struct net_device *idev)
+@@ -458,6 +459,22 @@ mtk_flow_is_valid_idev(const struct mtk_eth *eth, const struct net_device *idev)
  	return false;
  }
  
@@ -52,16 +52,17 @@ index 5cbb584..04ff713 100644
 +#if IS_ENABLED(CONFIG_CFG80211_HEADERS)
 +	struct wireless_dev *wdev = dev ? dev->ieee80211_ptr : NULL;
 +
-+	return wdev && wdev->iftype == NL80211_IFTYPE_STATION && !wdev->use_4addr;
-+#else
-+	return false;
++	if (wdev)
++		return wdev->iftype == NL80211_IFTYPE_STATION && !wdev->use_4addr;
 +#endif
++
++	return dev && !strncmp(dev->name, "apcli", 5);
 +}
 +
  static bool
  mtk_is_464xlat_offloadable(struct mtk_eth *eth, struct mtk_foe_entry *entry)
  {
-@@ -757,6 +773,13 @@ mtk_flow_offload_replace(struct mtk_eth *eth, struct flow_cls_offload *f,
+@@ -757,6 +774,13 @@ mtk_flow_offload_replace(struct mtk_eth *eth, struct flow_cls_offload *f,
  			offload_type = MTK_PPE_PKT_TYPE_464XLAT_46;
  	}
  

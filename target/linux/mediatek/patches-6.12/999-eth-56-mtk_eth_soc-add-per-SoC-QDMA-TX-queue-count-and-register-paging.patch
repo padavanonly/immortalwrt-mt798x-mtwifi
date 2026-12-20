@@ -13,8 +13,8 @@ Subject: [PATCH] net: ethernet: mtk_eth_soc: add per-SoC QDMA TX queue count
  and register paging
 
 Add a per-SoC mtk_soc_data::num_tx_queues and redefine MTK_QDMA_NUM_QUEUES as
-(eth->soc->num_tx_queues), num_tx_queues is 32 on MT7988 and stays 16
-elsewhere by default.
+(eth->soc->num_tx_queues), num_tx_queues is 64 on MT7981/MT7986, 32 on MT7988
+and stays 16 elsewhere by default.
 
 Also select qdma.page before touching qtx_cfg / qtx_sch, since the register
 window only exposes MTK_QTX_PER_PAGE queue config registers at a time.
@@ -118,7 +118,7 @@ Signed-off-by: chak-kei.lam <chak-kei.lam@mediatek.com>
  	.required_clks = MT7981_CLKS_BITMAP,
  	.required_pctl = false,
  	.version = 2,
-+	.num_tx_queues = 16,
++	.num_tx_queues = 64,
  	.offload_version = 2,
  	.ppe_num = 2,
  	.hash_offset = 4,
@@ -126,7 +126,7 @@ Signed-off-by: chak-kei.lam <chak-kei.lam@mediatek.com>
  	.required_clks = MT7986_CLKS_BITMAP,
  	.required_pctl = false,
  	.version = 2,
-+	.num_tx_queues = 16,
++	.num_tx_queues = 64,
  	.offload_version = 2,
  	.ppe_num = 2,
  	.hash_offset = 4,
