@@ -1,0 +1,22 @@
+Subject: [PATCH] iwinfo: allow querying the radio name of an interface
+
+The network.wireless status stores the radio name as the outer table key,
+not as a device member of each interface config. Let iwinfo_ubus_query()
+return that key when the requested field is "device" so backends can map
+an AP or station ifname back to its UCI wifi-device section.
+
+--- a/iwinfo_utils.c
++++ b/iwinfo_utils.c
+@@ -711,7 +711,12 @@ iwinfo_ubus_query_cb(struct ubus_request *req, int type, struct blob_attr *msg)
+ 				if (!cfg[0] || !cfg[1] ||
+				    strcmp(blobmsg_get_string(cfg[0]), st->ifname))
+					continue;
+
++				if (!strcmp(st->field, "device")) {
++					snprintf(st->buf, st->len, "%s", blobmsg_name(cur));
++					return;
++				}
++
+				blobmsg_parse(&pol2, 1, &res,
+				              blobmsg_data(cfg[1]), blobmsg_len(cfg[1]));
+

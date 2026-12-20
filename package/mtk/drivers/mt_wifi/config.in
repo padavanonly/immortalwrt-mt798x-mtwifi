@@ -440,6 +440,7 @@ config MTK_WHNAT_SUPPORT
 	tristate "Wifi Hardware NAT support"
 	depends on MTK_CHIP_MT7615E || MTK_CHIP_MT7915 || MTK_CHIP_MT7986 || MTK_CHIP_MT7916 || MTK_CHIP_MT7981
 	depends on MTK_WLAN_HOOK
+	select PACKAGE_kmod-warp
 	default n
 
 config MTK_WARP_V2

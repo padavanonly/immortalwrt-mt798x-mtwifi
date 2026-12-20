@@ -50,7 +50,7 @@ mtwifi_vif_ap_config() {
 	if [ -n "$ifname" ]; then
 		logger -t "netifd-mtwifi" "add $ifname to vifidx $name"
 		wireless_add_vif "$name" "$ifname"
-		mtwifi_aps="$mtwifi_aps $ifname"
+		mtwifi_ifaces="$mtwifi_ifaces ap:$ifname"
 	fi
 }
 
@@ -70,6 +70,7 @@ mtwifi_vif_sta_config() {
 	if [ -n "$ifname" ]; then
 		logger -t "netifd-mtwifi" "add $ifname to vifidx $name"
 		wireless_add_vif "$name" "$ifname"
+		mtwifi_ifaces="$mtwifi_ifaces sta:$ifname"
 	fi
 }
 
@@ -95,20 +96,27 @@ mtwifi_vif_sta_set_data() {
 	json_add_string "$MTWIFI_CFG_IFNAME_KEY" "$ifname"
 }
 
-# fw4 may have resolved the bridge ports before netifd attached the APs.
+# fw4 may have resolved bridge ports or routed interfaces before wireless setup.
 mtwifi_sync_flowtable() {
-	local ap ft tries=10 pending
+	local iface ifname ft tries=10 pending
 
 	[ -x /sbin/fw4 ] && /etc/init.d/firewall enabled || return 0
 	[ "$(uci -q get firewall.@defaults[0].flow_offloading)" = 1 ] || return 0
-	[ "$(uci -q get firewall.@defaults[0].flow_offloading_hw)" = 1 ] || return 0
 
 	# Allow both radios to join, then recheck under a shared lock.
 	sleep 2
 	while [ "$tries" -gt 0 ]; do
 		pending=
-		for ap in "$@"; do
-			[ -d "/sys/class/net/$ap/brport" ] || pending=1
+		for iface in "$@"; do
+			ifname="${iface#*:}"
+			case "$iface" in
+			ap:*)
+				[ -d "/sys/class/net/$ifname/brport" ] || pending=1
+				;;
+			sta:*)
+				[ -d "/sys/class/net/$ifname" ] || pending=1
+				;;
+			esac
 		done
 		[ -n "$pending" ] || break
 		tries=$((tries - 1))
@@ -118,10 +126,18 @@ mtwifi_sync_flowtable() {
 	{
 		flock -x 9 || return 1
 		ft="$(nft list flowtable inet fw4 ft 2>/dev/null)" || return 0
-		for ap in "$@"; do
-			[ -d "/sys/class/net/$ap/brport" ] || continue
-			echo "$ft" | grep -qwF "$ap" && continue
-			logger -t netifd-mtwifi "Reloading fw4 to add $ap to flowtable ft"
+		for iface in "$@"; do
+			ifname="${iface#*:}"
+			case "$iface" in
+			ap:*)
+				[ -d "/sys/class/net/$ifname/brport" ] || continue
+				;;
+			sta:*)
+				[ -d "/sys/class/net/$ifname" ] || continue
+				;;
+			esac
+			echo "$ft" | grep -qwF "$ifname" && continue
+			logger -t netifd-mtwifi "Reloading fw4 to add $ifname to flowtable ft"
 			fw4 -q reload || logger -t netifd-mtwifi "fw4 reload failed"
 			break
 		done
@@ -129,7 +145,7 @@ mtwifi_sync_flowtable() {
 }
 
 drv_mtwifi_setup() {
-	local mtwifi_aps=""
+	local mtwifi_ifaces=""
 	ubus -t 120 wait_for network.interface.lan
 
 	local dev="$1"
@@ -162,8 +178,8 @@ drv_mtwifi_setup() {
 
 	lock -u $LOCK_FILE
 
-	if [ -n "$mtwifi_aps" ]; then
-		mtwifi_sync_flowtable $mtwifi_aps </dev/null >/dev/null 2>&1 &
+	if [ -n "$mtwifi_ifaces" ]; then
+		mtwifi_sync_flowtable $mtwifi_ifaces </dev/null >/dev/null 2>&1 &
 	fi
 }
 

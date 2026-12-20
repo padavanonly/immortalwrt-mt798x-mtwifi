@@ -1,0 +1,120 @@
+diff --git a/mt_wifi/include/mtwifi_of.h b/mt_wifi/include/mtwifi_of.h
+new file mode 100644
+--- /dev/null
++++ b/mt_wifi/include/mtwifi_of.h
+@@ -0,0 +1,69 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef MTWIFI_OF_H
++#define MTWIFI_OF_H
++
++#include <linux/etherdevice.h>
++#include <linux/nvmem-consumer.h>
++#include <linux/of.h>
++#include <linux/of_net.h>
++#include <linux/slab.h>
++
++static inline int mtwifi_get_of_mac_address(RTMP_ADAPTER *pAd, UINT8 band,
++					    UCHAR *addr)
++{
++	POS_COOKIE cookie = (POS_COOKIE)pAd->OS_Cookie;
++	struct device_node *np, *band_np;
++	struct nvmem_cell *cell;
++	struct device *dev;
++	size_t offset = 0x04 + band * 0x06;
++	size_t len;
++	void *data;
++	char name[16];
++	int ret;
++
++	if (!cookie || !cookie->pDev)
++		return -ENODEV;
++
++	dev = cookie->pDev;
++	while (dev && !dev->of_node)
++		dev = dev->parent;
++	if (!dev)
++		return -ENODEV;
++
++	np = dev->of_node;
++	if (band) {
++		snprintf(name, sizeof(name), "band@%u", band);
++		band_np = of_get_child_by_name(np, name);
++		if (band_np) {
++			ret = of_get_mac_address(band_np, addr);
++			of_node_put(band_np);
++			if (!ret && is_valid_ether_addr(addr))
++				return 0;
++		}
++	}
++
++	ret = of_get_mac_address(np, addr);
++	if (!ret && is_valid_ether_addr(addr))
++		return 0;
++
++	cell = of_nvmem_cell_get(np, "eeprom");
++	if (IS_ERR(cell))
++		return PTR_ERR(cell);
++
++	data = nvmem_cell_read(cell, &len);
++	nvmem_cell_put(cell);
++	if (IS_ERR(data))
++		return PTR_ERR(data);
++
++	if (len < offset + MAC_ADDR_LEN) {
++		kfree(data);
++		return -EINVAL;
++	}
++
++	memcpy(addr, (UCHAR *)data + offset, MAC_ADDR_LEN);
++	kfree(data);
++
++	return is_valid_ether_addr(addr) ? 0 : -EINVAL;
++}
++
++#endif
+diff --git a/mt_wifi/embedded/common/eeprom.c b/mt_wifi/embedded/common/eeprom.c
+--- a/mt_wifi/embedded/common/eeprom.c
++++ b/mt_wifi/embedded/common/eeprom.c
+@@ -26,6 +26,7 @@
+ 	Name		Date			Modification logs
+ */
+ #include "rt_config.h"
++#include "mtwifi_of.h"
+ 
+ 
+ #ifdef CONFIG_RT_FIRST_CARD
+@@ -643,6 +644,10 @@ INT NICReadEEPROMParameters(RTMP_ADAPTER *pAd, RTMP_STRING *mac_addr)
+ 	if (pAd->PermanentAddress[0] == 0xff)
+ 		pAd->PermanentAddress[0] = RandomByte(pAd) & 0xf8;
+ 
++	if (!mtwifi_get_of_mac_address(pAd, 0, pAd->PermanentAddress))
++		MTWF_DBG(pAd, DBG_CAT_HW, DBG_SUBCAT_ALL, DBG_LVL_INFO,
++			 "Use the default MAC address from DTS\n");
++
+ 	MTWF_DBG(pAd, DBG_CAT_HW, DBG_SUBCAT_ALL, DBG_LVL_INFO, "E2PROM MAC: ="MACSTR"\n",
+ 			 MAC2STR(pAd->PermanentAddress));
+ 
+diff --git a/mt_wifi/hw_ctrl/cmm_chip_mt.c b/mt_wifi/hw_ctrl/cmm_chip_mt.c
+--- a/mt_wifi/hw_ctrl/cmm_chip_mt.c
++++ b/mt_wifi/hw_ctrl/cmm_chip_mt.c
+@@ -28,6 +28,7 @@
+ 
+ 
+ #include "rt_config.h"
++#include "mtwifi_of.h"
+ 
+ #define BSSID_WCID_TO_REMOVE 1 /* Pat:TODO */
+ 
+@@ -441,7 +442,10 @@ VOID MtAsicSetMbssWdevIfAddrGen3(struct _RTMP_ADAPTER *pAd, struct wifi_dev *wde
+ 			if (NdisEqualMemory(zeroMac, pAd->ExtendMBssAddr[mbss_trans_bss_idx - 1], MAC_ADDR_LEN)) {
+ 				/* band 1 (or afterware) mac addr not assigned */
+-				COPY_MAC_ADDR(if_addr, pAd->CurrentAddress);
+-				if_addr[0] |= (0x1 + ucDbdcIdx);
++				if (ucDbdcIdx == 0 ||
++				    mtwifi_get_of_mac_address(pAd, ucDbdcIdx, if_addr)) {
++					COPY_MAC_ADDR(if_addr, pAd->CurrentAddress);
++					if_addr[0] |= (0x1 + ucDbdcIdx);
++				}
+ 				/* write back to table */
+ 				COPY_MAC_ADDR(pAd->ExtendMBssAddr[mbss_idx - 1], if_addr);
+ 			} else {

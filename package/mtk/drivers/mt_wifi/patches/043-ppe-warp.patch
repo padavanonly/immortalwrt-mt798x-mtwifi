@@ -106,7 +106,7 @@
  	}
 --- a/mt_wifi/os/linux/rt_linux.c
 +++ b/mt_wifi/os/linux/rt_linux.c
-@@ -1947,6 +1947,63 @@
+@@ -1947,6 +1947,77 @@
  #endif
  
  
@@ -130,18 +130,34 @@
 +	ad = RTMP_OS_NETDEV_GET_PRIV((void *)ctx->dev);
 +	wdev = RTMP_OS_NETDEV_GET_WDEV((void *)ctx->dev);
 +	if (!ad || !ad->CommonCfg.whnat_en || !client_tx_allowed(wdev) ||
-+	    wdev->wdev_type != WDEV_TYPE_AP)
++	    (wdev->wdev_type != WDEV_TYPE_AP &&
++	     wdev->wdev_type != WDEV_TYPE_STA))
 +		return -EOPNOTSUPP;
 +
++	/* Ordinary AP clients use hardware lookup. Do not retain entry. */
++	client_fill_txinfo(wdev, NULL, HcGetBandByWdev(wdev), &tx);
 +	NdisAcquireSpinLock(&ad->MacTabLock);
-+	entry = MacTableLookup2(ad, ctx->daddr, wdev);
-+	if (entry && IS_ENTRY_CLIENT(entry) && entry->Sst == SST_ASSOC &&
-+#ifdef A4_CONN
-+	    !IS_ENTRY_A4(entry) &&
++	if (wdev->wdev_type == WDEV_TYPE_STA) {
++#ifdef CONFIG_STA_SUPPORT
++		entry = GetAssociatedAPByWdev(ad, wdev);
++		if (entry && entry->wdev == wdev && IS_ENTRY_PEER_AP(entry) &&
++		    entry->Sst == SST_ASSOC &&
++		    VALID_UCAST_ENTRY_WCID(ad, entry->wcid) &&
++		    ad->tr_ctl.tr_entry[entry->wcid].PortSecured == WPA_802_1X_PORT_SECURED) {
++			allowed = true;
++			tx.wcid = entry->wcid;
++		}
 +#endif
-+	    VALID_UCAST_ENTRY_WCID(ad, entry->wcid) &&
-+	    ad->tr_ctl.tr_entry[entry->wcid].PortSecured == WPA_802_1X_PORT_SECURED)
-+		allowed = true;
++	} else {
++		entry = MacTableLookup2(ad, ctx->daddr, wdev);
++		if (entry && IS_ENTRY_CLIENT(entry) && entry->Sst == SST_ASSOC &&
++#ifdef A4_CONN
++		    !IS_ENTRY_A4(entry) &&
++#endif
++		    VALID_UCAST_ENTRY_WCID(ad, entry->wcid) &&
++		    ad->tr_ctl.tr_entry[entry->wcid].PortSecured == WPA_802_1X_PORT_SECURED)
++			allowed = true;
++	}
 +	NdisReleaseSpinLock(&ad->MacTabLock);
 +	if (!allowed)
 +		return -ENOENT;
@@ -150,8 +166,6 @@
 +	if (idx > 1)
 +		return -EOPNOTSUPP;
 +
-+	/* Ordinary AP clients use hardware lookup. Do not retain entry. */
-+	client_fill_txinfo(wdev, NULL, HcGetBandByWdev(wdev), &tx);
 +	if (tx.ringidx > 3 || tx.bssidx > 0x3f)
 +		return -ERANGE;
 +
@@ -170,7 +184,7 @@
  int RtmpOSNetDevAttach(
  	IN UCHAR OpMode,
  	IN PNET_DEV pNetDev,
-@@ -1965,6 +2022,9 @@
+@@ -1965,6 +2036,9 @@
  		RTMP_DRIVER_CFG80211_REGISTER(pNetDev);
  #endif /* RT_CFG80211_SUPPORT */
  #if (KERNEL_VERSION(2, 6, 31) <= LINUX_VERSION_CODE)
@@ -180,7 +194,7 @@
  		pNetDevOps->ndo_open = pDevOpHook->open;
  		pNetDevOps->ndo_stop = pDevOpHook->stop;
  		pNetDevOps->ndo_start_xmit =
-@@ -2813,7 +2873,7 @@
+@@ -2813,7 +2887,7 @@
  }
  #endif /*CONFIG_FAST_NAT_SUPPORT*/
  
@@ -279,7 +293,7 @@
  #include "l1profile.h"
  
  #ifdef RTMP_UDMA_SUPPORT
-@@ -1785,6 +1788,16 @@
+@@ -1785,6 +1788,18 @@
  	}
  
  #endif /* CONFIG_WIFI_PKT_FWD */
@@ -288,7 +302,9 @@
 +		struct wifi_dev *rx_wdev = RTMP_OS_NETDEV_GET_WDEV(RTPKT_TO_OSPKT(pRxPkt)->dev);
 +
 +		RTMP_SET_PACKET_TYPE(pRxPkt, TX_DATA);
-+		if (pAd->CommonCfg.whnat_en && rx_wdev && rx_wdev->wdev_type == WDEV_TYPE_AP &&
++		if (pAd->CommonCfg.whnat_en && rx_wdev &&
++		    (rx_wdev->wdev_type == WDEV_TYPE_AP ||
++		     rx_wdev->wdev_type == WDEV_TYPE_STA) &&
 +		    (hc_get_chip_cap(pAd->hdev_ctrl)->tkn_info.feature & TOKEN_RX))
 +			mtk_ppe_wifi_rx_check(RTPKT_TO_OSPKT(pRxPkt));
 +	}

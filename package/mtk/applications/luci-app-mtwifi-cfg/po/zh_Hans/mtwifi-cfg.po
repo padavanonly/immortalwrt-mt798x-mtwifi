@@ -72,3 +72,9 @@ msgstr "覆盖默认 MAC 地址 - 可用地址的范围可能受限于驱动"
 
 msgid "Enables The 802.11k standard provides information to discover the best available access point"
 msgstr "启用 802.11k 自动寻找发现最佳可用接入点的信息"
+
+msgid "Guest Mode"
+msgstr "访客模式"
+
+msgid "Use a shared guest network with DHCP, DNS and NAT access to WAN. Access to LAN and router services is blocked."
+msgstr "使用共享访客网络，提供 DHCP、DNS 和经 NAT 访问 WAN。禁止访问 LAN 和路由器的其他服务。"

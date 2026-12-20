@@ -11,34 +11,91 @@ static inline int mtk_ioctl(const char *ifname, int cmd, struct iwreq *wrq)
 	return iwinfo_ioctl(cmd, wrq);
 }
 
-static const char *mtk_dev2phy(const char *devname)
+static int mtk_is_vif(const char *devname)
 {
-	const char *phy = NULL;
-	struct uci_section *s;
+	const char *p;
 
-	if (strstr(devname,"ra") || strstr(devname,"apcli"))
-		return devname;
+	if (!strncmp(devname, "apcli", 5))
+		return 1;
+
+	if (strncmp(devname, "ra", 2))
+		return 0;
+
+	p = devname + 2;
+	if (*p && strchr("xiyez", *p))
+		p++;
+
+	return *p >= '0' && *p <= '9';
+}
+
+static struct uci_section *mtk_get_radio(const char *devname)
+{
+	struct uci_section *s;
+	char radio[64] = {};
 
 	s = iwinfo_uci_get_radio(devname, "mtwifi");
+	if (s || !mtk_is_vif(devname))
+		return s;
+
+	if (iwinfo_ubus_query(devname, "device", radio, sizeof(radio)) || !radio[0])
+		return NULL;
+
+	return iwinfo_uci_get_radio(radio, "mtwifi");
+}
+
+static int mtk_get_band(const char *devname, char *buf, size_t len)
+{
+	struct uci_section *s = mtk_get_radio(devname);
+	const char *band;
+	int ret = -1;
+
+	if (s) {
+		band = uci_lookup_option_string(uci_ctx, s, "band");
+		if (band && *band) {
+			snprintf(buf, len, "%s", band);
+			ret = 0;
+		}
+	}
+
+	iwinfo_uci_free();
+	return ret;
+}
+
+static const char *mtk_dev2phy(const char *devname)
+{
+	static char phy[IFNAMSIZ];
+	struct uci_section *s;
+	const char *opt;
+
+	if (mtk_is_vif(devname))
+		return devname;
+
+	s = mtk_get_radio(devname);
 	if (!s)
 		goto out;
-	
-	phy = uci_lookup_option_string(uci_ctx, s, "phy");
+
+	opt = uci_lookup_option_string(uci_ctx, s, "phy");
+	if (!opt)
+		goto out;
+
+	snprintf(phy, sizeof(phy), "%s", opt);
+	iwinfo_uci_free();
+	return phy;
 
 out:
 	iwinfo_uci_free();
-	return phy;
+	return NULL;
 }
 
 static int mtk_probe(const char *dev)
 {
-	const char *phy = NULL;
 	struct uci_section *s;
+	const char *phy;
 
-	if (strstr(dev,"ra") || strstr(dev,"apcli"))
+	if (mtk_is_vif(dev))
 		return true;
 
-	s = iwinfo_uci_get_radio(dev, "mtwifi");
+	s = mtk_get_radio(dev);
 	if (!s)
 		goto out;
 
@@ -824,28 +881,20 @@ static int mtk_get_hwmodelist(const char *dev, int *buf)
 	const char *ifname;
 	char chans[IWINFO_BUFSIZE] = { 0 };
 	struct iwinfo_freqlist_entry *e = NULL;
-	struct uci_section *s;
-	const char* band = NULL;
+	char band[4] = {};
 	int len = 0;
 
 	*buf = 0;
 
-	/* get hwmode base on uci band config */
-	s = iwinfo_uci_get_radio(dev, "mtwifi");
-	if (!s)
-		goto uciout;
-	
-	band = uci_lookup_option_string(uci_ctx, s, "band");
-
-uciout:
-	iwinfo_uci_free();
-
-	if (band) {
-		if (!strcmp(band,"2g"))
+	if (!mtk_get_band(dev, band, sizeof(band))) {
+		if (!strcmp(band, "2g")) {
 			*buf = (IWINFO_80211_N | IWINFO_80211_AX);
-		else if (!strcmp(band,"5g"))
+			return 0;
+		}
+		if (!strcmp(band, "5g")) {
 			*buf = (IWINFO_80211_AC | IWINFO_80211_AX);
-		return 0;
+			return 0;
+		}
 	}
 
 	/* get hwmode base on iwrange */
@@ -878,29 +927,21 @@ static int mtk_get_htmodelist(const char *dev, int *buf)
 	const char *ifname;
 	char chans[IWINFO_BUFSIZE] = { 0 };
 	struct iwinfo_freqlist_entry *e = NULL;
-	struct uci_section *s;
-	const char* band = NULL;
+	char band[4] = {};
 	int len = 0;
 
 	*buf = 0;
 
-	/* get htmode base on uci band config */
-	s = iwinfo_uci_get_radio(dev, "mtwifi");
-	if (!s)
-		goto uciout;
-	
-	band = uci_lookup_option_string(uci_ctx, s, "band");
-
-uciout:
-	iwinfo_uci_free();
-
-	if (band) {
-		if (!strcmp(band,"2g"))
+	if (!mtk_get_band(dev, band, sizeof(band))) {
+		if (!strcmp(band, "2g")) {
 			*buf = (IWINFO_HTMODE_HT20 | IWINFO_HTMODE_HT40 | IWINFO_HTMODE_HE20 | IWINFO_HTMODE_HE40);
-		else if (!strcmp(band,"5g"))
-			*buf = (IWINFO_HTMODE_VHT20 | IWINFO_HTMODE_VHT40 | IWINFO_HTMODE_VHT80 | IWINFO_HTMODE_VHT160
-			| IWINFO_HTMODE_HE20 | IWINFO_HTMODE_HE40 | IWINFO_HTMODE_HE80 | IWINFO_HTMODE_HE160);
-		return 0;
+			return 0;
+		}
+		if (!strcmp(band, "5g")) {
+			*buf = (IWINFO_HTMODE_VHT20 | IWINFO_HTMODE_VHT40 | IWINFO_HTMODE_VHT80 | IWINFO_HTMODE_VHT160 |
+				IWINFO_HTMODE_HE20 | IWINFO_HTMODE_HE40 | IWINFO_HTMODE_HE80 | IWINFO_HTMODE_HE160);
+			return 0;
+		}
 	}
 
 	/* get htmode base on iwrange */

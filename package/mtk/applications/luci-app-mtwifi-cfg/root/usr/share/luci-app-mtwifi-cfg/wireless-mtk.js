@@ -295,6 +295,81 @@ function next_free_sid(offset) {
 	return sid;
 }
 
+const MTWIFI_GUEST_NETWORK = 'mtwifi_guest';
+const MTWIFI_GUEST_SECTIONS = [
+	[ 'firewall', 'mtwifi_guest_dns' ],
+	[ 'firewall', 'mtwifi_guest_dhcp' ],
+	[ 'firewall', 'mtwifi_guest_wan' ],
+	[ 'firewall', 'mtwifi_guest' ],
+	[ 'dhcp', 'mtwifi_guest' ],
+	[ 'network', 'mtwifi_guest' ],
+	[ 'network', 'mtwifi_guest_dev' ]
+];
+
+function ensure_mtwifi_guest_section(config, section, type) {
+	if (uci.get(config, section) == null)
+		uci.add(config, type, section);
+}
+
+function sync_mtwifi_guest() {
+	const enabled = uci.sections('wireless', 'wifi-iface').some(function(iface) {
+		return iface.guest == '1' && uci.get('wireless', iface.device, 'type') == 'mtwifi';
+	});
+
+	if (!enabled) {
+		MTWIFI_GUEST_SECTIONS.forEach(function(section) {
+			uci.remove(section[0], section[1]);
+		});
+		return;
+	}
+
+	ensure_mtwifi_guest_section('network', 'mtwifi_guest_dev', 'device');
+	uci.set('network', 'mtwifi_guest_dev', 'type', 'bridge');
+	uci.set('network', 'mtwifi_guest_dev', 'name', 'br-mtwifi-guest');
+
+	ensure_mtwifi_guest_section('network', MTWIFI_GUEST_NETWORK, 'interface');
+	uci.set('network', MTWIFI_GUEST_NETWORK, 'proto', 'static');
+	uci.set('network', MTWIFI_GUEST_NETWORK, 'device', 'br-mtwifi-guest');
+	uci.set('network', MTWIFI_GUEST_NETWORK, 'ipaddr', '192.168.100.1');
+	uci.set('network', MTWIFI_GUEST_NETWORK, 'netmask', '255.255.255.0');
+
+	ensure_mtwifi_guest_section('dhcp', MTWIFI_GUEST_NETWORK, 'dhcp');
+	uci.set('dhcp', MTWIFI_GUEST_NETWORK, 'interface', MTWIFI_GUEST_NETWORK);
+	uci.set('dhcp', MTWIFI_GUEST_NETWORK, 'start', '100');
+	uci.set('dhcp', MTWIFI_GUEST_NETWORK, 'limit', '150');
+	uci.set('dhcp', MTWIFI_GUEST_NETWORK, 'leasetime', '12h');
+	uci.set('dhcp', MTWIFI_GUEST_NETWORK, 'dhcpv4', 'server');
+	uci.set('dhcp', MTWIFI_GUEST_NETWORK, 'dhcpv6', 'disabled');
+	uci.set('dhcp', MTWIFI_GUEST_NETWORK, 'ra', 'disabled');
+	uci.set('dhcp', MTWIFI_GUEST_NETWORK, 'ndp', 'disabled');
+
+	ensure_mtwifi_guest_section('firewall', MTWIFI_GUEST_NETWORK, 'zone');
+	uci.set('firewall', MTWIFI_GUEST_NETWORK, 'name', MTWIFI_GUEST_NETWORK);
+	uci.set('firewall', MTWIFI_GUEST_NETWORK, 'network', [ MTWIFI_GUEST_NETWORK ]);
+	uci.set('firewall', MTWIFI_GUEST_NETWORK, 'input', 'REJECT');
+	uci.set('firewall', MTWIFI_GUEST_NETWORK, 'output', 'ACCEPT');
+	uci.set('firewall', MTWIFI_GUEST_NETWORK, 'forward', 'REJECT');
+
+	ensure_mtwifi_guest_section('firewall', 'mtwifi_guest_wan', 'forwarding');
+	uci.set('firewall', 'mtwifi_guest_wan', 'src', MTWIFI_GUEST_NETWORK);
+	uci.set('firewall', 'mtwifi_guest_wan', 'dest', 'wan');
+
+	ensure_mtwifi_guest_section('firewall', 'mtwifi_guest_dhcp', 'rule');
+	uci.set('firewall', 'mtwifi_guest_dhcp', 'name', 'Allow-MTWIFI-Guest-DHCP');
+	uci.set('firewall', 'mtwifi_guest_dhcp', 'src', MTWIFI_GUEST_NETWORK);
+	uci.set('firewall', 'mtwifi_guest_dhcp', 'proto', 'udp');
+	uci.set('firewall', 'mtwifi_guest_dhcp', 'dest_port', '67');
+	uci.set('firewall', 'mtwifi_guest_dhcp', 'family', 'ipv4');
+	uci.set('firewall', 'mtwifi_guest_dhcp', 'target', 'ACCEPT');
+
+	ensure_mtwifi_guest_section('firewall', 'mtwifi_guest_dns', 'rule');
+	uci.set('firewall', 'mtwifi_guest_dns', 'name', 'Allow-MTWIFI-Guest-DNS');
+	uci.set('firewall', 'mtwifi_guest_dns', 'src', MTWIFI_GUEST_NETWORK);
+	uci.set('firewall', 'mtwifi_guest_dns', 'proto', [ 'tcp', 'udp' ]);
+	uci.set('firewall', 'mtwifi_guest_dns', 'dest_port', '53');
+	uci.set('firewall', 'mtwifi_guest_dns', 'target', 'ACCEPT');
+}
+
 function add_dependency_permutations(o, deps) {
 	let res = [{}];
 
@@ -376,14 +451,15 @@ var CBIWifiFrequencyValue = form.Value.extend({
 
 			const hwmodelist = L.toArray(wifidevs ? wifidevs.getHWModes() : null)
 				.reduce(function(o, v) { o[v] = true; return o; }, {});
+			const isMtwifi = uci.get('wireless', section_id, 'type') == 'mtwifi';
 
 			// Define supported modes
 			this.modes = [
 				'', 'Legacy', { available: hwmodelist.a || hwmodelist.b || hwmodelist.g },
 				'n', 'N', { available: hwmodelist.n },
-				'ac', 'AC', { available: L.hasSystemFeature('hostapd', '11ac') && hwmodelist.ac },
-				'ax', 'AX', { available: L.hasSystemFeature('hostapd', '11ax') && hwmodelist.ax },
-				'be', 'BE', { available: L.hasSystemFeature('hostapd', '11be') && hwmodelist.be }
+				'ac', 'AC', { available: (isMtwifi || L.hasSystemFeature('hostapd', '11ac')) && hwmodelist.ac },
+				'ax', 'AX', { available: (isMtwifi || L.hasSystemFeature('hostapd', '11ax')) && hwmodelist.ax },
+				'be', 'BE', { available: (isMtwifi || L.hasSystemFeature('hostapd', '11be')) && hwmodelist.be }
 			];
 
 			// Create a list of HT modes based on device capabilities
@@ -513,10 +589,13 @@ var CBIWifiFrequencyValue = form.Value.extend({
 		const band = elem.querySelector('.band');
 		const chan = elem.querySelector('.channel');
 		const bwdt = elem.querySelector('.htmode');
-		const htval = uci.get('wireless', section_id, 'htmode');
+		let htval = uci.get('wireless', section_id, 'htmode');
 		const hwval = uci.get('wireless', section_id, 'hwmode');
 		const chval = uci.get('wireless', section_id, 'channel');
 		const bandval = uci.get('wireless', section_id, 'band');
+
+		if (!htval && uci.get('wireless', section_id, 'type') == 'mtwifi')
+			htval = bandval == '5g' ? 'HE160' : 'HE40';
 
 		this.setValues(mode, this.modes);
 
@@ -623,7 +702,10 @@ var CBIWifiFrequencyValue = form.Value.extend({
 	},
 
 	write: function(section_id, value) {
-		uci.set('wireless', section_id, 'htmode', value[0] || null);
+		let htmode = value[0];
+		if (!htmode && uci.get('wireless', section_id, 'type') == 'mtwifi')
+			htmode = value[1] == '5g' ? 'HE160' : 'HE40';
+		uci.set('wireless', section_id, 'htmode', htmode || null);
 
 		this.useBandOption ?
 			uci.set('wireless', section_id, 'band', value[1]) : 
@@ -898,6 +980,7 @@ return view.extend({
 
 		m = new form.Map('wireless');
 		m.chain('network');
+		m.chain('dhcp');
 		m.chain('firewall');
 
 		s = m.section(form.GridSection, 'wifi-device', _('Wireless Overview'));
@@ -1187,6 +1270,8 @@ return view.extend({
 				o.rmempty = true;
 				o.multiple = true;
 				o.novirtual = true;
+				if (hwtype == 'mtwifi')
+					o.depends({ guest: '1', '!reverse': true });
 				o.write = function(section_id, value) {
 					return network.getDevice(section_id).then(L.bind(function(dev) {
 						const old_networks = dev.getNetworks().reduce(function(o, v) { o[v.getName()] = v; return o; }, {});
@@ -1394,6 +1479,36 @@ return view.extend({
 					o = ss.taboption('general', form.Flag, 'wmm', _('WMM Mode'));
 					o.depends('mode', 'ap');
 					o.default = o.enabled;
+
+					o = ss.taboption('general', form.Flag, 'guest', _('Guest Mode'), _('Use a shared guest network with DHCP, DNS and NAT access to WAN. Access to LAN and router services is blocked.'));
+					o.depends('mode', 'ap');
+					o.default = o.disabled;
+					o.rmempty = false;
+					o.write = function(section_id, value) {
+						const enabled = (value == '1');
+						const was_enabled = (uci.get('wireless', section_id, 'guest') == '1');
+
+						if (enabled && !was_enabled) {
+							const previous = L.toArray(uci.get('wireless', section_id, 'network')).filter(function(name) {
+								return name && name != MTWIFI_GUEST_NETWORK;
+							});
+							uci.set('wireless', section_id, 'guest_network', previous.length ? previous : [ 'lan' ]);
+						}
+
+						uci.set('wireless', section_id, 'guest', enabled ? '1' : '0');
+						if (enabled) {
+							uci.set('wireless', section_id, 'network', [ MTWIFI_GUEST_NETWORK ]);
+						}
+						else {
+							const previous = L.toArray(uci.get('wireless', section_id, 'guest_network')).filter(function(name) {
+								return name && name != MTWIFI_GUEST_NETWORK;
+							});
+							uci.set('wireless', section_id, 'network', previous.length ? previous : [ 'lan' ]);
+							uci.unset('wireless', section_id, 'guest_network');
+						}
+
+						sync_mtwifi_guest();
+					};
 
 					o = ss.taboption('advanced', form.Flag, 'isolate', _('Isolate Clients'));
 					o.depends('mode', 'ap');
@@ -2442,7 +2557,9 @@ return view.extend({
 			}
 
 			document.querySelector('.cbi-section-table-row[data-sid="%s"]'.format(section_id)).style.opacity = 0.5;
-			return form.TypedSection.prototype.handleRemove.apply(this, [section_id, ev]);
+			uci.remove('wireless', section_id);
+			sync_mtwifi_guest();
+			return this.map.save(null, true);
 		};
 
 		s.handleScan = function(radioDev, ev) {
@@ -2722,14 +2839,27 @@ return view.extend({
 					uci.set('wireless', section_id, 'encryption', 'none');
 				}
 
+				sync_mtwifi_guest();
 				return network.addNetwork(nameval, { proto: 'dhcp' }).then(function(net) {
 					firewall.deleteNetwork(net.getName());
 
+					const devicePromise = isMtwifi ? radioDev.getWifiNetwork(section_id).then(function(wifiNet) {
+						return wifiNet.getIfname();
+					}).catch(function() {
+						return null;
+					}).then(function(ifname) {
+						if (!ifname || /^\w+\.network\d+$/.test(ifname))
+							ifname = /^rax/.test(radioDev.get('phy') || '') ? 'apclix0' : 'apcli0';
+
+						net.set('device', ifname);
+					}) : Promise.resolve();
 					const zonePromise = zoneval ?
 						firewall.getZone(zoneval).then(function(zone) { return zone || firewall.addZone(zoneval); })
 						: Promise.resolve();
 
-					return zonePromise.then(function(zone) {
+					return devicePromise.then(function() {
+						return zonePromise;
+					}).then(function(zone) {
 						if (zone)
 							zone.addNetwork(net.getName());
 					});
