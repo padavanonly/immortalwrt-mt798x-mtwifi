@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
+
+#include "mt7981b-qihoo-360t7.dts"
+
+/ {
+	compatible = "qihoo,360t7-legacy", "qihoo,360t7", "mediatek,mt7981";
+};
+
+&{/chosen} {
+	/delete-property/ bootargs-append;
+	/delete-property/ rootdisk;
+};
+
+&partitions {
+	partition@580000 {
+		/delete-property/ compatible;
+		/delete-node/ volumes;
+	};
+};

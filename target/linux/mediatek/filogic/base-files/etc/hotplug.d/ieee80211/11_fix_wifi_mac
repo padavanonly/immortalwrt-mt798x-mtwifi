@@ -8,6 +8,7 @@ PHYNBR=${DEVPATH##*/phy}
 . /lib/functions/system.sh
 
 board=$(board_name)
+board=${board%-legacy}
 
 case "$board" in
 	abt,asr3000)

@@ -1,0 +1,17 @@
+// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
+
+#include "mt7981b-jcg-q30-pro.dts"
+
+/ {
+	compatible = "jcg,q30-pro-legacy", "jcg,q30-pro", "mediatek,mt7981";
+};
+
+&{/chosen} {
+	/delete-property/ bootargs-append;
+	/delete-property/ rootdisk;
+};
+
+&ubi {
+	/delete-property/ compatible;
+	/delete-node/ volumes;
+};

@@ -1,0 +1,24 @@
+// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
+
+#include "mt7981b-nokia-ea0326gmp.dts"
+
+/ {
+	compatible = "nokia,ea0326gmp-legacy", "nokia,ea0326gmp", "mediatek,mt7981";
+};
+
+&{/chosen} {
+	/delete-property/ bootargs;
+	/delete-property/ rootdisk;
+};
+
+&spi0 {
+	flash@0 {
+		partitions {
+			partition@980000 {
+				/delete-property/ compatible;
+				reg = <0x980000 0x6e00000>;
+				/delete-node/ volumes;
+			};
+		};
+	};
+};

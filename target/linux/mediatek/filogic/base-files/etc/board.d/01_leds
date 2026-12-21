@@ -2,6 +2,7 @@
 . /lib/functions/uci-defaults.sh
 
 board=$(board_name)
+board=${board%-legacy}
 
 board_config_update
 

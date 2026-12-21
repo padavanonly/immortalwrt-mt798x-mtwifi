@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
+
+#include "mt7981b-xiaomi-mi-router-wr30u-ubootmod.dts"
+
+/ {
+	compatible = "xiaomi,mi-router-wr30u-ubootmod-legacy", "xiaomi,mi-router-wr30u-ubootmod", "mediatek,mt7981";
+};
+
+&{/chosen} {
+	/delete-property/ bootargs-append;
+	/delete-property/ rootdisk;
+};
+
+&partitions {
+	partition@600000 {
+		/delete-property/ compatible;
+		/delete-node/ volumes;
+	};
+};

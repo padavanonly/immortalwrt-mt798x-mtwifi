@@ -1,0 +1,24 @@
+// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
+
+#include "mt7981b-abt-asr3000.dts"
+
+/ {
+	compatible = "abt,asr3000-legacy", "abt,asr3000", "mediatek,mt7981";
+};
+
+&{/chosen} {
+	/delete-property/ bootargs;
+	/delete-property/ rootdisk;
+};
+
+&spi0 {
+	flash@0 {
+		partitions {
+			partition@580000 {
+				/delete-property/ compatible;
+				reg = <0x580000 0x6e80000>;
+				/delete-node/ volumes;
+			};
+		};
+	};
+};

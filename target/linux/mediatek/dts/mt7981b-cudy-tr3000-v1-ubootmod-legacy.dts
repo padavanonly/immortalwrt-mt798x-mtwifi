@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: (GPL-2.0 OR MIT)
+
+#include "mt7981b-cudy-tr3000-v1-ubootmod.dts"
+
+/ {
+	compatible = "cudy,tr3000-v1-ubootmod-legacy", "cudy,tr3000-v1-ubootmod", "mediatek,mt7981";
+};
+
+&{/chosen} {
+	/delete-property/ bootargs;
+	/delete-property/ rootdisk;
+};
+
+&ubi {
+	/delete-property/ compatible;
+	reg = <0x5c0000 0x7000000>;
+	/delete-node/ volumes;
+};
