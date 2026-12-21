@@ -67,10 +67,28 @@ grep -q '^CONFIG_MTK_WIFI_DRIVER=y' "$FRAGMENT" || {
 
 echo '# CONFIG_MTK_FAST_NAT_SUPPORT is not set' >> "$FRAGMENT"
 
+# Override wireless packages selected by the device profile.
+DISABLED_PACKAGES="
+	kmod-mt76 kmod-mt76-core kmod-mt76-connac kmod-mt76-usb kmod-mt76-sdio mt76-test
+	kmod-mt7915e kmod-mt7915-firmware kmod-mt7916-firmware
+	kmod-mt7981-firmware kmod-mt7986-firmware
+	mt7981-wo-firmware mt7986-wo-firmware mt7988-wo-firmware
+"
+for pkg in $DISABLED_PACKAGES; do
+	echo "# CONFIG_PACKAGE_$pkg is not set"
+done >> "$FRAGMENT"
+
 "$TOPDIR/scripts/kconfig.pl" '+' "$CONFIG_FILE" "$FRAGMENT" > "$MERGED"
 cp "$CONFIG_FILE" "$TOPDIR/.config.before-mtwifi"
 cp "$MERGED" "$CONFIG_FILE"
 make -C "$TOPDIR" defconfig
+
+for pkg in $DISABLED_PACKAGES; do
+	if grep -q "^CONFIG_PACKAGE_$pkg=[ym]$" "$CONFIG_FILE"; then
+		echo "Package $pkg was re-enabled by defconfig. Check package dependencies." >&2
+		exit 1
+	fi
+done
 
 echo "Imported MTWiFi/WARP settings from $REFERENCE"
 echo "Backup saved to $TOPDIR/.config.before-mtwifi"
