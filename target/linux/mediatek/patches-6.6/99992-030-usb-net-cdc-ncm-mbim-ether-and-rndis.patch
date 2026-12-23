@@ -1,0 +1,2614 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 16:00:00 +0800
+Subject: [PATCH] net: usb: add CDC/RNDIS zerocopy, bounded SG TX, and WWAN offload fixes
+
+Consolidate CDC NCM/MBIM/Ether, Huawei CDC NCM, and RNDIS host changes for
+page-fragment RX zerocopy, bounded SG TX, idle-gap flushing, and 6.6.164 sync.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+diff --git a/drivers/net/usb/cdc_ether.c b/drivers/net/usb/cdc_ether.c
+--- a/drivers/net/usb/cdc_ether.c
++++ b/drivers/net/usb/cdc_ether.c
+@@ -458,6 +458,13 @@ int usbnet_cdc_bind(struct usbnet *dev, struct usb_interface *intf)
+ 		return status;
+ 	}
+ 
++	if (!dev->driver_info->tx_fixup &&
++	    usb_device_no_sg_constraint(dev->udev)) {
++		dev->can_dma_sg = 1;
++		dev->net->features |= NETIF_F_SG;
++		dev->net->hw_features |= NETIF_F_SG;
++	}
++
+ 	return 0;
+ }
+ EXPORT_SYMBOL_GPL(usbnet_cdc_bind);
+@@ -579,6 +586,24 @@ static const struct driver_info wwan_info = {
+ #define TPLINK_VENDOR_ID	0x2357
+ #define AQUANTIA_VENDOR_ID	0x2eca
+ #define ASIX_VENDOR_ID		0x0b95
++#define QUECTEL_VENDOR_ID	0x2c7c
++#define FIBOCOM_VENDOR_ID	0x2cb7
++#define FIBOCOM_UNISOC_VENDOR_ID 0x3763
++#define FIBOCOM_ALT_VENDOR_ID	0x3c93
++#define SIMCOM_VENDOR_ID	0x1e0e
++#define SIERRA_VENDOR_ID	0x1199
++#define MEIG_VENDOR_ID		0x2dee
++#define GOSUNCN_VENDOR_ID	0x305a
++#define TDTECH_VENDOR_ID	0x3466
++#define MEDIATEK_VENDOR_ID	0x0e8d
++#define UNISOC_VENDOR_ID	0x1782
++#define QUALCOMM_VENDOR_ID	0x05c6
++#define NEOWAY_VENDOR_ID	0x2949
++#define LONGSUNG_VENDOR_ID	0x1c9e
++#define ROLLING_VENDOR_ID	0x33f8
++#define FOXCONN_VENDOR_ID	0x0489
++#define CINTERION_VENDOR_ID	0x1e2d
++
+ 
+ static const struct usb_device_id	products[] = {
+ /* BLACKLIST !!
+@@ -955,6 +980,115 @@ static const struct usb_device_id	products[] = {
+ 				      USB_CDC_SUBCLASS_ETHERNET,
+ 				      USB_CDC_PROTO_NONE),
+ 	.driver_info = (unsigned long)&ami_bmc_info,
++}, {
++	/* 5G/LTE WWAN modems exposing standard CDC-ECM Ethernet interfaces */
++	/* Quectel 5G/LTE CDC-ECM */
++	USB_VENDOR_AND_INTERFACE_INFO(QUECTEL_VENDOR_ID, USB_CLASS_COMM,
++				      USB_CDC_SUBCLASS_ETHERNET,
++				      USB_CDC_PROTO_NONE),
++	.driver_info = (unsigned long)&wwan_info,
++}, {
++	/* Fibocom 5G/LTE CDC-ECM */
++	USB_VENDOR_AND_INTERFACE_INFO(FIBOCOM_VENDOR_ID, USB_CLASS_COMM,
++				      USB_CDC_SUBCLASS_ETHERNET,
++				      USB_CDC_PROTO_NONE),
++	.driver_info = (unsigned long)&wwan_info,
++}, {
++	/* Fibocom Unisoc 5G/LTE CDC-ECM */
++	USB_VENDOR_AND_INTERFACE_INFO(FIBOCOM_UNISOC_VENDOR_ID, USB_CLASS_COMM,
++				      USB_CDC_SUBCLASS_ETHERNET,
++				      USB_CDC_PROTO_NONE),
++	.driver_info = (unsigned long)&wwan_info,
++}, {
++	/* Fibocom alternate 5G/LTE CDC-ECM */
++	USB_VENDOR_AND_INTERFACE_INFO(FIBOCOM_ALT_VENDOR_ID, USB_CLASS_COMM,
++				      USB_CDC_SUBCLASS_ETHERNET,
++				      USB_CDC_PROTO_NONE),
++	.driver_info = (unsigned long)&wwan_info,
++}, {
++	/* SIMCom 5G/LTE CDC-ECM */
++	USB_VENDOR_AND_INTERFACE_INFO(SIMCOM_VENDOR_ID, USB_CLASS_COMM,
++				      USB_CDC_SUBCLASS_ETHERNET,
++				      USB_CDC_PROTO_NONE),
++	.driver_info = (unsigned long)&wwan_info,
++}, {
++	/* Sierra Wireless 5G/LTE CDC-ECM */
++	USB_VENDOR_AND_INTERFACE_INFO(SIERRA_VENDOR_ID, USB_CLASS_COMM,
++				      USB_CDC_SUBCLASS_ETHERNET,
++				      USB_CDC_PROTO_NONE),
++	.driver_info = (unsigned long)&wwan_info,
++}, {
++	/* MeiG 5G/LTE CDC-ECM */
++	USB_VENDOR_AND_INTERFACE_INFO(MEIG_VENDOR_ID, USB_CLASS_COMM,
++				      USB_CDC_SUBCLASS_ETHERNET,
++				      USB_CDC_PROTO_NONE),
++	.driver_info = (unsigned long)&wwan_info,
++}, {
++	/* Gosuncn 5G/LTE CDC-ECM */
++	USB_VENDOR_AND_INTERFACE_INFO(GOSUNCN_VENDOR_ID, USB_CLASS_COMM,
++				      USB_CDC_SUBCLASS_ETHERNET,
++				      USB_CDC_PROTO_NONE),
++	.driver_info = (unsigned long)&wwan_info,
++}, {
++	/* TD Tech (MT5700/MT5700M) CDC-ECM */
++	USB_VENDOR_AND_INTERFACE_INFO(TDTECH_VENDOR_ID, USB_CLASS_COMM,
++				      USB_CDC_SUBCLASS_ETHERNET,
++				      USB_CDC_PROTO_NONE),
++	.driver_info = (unsigned long)&wwan_info,
++}, {
++	/* Huawei standard CDC-ECM (USB_CDC_PROTO_NONE) */
++	USB_VENDOR_AND_INTERFACE_INFO(HUAWEI_VENDOR_ID, USB_CLASS_COMM,
++				      USB_CDC_SUBCLASS_ETHERNET,
++				      USB_CDC_PROTO_NONE),
++	.driver_info = (unsigned long)&wwan_info,
++}, {
++	/* MediaTek 5G/LTE CDC-ECM */
++	USB_VENDOR_AND_INTERFACE_INFO(MEDIATEK_VENDOR_ID, USB_CLASS_COMM,
++				      USB_CDC_SUBCLASS_ETHERNET,
++				      USB_CDC_PROTO_NONE),
++	.driver_info = (unsigned long)&wwan_info,
++}, {
++	/* Unisoc 5G/LTE CDC-ECM */
++	USB_VENDOR_AND_INTERFACE_INFO(UNISOC_VENDOR_ID, USB_CLASS_COMM,
++				      USB_CDC_SUBCLASS_ETHERNET,
++				      USB_CDC_PROTO_NONE),
++	.driver_info = (unsigned long)&wwan_info,
++}, {
++	/* Qualcomm reference 5G/LTE CDC-ECM */
++	USB_VENDOR_AND_INTERFACE_INFO(QUALCOMM_VENDOR_ID, USB_CLASS_COMM,
++				      USB_CDC_SUBCLASS_ETHERNET,
++				      USB_CDC_PROTO_NONE),
++	.driver_info = (unsigned long)&wwan_info,
++}, {
++	/* Neoway 5G/LTE CDC-ECM */
++	USB_VENDOR_AND_INTERFACE_INFO(NEOWAY_VENDOR_ID, USB_CLASS_COMM,
++				      USB_CDC_SUBCLASS_ETHERNET,
++				      USB_CDC_PROTO_NONE),
++	.driver_info = (unsigned long)&wwan_info,
++}, {
++	/* LongSung 5G/LTE CDC-ECM */
++	USB_VENDOR_AND_INTERFACE_INFO(LONGSUNG_VENDOR_ID, USB_CLASS_COMM,
++				      USB_CDC_SUBCLASS_ETHERNET,
++				      USB_CDC_PROTO_NONE),
++	.driver_info = (unsigned long)&wwan_info,
++}, {
++	/* Rolling Wireless 5G/LTE CDC-ECM */
++	USB_VENDOR_AND_INTERFACE_INFO(ROLLING_VENDOR_ID, USB_CLASS_COMM,
++				      USB_CDC_SUBCLASS_ETHERNET,
++				      USB_CDC_PROTO_NONE),
++	.driver_info = (unsigned long)&wwan_info,
++}, {
++	/* Foxconn 5G/LTE CDC-ECM */
++	USB_VENDOR_AND_INTERFACE_INFO(FOXCONN_VENDOR_ID, USB_CLASS_COMM,
++				      USB_CDC_SUBCLASS_ETHERNET,
++				      USB_CDC_PROTO_NONE),
++	.driver_info = (unsigned long)&wwan_info,
++}, {
++	/* Cinterion/Thales 5G/LTE CDC-ECM */
++	USB_VENDOR_AND_INTERFACE_INFO(CINTERION_VENDOR_ID, USB_CLASS_COMM,
++				      USB_CDC_SUBCLASS_ETHERNET,
++				      USB_CDC_PROTO_NONE),
++	.driver_info = (unsigned long)&wwan_info,
+ }, {
+ 	USB_INTERFACE_INFO(USB_CLASS_COMM, USB_CDC_SUBCLASS_ETHERNET,
+ 			USB_CDC_PROTO_NONE),
+diff --git a/drivers/net/usb/cdc_mbim.c b/drivers/net/usb/cdc_mbim.c
+--- a/drivers/net/usb/cdc_mbim.c
++++ b/drivers/net/usb/cdc_mbim.c
+@@ -26,6 +26,11 @@
+ /* alternative VLAN for IP session 0 if not untagged */
+ #define MBIM_IPS0_VID	4094
+ 
++static uint __read_mostly rx_frag_thresh = 512;
++module_param(rx_frag_thresh, uint, 0644);
++MODULE_PARM_DESC(rx_frag_thresh,
++		 "Minimum datagram length for MBIM RX page-frag header split (default 512; min 144, 0=off)");
++
+ /* driver specific data - must match cdc_ncm usage */
+ struct cdc_mbim_state {
+ 	struct cdc_ncm_ctx *ctx;
+@@ -187,7 +192,9 @@ static int cdc_mbim_bind(struct usbnet *dev, struct usb_interface *intf)
+ 	dev->net->flags |= IFF_NOARP;
+ 
+ 	/* no need to put the VLAN tci in the packet headers */
+-	dev->net->features |= NETIF_F_HW_VLAN_CTAG_TX | NETIF_F_HW_VLAN_CTAG_FILTER;
++	dev->net->features |= NETIF_F_HW_VLAN_CTAG_TX | NETIF_F_HW_VLAN_CTAG_FILTER | NETIF_F_SG;
++	dev->net->hw_features |= NETIF_F_SG;
++	dev->net->vlan_features |= NETIF_F_SG;
+ 
+ 	/* monitor VLAN additions and removals */
+ 	dev->net->netdev_ops = &cdc_mbim_netdev_ops;
+@@ -237,6 +244,9 @@ static struct sk_buff *cdc_mbim_tx_fixup(struct usbnet *dev, struct sk_buff *skb
+ 		if (skb->len <= ETH_HLEN)
+ 			goto error;
+ 
++		if (!pskb_may_pull(skb, ETH_HLEN))
++			goto error;
++
+ 		/* Some applications using e.g. packet sockets will
+ 		 * bypass the VLAN acceleration and create tagged
+ 		 * ethernet frames directly.  We primarily look for
+@@ -245,9 +255,17 @@ static struct sk_buff *cdc_mbim_tx_fixup(struct usbnet *dev, struct sk_buff *skb
+ 		 */
+ 		skb_reset_mac_header(skb);
+ 		if (vlan_get_tag(skb, &tci) < 0 && skb->len > VLAN_ETH_HLEN &&
+-		    __vlan_get_tag(skb, &tci) == 0) {
+-			is_ip = is_ip_proto(vlan_eth_hdr(skb)->h_vlan_encapsulated_proto);
+-			skb_pull(skb, VLAN_ETH_HLEN);
++		    eth_type_vlan(eth_hdr(skb)->h_proto)) {
++			if (!pskb_may_pull(skb, VLAN_ETH_HLEN))
++				goto error;
++			skb_reset_mac_header(skb);
++			if (__vlan_get_tag(skb, &tci) == 0) {
++				is_ip = is_ip_proto(vlan_eth_hdr(skb)->h_vlan_encapsulated_proto);
++				skb_pull(skb, VLAN_ETH_HLEN);
++			} else {
++				is_ip = is_ip_proto(eth_hdr(skb)->h_proto);
++				skb_pull(skb, ETH_HLEN);
++			}
+ 		} else {
+ 			is_ip = is_ip_proto(eth_hdr(skb)->h_proto);
+ 			skb_pull(skb, ETH_HLEN);
+@@ -292,9 +310,10 @@ static struct sk_buff *cdc_mbim_tx_fixup(struct usbnet *dev, struct sk_buff *skb
+ 		}
+ 	}
+ 
+-	spin_lock_bh(&ctx->mtx);
++	/* BHs or IRQs are always off here, see cdc_ncm_tx_fixup() */
++	spin_lock(&ctx->mtx);
+ 	skb_out = cdc_ncm_fill_tx_frame(dev, skb, sign);
+-	spin_unlock_bh(&ctx->mtx);
++	spin_unlock(&ctx->mtx);
+ 	return skb_out;
+ 
+ error:
+@@ -366,10 +385,14 @@ static bool is_neigh_solicit(u8 *buf, size_t len)
+ }
+ 
+ 
+-static struct sk_buff *cdc_mbim_process_dgram(struct usbnet *dev, u8 *buf, size_t len, u16 tci)
++static struct sk_buff *cdc_mbim_process_dgram(struct usbnet *dev, struct sk_buff *skb_in, u8 *buf, size_t len, u16 tci)
+ {
+ 	__be16 proto = htons(ETH_P_802_3);
++	const unsigned int headroom = 48 + NET_IP_ALIGN;
++	const unsigned int head_len = 128;
+ 	struct sk_buff *skb = NULL;
++	unsigned int thresh;
++	bool use_frag;
+ 
+ 	if (tci < 256 || tci == MBIM_IPS0_VID) { /* IPS session? */
+ 		if (len < sizeof(struct iphdr))
+@@ -389,12 +412,16 @@ static struct sk_buff *cdc_mbim_process_dgram(struct usbnet *dev, u8 *buf, size_
+ 		}
+ 	}
+ 
+-	skb = netdev_alloc_skb_ip_align(dev->net, len + ETH_HLEN * 2);
++	thresh = READ_ONCE(rx_frag_thresh);
++	use_frag = skb_in->head_frag && !skb_is_nonlinear(skb_in) &&
++		   thresh >= 144 && len > thresh;
++
++	skb = netdev_alloc_skb(dev->net, headroom + ETH_HLEN + (use_frag ? head_len : len));
+ 	if (!skb)
+ 		goto err;
+ 
+-	/* add an ethernet header */
+-	skb_reserve(skb, ETH_HLEN);
++	/* add an ethernet header with sufficient headroom */
++	skb_reserve(skb, headroom);
+ 	skb_put(skb, ETH_HLEN);
+ 	skb_reset_mac_header(skb);
+ 	eth_hdr(skb)->h_proto = proto;
+@@ -403,7 +430,19 @@ static struct sk_buff *cdc_mbim_process_dgram(struct usbnet *dev, u8 *buf, size_
+ 	memcpy(eth_hdr(skb)->h_dest, dev->net->dev_addr, ETH_ALEN);
+ 
+ 	/* add datagram */
+-	skb_put_data(skb, buf, len);
++	if (use_frag) {
++		struct page *head_page = virt_to_head_page(skb_in->head);
++		unsigned int frag_len = len - head_len;
++
++		skb_put_data(skb, buf, head_len);
++		get_page(head_page);
++		skb_add_rx_frag(skb, 0, head_page,
++				(const u8 *)(buf + head_len) -
++				(const u8 *)page_address(head_page),
++				frag_len, SKB_DATA_ALIGN(frag_len));
++	} else {
++		skb_put_data(skb, buf, len);
++	}
+ 
+ 	/* map MBIM session to VLAN */
+ 	if (tci)
+@@ -484,7 +523,7 @@ next_ndp:
+ 				goto err_ndp;
+ 			break;
+ 		} else {
+-			skb = cdc_mbim_process_dgram(dev, skb_in->data + offset, len, tci);
++			skb = cdc_mbim_process_dgram(dev, skb_in, skb_in->data + offset, len, tci);
+ 			if (!skb)
+ 				goto error;
+ 			usbnet_skb_return(dev, skb);
+@@ -638,6 +677,11 @@ static const struct usb_device_id mbim_devs[] = {
+ 	  .driver_info = (unsigned long)&cdc_mbim_info,
+ 	},
+ 
++	/* MeiG Smart SRM821 ZLP conformance */
++	{ USB_DEVICE_AND_INTERFACE_INFO(0x2dee, 0x4d53, USB_CLASS_COMM, USB_CDC_SUBCLASS_MBIM, USB_CDC_PROTO_NONE),
++	  .driver_info = (unsigned long)&cdc_mbim_info,
++	},
++
+ 	/* Some Huawei devices, ME906s-158 (12d1:15c1) and E3372
+ 	 * (12d1:157d), are known to fail unless the NDP is placed
+ 	 * after the IP packets.  Applying the quirk to all Huawei
+diff --git a/drivers/net/usb/cdc_ncm.c b/drivers/net/usb/cdc_ncm.c
+--- a/drivers/net/usb/cdc_ncm.c
++++ b/drivers/net/usb/cdc_ncm.c
+@@ -62,10 +62,29 @@ static bool prefer_mbim;
+ module_param(prefer_mbim, bool, 0644);
+ MODULE_PARM_DESC(prefer_mbim, "Prefer MBIM setting on dual NCM/MBIM functions");
+ 
++static uint __read_mostly rx_frag_thresh = 512;
++module_param(rx_frag_thresh, uint, 0644);
++MODULE_PARM_DESC(rx_frag_thresh,
++		 "Minimum packet length for NCM RX page-frag header split (default 512; min 144, 0=off)");
++
++static unsigned int __read_mostly tx_idle_flush_us = 1000;
++module_param(tx_idle_flush_us, uint, 0644);
++MODULE_PARM_DESC(tx_idle_flush_us,
++		 "Idle gap in microseconds to immediately flush a single-datagram NTB (default 1000, 0=off)");
++
++#define CDC_NCM_SINGLE_NDP16_SIZE \
++	(sizeof(struct usb_cdc_ncm_ndp16) + 2 * sizeof(struct usb_cdc_ncm_dpe16))
++
++static unsigned int __read_mostly tx_sg_min_len = 512;
++module_param(tx_sg_min_len, uint, 0644);
++MODULE_PARM_DESC(tx_sg_min_len,
++		 "Minimum first-datagram byte length to start an SG NTB (default 512, 65535=linear)");
++
+ static void cdc_ncm_txpath_bh(struct tasklet_struct *t);
+ static void cdc_ncm_tx_timeout_start(struct cdc_ncm_ctx *ctx);
+ static enum hrtimer_restart cdc_ncm_tx_timer_cb(struct hrtimer *hr_timer);
+ static struct usb_driver cdc_ncm_driver;
++static struct page *cdc_ncm_zero_page;
+ 
+ struct cdc_ncm_stats {
+ 	char stat_string[ETH_GSTRING_LEN];
+@@ -84,13 +103,31 @@ static const struct cdc_ncm_stats cdc_ncm_gstrings_stats[] = {
+ 	CDC_NCM_SIMPLE_STAT(tx_reason_ndp_full),
+ 	CDC_NCM_SIMPLE_STAT(tx_reason_timeout),
+ 	CDC_NCM_SIMPLE_STAT(tx_reason_max_datagram),
++	CDC_NCM_SIMPLE_STAT(tx_reason_xmit_flush),
+ 	CDC_NCM_SIMPLE_STAT(tx_overhead),
+ 	CDC_NCM_SIMPLE_STAT(tx_ntbs),
+ 	CDC_NCM_SIMPLE_STAT(rx_overhead),
+ 	CDC_NCM_SIMPLE_STAT(rx_ntbs),
++	CDC_NCM_SIMPLE_STAT(tx_datagrams),
++	CDC_NCM_SIMPLE_STAT(tx_single_pkt_ntbs),
++	CDC_NCM_SIMPLE_STAT(tx_payload_copied_bytes),
++	CDC_NCM_SIMPLE_STAT(rx_frag_hits),
++	CDC_NCM_SIMPLE_STAT(rx_full_copy),
++	CDC_NCM_SIMPLE_STAT(rx_full_copy_small),
++	CDC_NCM_SIMPLE_STAT(rx_full_copy_threshold),
++	CDC_NCM_SIMPLE_STAT(rx_full_copy_nonlinear),
++	CDC_NCM_SIMPLE_STAT(rx_full_copy_no_page),
++	CDC_NCM_SIMPLE_STAT(tx_sg_ntbs),
++	CDC_NCM_SIMPLE_STAT(tx_sg_segs_total),
++	CDC_NCM_SIMPLE_STAT(tx_sg_fallback_linear),
++	CDC_NCM_SIMPLE_STAT(tx_sg_skipped_small),
++	CDC_NCM_SIMPLE_STAT(tx_sg_skipped_min_len),
++	CDC_NCM_SIMPLE_STAT(tx_sg_skipped_idle),
++	CDC_NCM_SIMPLE_STAT(tx_sg_ineligible),
+ };
+ 
+ #define CDC_NCM_LOW_MEM_MAX_CNT 10
++#define CDC_NCM_SG_TX_MAX 64U
+ 
+ static int cdc_ncm_get_sset_count(struct net_device __always_unused *netdev, int sset)
+ {
+@@ -147,6 +184,49 @@ static const struct ethtool_ops cdc_ncm_ethtool_ops = {
+ 	.set_link_ksettings	= NULL,
+ };
+ 
++static void cdc_ncm_sg_reset(struct cdc_ncm_ctx *ctx)
++{
++	ctx->tx_curr_skb = NULL;
++	ctx->tx_sg_tail = NULL;
++	if (ctx->tx_sg_tail_skb) {
++		dev_kfree_skb_any(ctx->tx_sg_tail_skb);
++		ctx->tx_sg_tail_skb = NULL;
++	}
++	ctx->tx_sg_cnt = 0;
++	ctx->tx_curr_is_sg = false;
++	ctx->tx_curr_min_tx_pkt = 0;
++}
++
++static void cdc_ncm_sg_clear_delayed_ndp(struct cdc_ncm_ctx *ctx)
++{
++	if (!(ctx->drvflags & CDC_NCM_FLAG_NDP_TO_END))
++		return;
++
++	if (ctx->is_ndp16 && ctx->delayed_ndp16)
++		memset(ctx->delayed_ndp16, 0, ctx->max_ndp_size);
++	else if (!ctx->is_ndp16 && ctx->delayed_ndp32)
++		memset(ctx->delayed_ndp32, 0, ctx->max_ndp_size);
++}
++
++static void cdc_ncm_drop_curr_tx_locked(struct cdc_ncm_ctx *ctx)
++{
++	if (ctx->tx_curr_skb) {
++		dev_kfree_skb_any(ctx->tx_curr_skb);
++		cdc_ncm_sg_clear_delayed_ndp(ctx);
++	}
++	cdc_ncm_sg_reset(ctx);
++	ctx->tx_curr_frame_num = 0;
++	ctx->tx_curr_frame_payload = 0;
++}
++
++static void cdc_ncm_sg_free_tail_cache_locked(struct cdc_ncm_ctx *ctx)
++{
++	if (ctx->tx_sg_cached_tail_skb) {
++		dev_kfree_skb_any(ctx->tx_sg_cached_tail_skb);
++		ctx->tx_sg_cached_tail_skb = NULL;
++	}
++}
++
+ static u32 cdc_ncm_check_rx_max(struct usbnet *dev, u32 new_rx)
+ {
+ 	struct cdc_ncm_ctx *ctx = (struct cdc_ncm_ctx *)dev->data[0];
+@@ -246,7 +326,9 @@ static ssize_t min_tx_pkt_store(struct device *d,
+ 	if (kstrtoul(buf, 0, &val))
+ 		return -EINVAL;
+ 
++	spin_lock_bh(&ctx->mtx);
+ 	ctx->min_tx_pkt = val;
++	spin_unlock_bh(&ctx->mtx);
+ 	return len;
+ }
+ 
+@@ -326,7 +408,7 @@ static ssize_t ndp_to_end_store(struct device *d,  struct device_attribute *attr
+ 		return -EINVAL;
+ 
+ 	/* no change? */
+-	if (enable == (ctx->drvflags & CDC_NCM_FLAG_NDP_TO_END))
++	if (enable == !!(ctx->drvflags & CDC_NCM_FLAG_NDP_TO_END))
+ 		return len;
+ 
+ 	if (enable) {
+@@ -346,6 +428,7 @@ static ssize_t ndp_to_end_store(struct device *d,  struct device_attribute *attr
+ 	netif_tx_lock_bh(dev->net);
+ 	usbnet_start_xmit(NULL, dev->net);
+ 	spin_lock_bh(&ctx->mtx);
++	cdc_ncm_drop_curr_tx_locked(ctx);
+ 	if (enable)
+ 		ctx->drvflags |= CDC_NCM_FLAG_NDP_TO_END;
+ 	else
+@@ -420,10 +503,26 @@ static void cdc_ncm_update_rxtx_max(struct usbnet *dev, u32 new_rx, u32 new_tx)
+ 		if (usbnet_write_cmd(dev, USB_CDC_SET_NTB_INPUT_SIZE,
+ 				     USB_TYPE_CLASS | USB_DIR_OUT
+ 				     | USB_RECIP_INTERFACE,
+-				     0, iface_no, &dwNtbInMaxSize, 4) < 0)
+-			dev_dbg(&dev->intf->dev, "Setting NTB Input Size failed\n");
+-		else
++				     0, iface_no, &dwNtbInMaxSize, 4) < 0) {
++			if (val != CDC_NCM_NTB_DEF_SIZE_RX && ctx->rx_max > 32768) {
++				u32 fb = min_t(u32, CDC_NCM_NTB_DEF_SIZE_RX,
++					       le32_to_cpu(ctx->ncm_parm.dwNtbInMaxSize));
++				__le32 dwFallback = cpu_to_le32(fb);
++
++				if (fb != ctx->rx_max &&
++				    usbnet_write_cmd(dev, USB_CDC_SET_NTB_INPUT_SIZE,
++						     USB_TYPE_CLASS | USB_DIR_OUT
++						     | USB_RECIP_INTERFACE,
++						     0, iface_no, &dwFallback, 4) >= 0)
++					ctx->rx_max = fb;
++				else
++					dev_dbg(&dev->intf->dev, "Setting NTB Input Size failed\n");
++			} else {
++				dev_dbg(&dev->intf->dev, "Setting NTB Input Size failed\n");
++			}
++		} else {
+ 			ctx->rx_max = val;
++		}
+ 	}
+ 
+ 	/* usbnet use these values for sizing rx queues */
+@@ -448,29 +547,38 @@ static void cdc_ncm_update_rxtx_max(struct usbnet *dev, u32 new_rx, u32 new_tx)
+ 	    val % usb_maxpacket(dev->udev, dev->out) == 0)
+ 		val++;
+ 
+-	/* we might need to flush any pending tx buffers if running */
+-	if (netif_running(dev->net) && val > ctx->tx_max) {
+-		netif_tx_lock_bh(dev->net);
+-		usbnet_start_xmit(NULL, dev->net);
+-		/* make sure tx_curr_skb is reallocated if it was empty */
+-		if (ctx->tx_curr_skb) {
+-			dev_kfree_skb_any(ctx->tx_curr_skb);
+-			ctx->tx_curr_skb = NULL;
++	/* Leave pending TX and an explicit min_tx_pkt untouched on an equal write. */
++	if (val != ctx->tx_max) {
++		u16 min_tx_pkt = clamp_t(u16,
++					 val - 3 * usb_maxpacket(dev->udev, dev->out),
++					 CDC_NCM_MIN_TX_PKT, val);
++
++		/* we might need to flush any pending tx buffers if running */
++		if (netif_running(dev->net)) {
++			netif_tx_lock_bh(dev->net);
++			usbnet_start_xmit(NULL, dev->net);
++			spin_lock_bh(&ctx->mtx);
++			/* reallocate cleanly after tx_max change */
++			cdc_ncm_drop_curr_tx_locked(ctx);
++			cdc_ncm_sg_free_tail_cache_locked(ctx);
++			ctx->tx_max = val;
++			ctx->min_tx_pkt = min_tx_pkt;
++			spin_unlock_bh(&ctx->mtx);
++			netif_tx_unlock_bh(dev->net);
++		} else {
++			spin_lock_bh(&ctx->mtx);
++			cdc_ncm_drop_curr_tx_locked(ctx);
++			cdc_ncm_sg_free_tail_cache_locked(ctx);
++			ctx->tx_max = val;
++			ctx->min_tx_pkt = min_tx_pkt;
++			spin_unlock_bh(&ctx->mtx);
+ 		}
+-		ctx->tx_max = val;
+-		netif_tx_unlock_bh(dev->net);
+-	} else {
+-		ctx->tx_max = val;
+ 	}
+ 
+ 	dev->hard_mtu = ctx->tx_max;
+-	dev->rx_urb_size = 32*1024;
+ 	/* max qlen depend on hard_mtu and rx_urb_size */
+ 	usbnet_update_max_qlen(dev);
+ 
+-	/* never pad more than 3 full USB packets per transfer */
+-	ctx->min_tx_pkt = clamp_t(u16, ctx->tx_max - 3 * usb_maxpacket(dev->udev, dev->out),
+-				  CDC_NCM_MIN_TX_PKT, ctx->tx_max);
+ }
+ 
+ /* helpers for NCM and MBIM differences */
+@@ -600,7 +708,12 @@ static int cdc_ncm_init(struct usbnet *dev)
+ 		ctx->max_ndp_size = sizeof(struct usb_cdc_ncm_ndp32) + (ctx->tx_max_datagrams + 1) * sizeof(struct usb_cdc_ncm_dpe32);
+ 
+ 	/* initial coalescing timer interval */
+-	ctx->timer_interval = CDC_NCM_TIMER_INTERVAL_USEC * NSEC_PER_USEC;
++	if (dev->udev->speed >= USB_SPEED_SUPER)
++		ctx->timer_interval = CDC_NCM_TIMER_INTERVAL_USEC * NSEC_PER_USEC;
++	else
++		ctx->timer_interval = CDC_NCM_TIMER_INTERVAL_USEC * NSEC_PER_USEC;
++
++	ctx->tx_last_submit_ns = 0;
+ 
+ 	return 0;
+ }
+@@ -701,18 +814,33 @@ static void cdc_ncm_fix_modulus(struct usbnet *dev)
+ static int cdc_ncm_setup(struct usbnet *dev)
+ {
+ 	struct cdc_ncm_ctx *ctx = (struct cdc_ncm_ctx *)dev->data[0];
+-	u32 def_rx, def_tx;
++	u32 def_rx, def_tx, cap_rx, cap_tx;
++
++	if (dev->udev->speed >= USB_SPEED_SUPER) {
++		cap_rx = 31 * 1024U;
++		cap_tx = 31 * 1024U;
++	} else {
++		cap_rx = CDC_NCM_NTB_DEF_SIZE_RX;
++		cap_tx = CDC_NCM_NTB_DEF_SIZE_TX;
++	}
+ 
+ 	/* be conservative when selecting initial buffer size to
+ 	 * increase the number of hosts this will work for
+ 	 */
+-	def_rx = min_t(u32, CDC_NCM_NTB_DEF_SIZE_RX,
++	def_rx = min_t(u32, cap_rx,
+ 		       le32_to_cpu(ctx->ncm_parm.dwNtbInMaxSize));
+-	def_tx = min_t(u32, CDC_NCM_NTB_DEF_SIZE_TX,
++	if (def_rx == 16384U)
++		def_rx = 15360U;
++	def_tx = min_t(u32, cap_tx,
+ 		       le32_to_cpu(ctx->ncm_parm.dwNtbOutMaxSize));
+ 
+ 	/* clamp rx_max and tx_max and inform device */
+ 	cdc_ncm_update_rxtx_max(dev, def_rx, def_tx);
++	spin_lock_bh(&ctx->mtx);
++	ctx->min_tx_pkt = clamp_t(u16,
++				  ctx->tx_max - 3 * usb_maxpacket(dev->udev, dev->out),
++				  CDC_NCM_MIN_TX_PKT, ctx->tx_max);
++	spin_unlock_bh(&ctx->mtx);
+ 
+ 	/* sanitize the modulus and remainder values */
+ 	cdc_ncm_fix_modulus(dev);
+@@ -777,10 +905,9 @@ static void cdc_ncm_free(struct cdc_ncm_ctx *ctx)
+ 		ctx->tx_rem_skb = NULL;
+ 	}
+ 
+-	if (ctx->tx_curr_skb != NULL) {
+-		dev_kfree_skb_any(ctx->tx_curr_skb);
+-		ctx->tx_curr_skb = NULL;
+-	}
++	cdc_ncm_drop_curr_tx_locked(ctx);
++	cdc_ncm_sg_free_tail_cache_locked(ctx);
++	ctx->tx_last_submit_ns = 0;
+ 
+ 	if (ctx->is_ndp16)
+ 		kfree(ctx->delayed_ndp16);
+@@ -884,6 +1011,10 @@ int cdc_ncm_bind_common(struct usbnet *dev, struct usb_interface *intf, u8 data_
+ 		}
+ 	}
+ 
++	if (ctx->func_desc)
++		ctx->filtering_supported = !!(ctx->func_desc->bmNetworkCapabilities
++			& USB_CDC_NCM_NCAP_ETH_FILTER);
++
+ 	/* claim data interface, if different from control */
+ 	if (ctx->data != ctx->control) {
+ 		temp = usb_driver_claim_interface(driver, ctx->data, dev);
+@@ -975,7 +1106,22 @@ int cdc_ncm_bind_common(struct usbnet *dev, struct usb_interface *intf, u8 data_
+ 	/* must handle MTU changes */
+ 	dev->net->netdev_ops = &cdc_ncm_netdev_ops;
+ 	dev->net->max_mtu = cdc_ncm_max_dgram_size(dev) - cdc_ncm_eth_hlen(dev);
+-	dev->rx_urb_size = 32*1024;
++	if (!cdc_ncm_comm_intf_is_mbim(ctx->control->cur_altsetting)) {
++		dev->net->features |= NETIF_F_SG;
++		dev->net->hw_features |= NETIF_F_SG;
++		if (dev->udev->speed >= USB_SPEED_SUPER &&
++		    usb_device_no_sg_constraint(dev->udev) &&
++		    dev->udev->bus && dev->udev->bus->sg_tablesize > 0) {
++			unsigned int max_sgs = min_t(unsigned int,
++						     CDC_NCM_SG_TX_MAX,
++						     dev->udev->bus->sg_tablesize);
++
++			if (max_sgs >= 8) {
++				dev->can_dma_sg = 1;
++				ctx->tx_sg_max = max_sgs;
++			}
++		}
++	}
+ 	return 0;
+ 
+ error2:
+@@ -1086,7 +1232,7 @@ static void cdc_ncm_align_tail(struct sk_buff *skb, size_t modulus, size_t remai
+ /* return a pointer to a valid struct usb_cdc_ncm_ndp16 of type sign, possibly
+  * allocating a new one within skb
+  */
+-static struct usb_cdc_ncm_ndp16 *cdc_ncm_ndp16(struct cdc_ncm_ctx *ctx, struct sk_buff *skb, __le32 sign, size_t reserve)
++static struct usb_cdc_ncm_ndp16 *cdc_ncm_ndp16_alloc(struct cdc_ncm_ctx *ctx, struct sk_buff *skb, __le32 sign, size_t reserve, size_t ndp_size)
+ {
+ 	struct usb_cdc_ncm_ndp16 *ndp16 = NULL;
+ 	struct usb_cdc_ncm_nth16 *nth16 = (void *)skb->data;
+@@ -1117,12 +1263,23 @@ static struct usb_cdc_ncm_ndp16 *cdc_ncm_ndp16(struct cdc_ncm_ctx *ctx, struct s
+ 	}
+ 
+ 	/* align new NDP */
+-	if (!(ctx->drvflags & CDC_NCM_FLAG_NDP_TO_END))
+-		cdc_ncm_align_tail(skb, ctx->tx_ndp_modulus, 0, ctx->tx_curr_size);
++	if (!(ctx->drvflags & CDC_NCM_FLAG_NDP_TO_END)) {
++		if (skb_is_nonlinear(skb))
++			return NULL;
++		cdc_ncm_align_tail(skb, ctx->tx_ndp_modulus, 0,
++				   ctx->tx_curr_size);
++		if (skb_tailroom(skb) < ndp_size)
++			return NULL;
++	}
+ 
+ 	/* verify that there is room for the NDP and the datagram (reserve) */
+-	if ((ctx->tx_curr_size - skb->len - reserve) < ctx->max_ndp_size)
+-		return NULL;
++	{
++		size_t avail = ctx->tx_curr_size > skb->len ?
++			       ctx->tx_curr_size - skb->len : 0;
++
++		if (avail < reserve || avail - reserve < ndp_size)
++			return NULL;
++	}
+ 
+ 	/* link to it */
+ 	if (ndp16)
+@@ -1132,7 +1289,7 @@ static struct usb_cdc_ncm_ndp16 *cdc_ncm_ndp16(struct cdc_ncm_ctx *ctx, struct s
+ 
+ 	/* push a new empty NDP */
+ 	if (!(ctx->drvflags & CDC_NCM_FLAG_NDP_TO_END))
+-		ndp16 = skb_put_zero(skb, ctx->max_ndp_size);
++		ndp16 = skb_put_zero(skb, ndp_size);
+ 	else
+ 		ndp16 = ctx->delayed_ndp16;
+ 
+@@ -1141,6 +1298,11 @@ static struct usb_cdc_ncm_ndp16 *cdc_ncm_ndp16(struct cdc_ncm_ctx *ctx, struct s
+ 	return ndp16;
+ }
+ 
++static struct usb_cdc_ncm_ndp16 *cdc_ncm_ndp16(struct cdc_ncm_ctx *ctx, struct sk_buff *skb, __le32 sign, size_t reserve)
++{
++	return cdc_ncm_ndp16_alloc(ctx, skb, sign, reserve, ctx->max_ndp_size);
++}
++
+ static struct usb_cdc_ncm_ndp32 *cdc_ncm_ndp32(struct cdc_ncm_ctx *ctx, struct sk_buff *skb, __le32 sign, size_t reserve)
+ {
+ 	struct usb_cdc_ncm_ndp32 *ndp32 = NULL;
+@@ -1172,11 +1334,17 @@ static struct usb_cdc_ncm_ndp32 *cdc_ncm_ndp32(struct cdc_ncm_ctx *ctx, struct s
+ 	}
+ 
+ 	/* align new NDP */
+-	if (!(ctx->drvflags & CDC_NCM_FLAG_NDP_TO_END))
+-		cdc_ncm_align_tail(skb, ctx->tx_ndp_modulus, 0, ctx->tx_curr_size);
++	if (!(ctx->drvflags & CDC_NCM_FLAG_NDP_TO_END)) {
++		if (skb_is_nonlinear(skb))
++			return NULL;
++		cdc_ncm_align_tail(skb, ctx->tx_ndp_modulus, 0,
++				   ctx->tx_curr_size);
++		if (skb_tailroom(skb) < ctx->max_ndp_size)
++			return NULL;
++	}
+ 
+ 	/* verify that there is room for the NDP and the datagram (reserve) */
+-	if ((ctx->tx_curr_size - skb->len - reserve) < ctx->max_ndp_size)
++	if (skb->len + reserve + ctx->max_ndp_size > ctx->tx_curr_size)
+ 		return NULL;
+ 
+ 	/* link to it */
+@@ -1196,6 +1364,754 @@ static struct usb_cdc_ncm_ndp32 *cdc_ncm_ndp32(struct cdc_ncm_ctx *ctx, struct s
+ 	return ndp32;
+ }
+ 
++static size_t cdc_ncm_calc_align_linear(size_t cur_len, size_t modulus,
++					size_t remainder, size_t max_len)
++{
++	size_t align;
++
++	if (!modulus || cur_len >= max_len)
++		return 0;
++
++	align = ALIGN(cur_len, modulus) - cur_len + remainder;
++	if (cur_len + align > max_len)
++		align = max_len - cur_len;
++	return align;
++}
++
++static u32 cdc_ncm_sg_head_alloc_size(const struct cdc_ncm_ctx *ctx)
++{
++	u32 nth_sz = ctx->is_ndp16 ? sizeof(struct usb_cdc_ncm_nth16)
++				     : sizeof(struct usb_cdc_ncm_nth32);
++	u32 align_pad = (ctx->tx_modulus ? ctx->tx_modulus - 1 : 0) +
++			ctx->tx_remainder;
++	u32 need = nth_sz + align_pad;
++
++	if (!(ctx->drvflags & CDC_NCM_FLAG_NDP_TO_END)) {
++		u32 ndp_align = ctx->tx_ndp_modulus ?
++				ctx->tx_ndp_modulus - 1 : 0;
++
++		need += ndp_align + ctx->max_ndp_size;
++	}
++
++	return min_t(u32, ctx->tx_curr_size, max_t(u32, need, 256U));
++}
++
++static unsigned int cdc_ncm_skb_sgs(const struct sk_buff *skb)
++{
++	unsigned int count = skb_headlen(skb) ? 1 : 0;
++	int i;
++
++	for (i = 0; i < skb_shinfo(skb)->nr_frags; i++) {
++		if (skb_frag_size(&skb_shinfo(skb)->frags[i]))
++			count++;
++	}
++
++	return count;
++}
++
++static inline bool cdc_ncm_sg_can_pad_prev(struct sk_buff *prev,
++					   size_t len)
++{
++	return prev && len > 0 && !skb_is_nonlinear(prev) &&
++	       !skb_cloned(prev) && !skb_shared(prev) &&
++	       !skb_zcopy(prev) && skb_tailroom(prev) >= len;
++}
++
++static unsigned int cdc_ncm_sg_zero_sgs_needed(const struct cdc_ncm_ctx *ctx,
++					       const struct sk_buff *skb_out,
++					       size_t len)
++{
++	if (!len)
++		return 0;
++
++	if (!ctx->tx_sg_tail && !skb_is_nonlinear(skb_out) &&
++	    skb_tailroom(skb_out) >= len)
++		return 0;
++
++	if (cdc_ncm_sg_can_pad_prev(ctx->tx_sg_tail, len))
++		return 0;
++
++	return DIV_ROUND_UP(len, PAGE_SIZE);
++}
++
++static void cdc_ncm_sg_chain_skb(struct cdc_ncm_ctx *ctx,
++				 struct sk_buff *skb_out,
++				 struct sk_buff *child, unsigned int child_sgs)
++{
++	child->next = NULL;
++	if (!ctx->tx_sg_tail)
++		skb_shinfo(skb_out)->frag_list = child;
++	else
++		ctx->tx_sg_tail->next = child;
++	ctx->tx_sg_tail = child;
++	skb_out->len += child->len;
++	skb_out->data_len += child->len;
++	skb_out->truesize += child->truesize;
++	ctx->tx_sg_cnt += child_sgs;
++}
++
++static int cdc_ncm_sg_append_zero(struct cdc_ncm_ctx *ctx,
++				  struct sk_buff *skb_out, size_t len)
++{
++	struct sk_buff *prev = ctx->tx_sg_tail;
++
++	if (!len)
++		return 0;
++
++	if (!prev && !skb_is_nonlinear(skb_out) &&
++	    skb_tailroom(skb_out) >= len) {
++		skb_put_zero(skb_out, len);
++		return 0;
++	}
++
++	if (cdc_ncm_sg_can_pad_prev(prev, len)) {
++		skb_put_zero(prev, len);
++		skb_out->len += len;
++		skb_out->data_len += len;
++		return 0;
++	}
++
++	while (len) {
++		struct sk_buff *pad_skb;
++		unsigned int frags = 0;
++
++		pad_skb = alloc_skb(0, GFP_ATOMIC);
++		if (!pad_skb)
++			return -ENOMEM;
++
++		while (len && frags < MAX_SKB_FRAGS) {
++			size_t chunk = min_t(size_t, len, PAGE_SIZE);
++
++			get_page(cdc_ncm_zero_page);
++			skb_fill_page_desc(pad_skb, frags++, cdc_ncm_zero_page,
++					   0, chunk);
++			pad_skb->len += chunk;
++			pad_skb->data_len += chunk;
++			pad_skb->truesize += SKB_DATA_ALIGN(chunk);
++			len -= chunk;
++		}
++		cdc_ncm_sg_chain_skb(ctx, skb_out, pad_skb, frags);
++	}
++
++	return 0;
++}
++
++static int cdc_ncm_sg_append_zero_pages(struct sk_buff *skb, size_t len)
++{
++	unsigned int frags = skb_shinfo(skb)->nr_frags;
++
++	if (DIV_ROUND_UP(len, PAGE_SIZE) > MAX_SKB_FRAGS - frags)
++		return -ENOSPC;
++
++	while (len) {
++		size_t chunk = min_t(size_t, len, PAGE_SIZE);
++
++		get_page(cdc_ncm_zero_page);
++		skb_fill_page_desc(skb, frags++, cdc_ncm_zero_page, 0, chunk);
++		skb->len += chunk;
++		skb->data_len += chunk;
++		skb->truesize += SKB_DATA_ALIGN(chunk);
++		len -= chunk;
++	}
++
++	return 0;
++}
++
++static u32 cdc_ncm_sg_tail_alloc_size(const struct cdc_ncm_ctx *ctx)
++{
++	u32 need = 1;
++
++	if (ctx->drvflags & CDC_NCM_FLAG_NDP_TO_END) {
++		u32 ndp_align = ctx->tx_ndp_modulus ?
++				ctx->tx_ndp_modulus - 1 : 0;
++
++		need = ctx->max_ndp_size + ndp_align + 1;
++	}
++
++	if (need > ctx->tx_curr_size)
++		return 0;
++
++	return need;
++}
++
++static unsigned int cdc_ncm_sg_tail_sgs_needed(const struct cdc_ncm_ctx *ctx,
++					       const struct usbnet *dev,
++					       size_t len_after_pkt,
++					       u32 tx_curr_size,
++					       u16 min_tx_pkt)
++{
++	size_t total_after_ndp, full_pad = 0;
++	unsigned int sgs = 0;
++
++	if (ctx->drvflags & CDC_NCM_FLAG_NDP_TO_END) {
++		size_t max_pre_ndp = tx_curr_size >= ctx->max_ndp_size ?
++				     tx_curr_size - ctx->max_ndp_size :
++				     tx_curr_size;
++		size_t ndp_align = cdc_ncm_calc_align_linear(len_after_pkt,
++							     ctx->tx_ndp_modulus,
++							     0, max_pre_ndp);
++
++		total_after_ndp = len_after_pkt + ndp_align + ctx->max_ndp_size;
++		sgs += 1;
++	} else {
++		total_after_ndp = len_after_pkt;
++	}
++
++	if (!(dev->driver_info->flags & FLAG_SEND_ZLP) &&
++	    total_after_ndp > min_tx_pkt &&
++	    total_after_ndp < tx_curr_size) {
++		full_pad = tx_curr_size - total_after_ndp;
++		sgs += DIV_ROUND_UP(full_pad, PAGE_SIZE);
++	} else if (total_after_ndp < tx_curr_size && dev->maxpacket &&
++		   (total_after_ndp % dev->maxpacket) == 0) {
++		if (!(ctx->drvflags & CDC_NCM_FLAG_NDP_TO_END))
++			sgs += 1;
++	}
++
++	return sgs;
++}
++
++static bool cdc_ncm_sg_tail_valid(const struct cdc_ncm_ctx *ctx,
++				 const struct sk_buff *tail_skb,
++				 size_t ndp_align, size_t full_pad,
++				 size_t short_pad)
++{
++	unsigned int pad_frags = DIV_ROUND_UP(full_pad, PAGE_SIZE);
++	unsigned int tail_sgs = 0;
++	size_t linear_need = short_pad;
++
++	if (!tail_skb || tail_skb->len || tail_skb->data_len ||
++	    skb_shinfo(tail_skb)->nr_frags || pad_frags > MAX_SKB_FRAGS)
++		return false;
++
++	if (ctx->drvflags & CDC_NCM_FLAG_NDP_TO_END) {
++		linear_need += ndp_align + ctx->max_ndp_size;
++		tail_sgs = 1;
++	} else if (short_pad) {
++		tail_sgs = 1;
++	}
++
++	if (linear_need && skb_tailroom(tail_skb) < linear_need)
++		return false;
++
++	tail_sgs += pad_frags;
++	return ctx->tx_sg_cnt + tail_sgs <= ctx->tx_sg_max;
++}
++
++static bool cdc_ncm_sg_can_start(const struct cdc_ncm_ctx *ctx,
++				 const struct usbnet *dev,
++				 const struct sk_buff *first,
++				 u16 min_tx_pkt)
++{
++	size_t nth_sz = ctx->is_ndp16 ? sizeof(struct usb_cdc_ncm_nth16)
++				      : sizeof(struct usb_cdc_ncm_nth32);
++	size_t base_len = nth_sz;
++	size_t delayed_ndp_size = 0;
++	size_t align, len_after_pkt;
++	unsigned int pkt_sgs, end_sgs;
++
++	if (ctx->is_ndp16 && ctx->tx_max > U16_MAX)
++		return false;
++	if (unlikely(!first->len))
++		return false;
++	if (skb_has_frag_list(first))
++		return false;
++	pkt_sgs = cdc_ncm_skb_sgs(first);
++	if (!pkt_sgs)
++		return false;
++
++	if (ctx->drvflags & CDC_NCM_FLAG_NDP_TO_END) {
++		delayed_ndp_size = ctx->max_ndp_size +
++			max_t(u32, ctx->tx_ndp_modulus,
++			      ctx->tx_modulus + ctx->tx_remainder) - 1;
++	} else {
++		base_len += cdc_ncm_calc_align_linear(base_len,
++						      ctx->tx_ndp_modulus, 0,
++						      ctx->tx_max);
++		base_len += ctx->max_ndp_size;
++	}
++
++	align = cdc_ncm_calc_align_linear(base_len, ctx->tx_modulus,
++					  ctx->tx_remainder, ctx->tx_max);
++	len_after_pkt = base_len + align + first->len;
++	if (len_after_pkt + delayed_ndp_size > ctx->tx_max)
++		return false;
++
++	end_sgs = cdc_ncm_sg_tail_sgs_needed(ctx, dev, len_after_pkt,
++					     ctx->tx_max, min_tx_pkt);
++	if (1U + pkt_sgs + end_sgs > ctx->tx_sg_max)
++		return false;
++
++	return true;
++}
++
++static bool cdc_ncm_sg_verify_ntb(const struct cdc_ncm_ctx *ctx,
++				  const struct sk_buff *skb_out)
++{
++	const struct sk_buff *iter;
++	u32 data_sum = 0;
++
++	skb_walk_frags(skb_out, iter)
++		data_sum += iter->len;
++	if (WARN_ON_ONCE(data_sum != skb_out->data_len))
++		return false;
++	if (WARN_ON_ONCE(ctx->tx_sg_cnt > ctx->tx_sg_max))
++		return false;
++	if (ctx->is_ndp16) {
++		const struct usb_cdc_ncm_nth16 *nth16 =
++			(const struct usb_cdc_ncm_nth16 *)skb_out->data;
++
++		if (WARN_ON_ONCE(le16_to_cpu(nth16->wBlockLength) !=
++				 skb_out->len))
++			return false;
++	} else {
++		const struct usb_cdc_ncm_nth32 *nth32 =
++			(const struct usb_cdc_ncm_nth32 *)skb_out->data;
++
++		if (WARN_ON_ONCE(le32_to_cpu(nth32->dwBlockLength) !=
++				 skb_out->len))
++			return false;
++	}
++	return true;
++}
++
++static bool cdc_ncm_should_idle_flush(const struct usbnet *dev,
++				      const struct cdc_ncm_ctx *ctx,
++				      bool fresh_ntb, u16 n, bool xmit_more)
++{
++	unsigned int idle_us = READ_ONCE(tx_idle_flush_us);
++	u64 last_ns;
++
++	if (!idle_us || xmit_more || !fresh_ntb || n != 1 || ctx->tx_rem_skb)
++		return false;
++	if (READ_ONCE(dev->txq.qlen) != 0)
++		return false;
++
++	last_ns = ctx->tx_last_submit_ns;
++	if (!last_ns)
++		return true;
++
++	return (ktime_get_ns() - last_ns) >= (u64)idle_us * NSEC_PER_USEC;
++}
++
++static u8 cdc_ncm_timer_pending_cnt(const struct usbnet *dev,
++				    const struct cdc_ncm_ctx *ctx)
++{
++	if (dev->udev->speed >= USB_SPEED_SUPER &&
++	    ctx->timer_interval <= CDC_NCM_TIMER_INTERVAL_USEC * NSEC_PER_USEC)
++		return 0;
++
++	return CDC_NCM_TIMER_PENDING_CNT;
++}
++
++static struct sk_buff *
++cdc_ncm_fill_tx_frame_sg(struct usbnet *dev, struct sk_buff *skb,
++			 __le32 sign, u16 min_tx_pkt)
++{
++	struct cdc_ncm_ctx *ctx = (struct cdc_ncm_ctx *)dev->data[0];
++	union {
++		struct usb_cdc_ncm_nth16 *nth16;
++		struct usb_cdc_ncm_nth32 *nth32;
++	} nth;
++	union {
++		struct usb_cdc_ncm_ndp16 *ndp16;
++		struct usb_cdc_ncm_ndp32 *ndp32;
++	} ndp;
++	struct sk_buff *skb_out, *tail_skb;
++	u16 n = 0, accepted, index, ndplen, final_sgs;
++	u8 ready2send = 0;
++	u32 delayed_ndp_size, ndp_align = 0;
++	size_t full_pad = 0, short_pad = 0, total_after_ndp;
++	bool fresh_ntb = (ctx->tx_curr_skb == NULL);
++	bool xmit_more = skb ? netdev_xmit_more() : false;
++
++	if (!skb && !ctx->tx_curr_skb && !ctx->tx_rem_skb)
++		return NULL;
++
++	if (ctx->drvflags & CDC_NCM_FLAG_NDP_TO_END)
++		delayed_ndp_size = ctx->max_ndp_size +
++			max_t(u32, ctx->tx_ndp_modulus,
++			      ctx->tx_modulus + ctx->tx_remainder) - 1;
++	else
++		delayed_ndp_size = 0;
++
++	skb_out = ctx->tx_curr_skb;
++	if (skb_out)
++		min_tx_pkt = ctx->tx_curr_min_tx_pkt;
++	if (!skb_out) {
++		u32 head_sz;
++		u32 tail_sz;
++
++		ctx->tx_curr_size = ctx->tx_max;
++		head_sz = cdc_ncm_sg_head_alloc_size(ctx);
++		skb_out = alloc_skb(head_sz, GFP_ATOMIC);
++		if (!skb_out)
++			goto fallback_linear;
++
++		tail_sz = cdc_ncm_sg_tail_alloc_size(ctx);
++		if (!tail_sz) {
++			dev_kfree_skb_any(skb_out);
++			skb_out = NULL;
++			goto fallback_linear;
++		}
++
++		tail_skb = ctx->tx_sg_cached_tail_skb;
++		if (tail_skb && !tail_skb->len && !tail_skb->data_len &&
++		    !skb_shinfo(tail_skb)->nr_frags &&
++		    skb_tailroom(tail_skb) >= tail_sz) {
++			ctx->tx_sg_cached_tail_skb = NULL;
++		} else {
++			cdc_ncm_sg_free_tail_cache_locked(ctx);
++			tail_skb = alloc_skb(tail_sz, GFP_ATOMIC);
++			if (!tail_skb) {
++				dev_kfree_skb_any(skb_out);
++				skb_out = NULL;
++				goto fallback_linear;
++			}
++		}
++		ctx->tx_sg_tail_skb = tail_skb;
++
++		if (ctx->is_ndp16) {
++			nth.nth16 = skb_put_zero(skb_out, sizeof(*nth.nth16));
++			nth.nth16->dwSignature =
++				cpu_to_le32(USB_CDC_NCM_NTH16_SIGN);
++			nth.nth16->wHeaderLength =
++				cpu_to_le16(sizeof(*nth.nth16));
++			nth.nth16->wSequence = cpu_to_le16(ctx->tx_seq++);
++		} else {
++			nth.nth32 = skb_put_zero(skb_out, sizeof(*nth.nth32));
++			nth.nth32->dwSignature =
++				cpu_to_le32(USB_CDC_NCM_NTH32_SIGN);
++			nth.nth32->wHeaderLength =
++				cpu_to_le16(sizeof(*nth.nth32));
++			nth.nth32->wSequence = cpu_to_le16(ctx->tx_seq++);
++		}
++
++		ctx->tx_curr_frame_num = 0;
++		ctx->tx_curr_frame_payload = 0;
++		ctx->tx_curr_min_tx_pkt = min_tx_pkt;
++		ctx->tx_sg_tail = NULL;
++		ctx->tx_sg_cnt = 1;
++		ctx->tx_curr_is_sg = true;
++	}
++
++	/* Keep the incoming skb with usbnet until SG preflight has succeeded. */
++	if (skb != NULL) {
++		swap(skb, ctx->tx_rem_skb);
++		swap(sign, ctx->tx_rem_sign);
++	} else {
++		ready2send = 1;
++	}
++
++	accepted = ctx->tx_curr_frame_num;
++
++	for (n = 0; accepted < ctx->tx_max_datagrams &&
++	     n < CDC_NCM_DPT_DATAGRAMS_MAX; n++) {
++		unsigned int pkt_sgs, align_sgs, end_sgs;
++		size_t align, len_after_pkt;
++
++		if (skb == NULL) {
++			skb = ctx->tx_rem_skb;
++			sign = ctx->tx_rem_sign;
++			ctx->tx_rem_skb = NULL;
++			if (skb == NULL)
++				break;
++		}
++
++		skb = skb_share_check(skb, GFP_ATOMIC);
++		if (!skb) {
++			dev->net->stats.tx_dropped++;
++			continue;
++		}
++		if (unlikely(!skb->len)) {
++			dev_kfree_skb_any(skb);
++			skb = NULL;
++			dev->net->stats.tx_dropped++;
++			continue;
++		}
++		if (skb_has_frag_list(skb) && skb_linearize(skb)) {
++			dev_kfree_skb_any(skb);
++			skb = NULL;
++			dev->net->stats.tx_dropped++;
++			if (accepted > 0)
++				ready2send = 1;
++			break;
++		}
++
++		pkt_sgs = cdc_ncm_skb_sgs(skb);
++		if (unlikely(!pkt_sgs)) {
++			dev_kfree_skb_any(skb);
++			skb = NULL;
++			dev->net->stats.tx_dropped++;
++			continue;
++		}
++
++		if (ctx->is_ndp16)
++			ndp.ndp16 = cdc_ncm_ndp16(ctx, skb_out, sign,
++						  skb->len + ctx->tx_modulus +
++						  ctx->tx_remainder);
++		else
++			ndp.ndp32 = cdc_ncm_ndp32(ctx, skb_out, sign,
++						  skb->len + ctx->tx_modulus +
++						  ctx->tx_remainder);
++
++		align = cdc_ncm_calc_align_linear(skb_out->len,
++						  ctx->tx_modulus,
++						  ctx->tx_remainder,
++						  ctx->tx_curr_size);
++		align_sgs = cdc_ncm_sg_zero_sgs_needed(ctx, skb_out, align);
++		len_after_pkt = skb_out->len + align + skb->len;
++		end_sgs = cdc_ncm_sg_tail_sgs_needed(ctx, dev, len_after_pkt,
++						     ctx->tx_curr_size,
++						     min_tx_pkt);
++
++		if ((ctx->is_ndp16 && !ndp.ndp16) ||
++		    (!ctx->is_ndp16 && !ndp.ndp32) ||
++		    len_after_pkt + delayed_ndp_size > ctx->tx_curr_size ||
++		    ctx->tx_sg_cnt + align_sgs + pkt_sgs + end_sgs >
++		    ctx->tx_sg_max) {
++			if (accepted == 0) {
++				dev_kfree_skb_any(skb);
++				skb = NULL;
++				dev->net->stats.tx_dropped++;
++			} else {
++				if (ctx->tx_rem_skb) {
++					dev_kfree_skb_any(ctx->tx_rem_skb);
++					dev->net->stats.tx_dropped++;
++				}
++				ctx->tx_rem_skb = skb;
++				ctx->tx_rem_sign = sign;
++				skb = NULL;
++				ready2send = 1;
++				ctx->tx_reason_ntb_full++;
++			}
++			break;
++		}
++
++		if (align && cdc_ncm_sg_append_zero(ctx, skb_out, align)) {
++			if (accepted == 0) {
++				dev_kfree_skb_any(skb);
++				skb = NULL;
++				dev->net->stats.tx_dropped++;
++			} else {
++				if (ctx->tx_rem_skb) {
++					dev_kfree_skb_any(ctx->tx_rem_skb);
++					dev->net->stats.tx_dropped++;
++				}
++				ctx->tx_rem_skb = skb;
++				ctx->tx_rem_sign = sign;
++				skb = NULL;
++				ready2send = 1;
++			}
++			break;
++		}
++
++		if (ctx->is_ndp16) {
++			ndplen = le16_to_cpu(ndp.ndp16->wLength);
++			index = (ndplen - sizeof(struct usb_cdc_ncm_ndp16)) /
++				sizeof(struct usb_cdc_ncm_dpe16) - 1;
++
++			ndp.ndp16->dpe16[index].wDatagramLength =
++				cpu_to_le16(skb->len);
++			ndp.ndp16->dpe16[index].wDatagramIndex =
++				cpu_to_le16(skb_out->len);
++			ndp.ndp16->wLength = cpu_to_le16(ndplen +
++				sizeof(struct usb_cdc_ncm_dpe16));
++		} else {
++			ndplen = le16_to_cpu(ndp.ndp32->wLength);
++			index = (ndplen - sizeof(struct usb_cdc_ncm_ndp32)) /
++				sizeof(struct usb_cdc_ncm_dpe32) - 1;
++
++			ndp.ndp32->dpe32[index].dwDatagramLength =
++				cpu_to_le32(skb->len);
++			ndp.ndp32->dpe32[index].dwDatagramIndex =
++				cpu_to_le32(skb_out->len);
++			ndp.ndp32->wLength = cpu_to_le16(ndplen +
++				sizeof(struct usb_cdc_ncm_dpe32));
++		}
++
++		ctx->tx_curr_frame_payload += skb->len;
++		cdc_ncm_sg_chain_skb(ctx, skb_out, skb, pkt_sgs);
++		skb = NULL;
++		accepted++;
++
++		if (index >= CDC_NCM_DPT_DATAGRAMS_MAX) {
++			ready2send = 1;
++			ctx->tx_reason_ndp_full++;
++			break;
++		}
++	}
++
++	if (skb != NULL) {
++		dev_kfree_skb_any(skb);
++		skb = NULL;
++		dev->net->stats.tx_dropped++;
++	}
++
++	ctx->tx_curr_frame_num = accepted;
++
++	if (accepted == 0) {
++		if (ctx->tx_rem_skb) {
++			ctx->tx_curr_skb = skb_out;
++			ctx->tx_curr_is_sg = true;
++			goto exit_no_skb;
++		}
++
++		cdc_ncm_sg_clear_delayed_ndp(ctx);
++		dev_kfree_skb_any(skb_out);
++		cdc_ncm_sg_reset(ctx);
++		ctx->tx_curr_frame_num = 0;
++		ctx->tx_curr_frame_payload = 0;
++		return NULL;
++	} else if ((accepted < ctx->tx_max_datagrams) && (ready2send == 0) &&
++		   (ctx->timer_interval > 0)) {
++		if (cdc_ncm_should_idle_flush(dev, ctx, fresh_ntb, accepted,
++					      xmit_more)) {
++			ctx->tx_reason_xmit_flush++;
++		} else {
++			ctx->tx_curr_skb = skb_out;
++			ctx->tx_curr_is_sg = true;
++			if (accepted < CDC_NCM_RESTART_TIMER_DATAGRAM_CNT)
++				ctx->tx_timer_pending =
++					cdc_ncm_timer_pending_cnt(dev, ctx);
++			goto exit_no_skb;
++		}
++	} else if (accepted == ctx->tx_max_datagrams) {
++		ctx->tx_reason_max_datagram++;
++	}
++
++	if (ctx->drvflags & CDC_NCM_FLAG_NDP_TO_END) {
++		size_t max_pre_ndp = ctx->tx_curr_size >= ctx->max_ndp_size ?
++				     ctx->tx_curr_size - ctx->max_ndp_size :
++				     ctx->tx_curr_size;
++
++		ndp_align = cdc_ncm_calc_align_linear(skb_out->len,
++						      ctx->tx_ndp_modulus, 0,
++						      max_pre_ndp);
++		total_after_ndp = skb_out->len + ndp_align + ctx->max_ndp_size;
++	} else {
++		total_after_ndp = skb_out->len;
++	}
++
++	if (!(dev->driver_info->flags & FLAG_SEND_ZLP) &&
++	    total_after_ndp > min_tx_pkt &&
++	    total_after_ndp < ctx->tx_curr_size) {
++		full_pad = ctx->tx_curr_size - total_after_ndp;
++	} else if (total_after_ndp < ctx->tx_curr_size && dev->maxpacket &&
++		   (total_after_ndp % dev->maxpacket) == 0) {
++		short_pad = 1;
++	}
++
++	if (ctx->drvflags & CDC_NCM_FLAG_NDP_TO_END) {
++		tail_skb = ctx->tx_sg_tail_skb;
++		if (!cdc_ncm_sg_tail_valid(ctx, tail_skb, ndp_align,
++					   full_pad, short_pad))
++			goto invalid_ntb;
++
++		if (ndp_align)
++			skb_put_zero(tail_skb, ndp_align);
++
++		if (ctx->is_ndp16) {
++			nth.nth16 = (struct usb_cdc_ncm_nth16 *)skb_out->data;
++			nth.nth16->wNdpIndex =
++				cpu_to_le16(skb_out->len + ndp_align);
++			skb_put_data(tail_skb, ctx->delayed_ndp16,
++				     ctx->max_ndp_size);
++		} else {
++			nth.nth32 = (struct usb_cdc_ncm_nth32 *)skb_out->data;
++			nth.nth32->dwNdpIndex =
++				cpu_to_le32(skb_out->len + ndp_align);
++			skb_put_data(tail_skb, ctx->delayed_ndp32,
++				     ctx->max_ndp_size);
++		}
++		if (short_pad)
++			skb_put_u8(tail_skb, 0);
++
++		if (cdc_ncm_sg_append_zero_pages(tail_skb, full_pad))
++			goto invalid_ntb;
++
++		ctx->tx_sg_tail_skb = NULL;
++		cdc_ncm_sg_chain_skb(ctx, skb_out, tail_skb,
++				     cdc_ncm_skb_sgs(tail_skb));
++	} else if (full_pad || short_pad) {
++		tail_skb = ctx->tx_sg_tail_skb;
++		if (!cdc_ncm_sg_tail_valid(ctx, tail_skb, 0,
++					   full_pad, short_pad))
++			goto invalid_ntb;
++
++		if (short_pad)
++			skb_put_u8(tail_skb, 0);
++		if (cdc_ncm_sg_append_zero_pages(tail_skb, full_pad))
++			goto invalid_ntb;
++
++		ctx->tx_sg_tail_skb = NULL;
++		cdc_ncm_sg_chain_skb(ctx, skb_out, tail_skb,
++				     cdc_ncm_skb_sgs(tail_skb));
++	} else {
++		if (!ctx->tx_sg_cached_tail_skb && ctx->tx_sg_tail_skb &&
++		    !ctx->tx_sg_tail_skb->len &&
++		    !ctx->tx_sg_tail_skb->data_len &&
++		    !skb_shinfo(ctx->tx_sg_tail_skb)->nr_frags)
++			ctx->tx_sg_cached_tail_skb = ctx->tx_sg_tail_skb;
++		else
++			dev_kfree_skb_any(ctx->tx_sg_tail_skb);
++		ctx->tx_sg_tail_skb = NULL;
++	}
++
++	if (ctx->is_ndp16) {
++		nth.nth16 = (struct usb_cdc_ncm_nth16 *)skb_out->data;
++		nth.nth16->wBlockLength = cpu_to_le16(skb_out->len);
++	} else {
++		nth.nth32 = (struct usb_cdc_ncm_nth32 *)skb_out->data;
++		nth.nth32->dwBlockLength = cpu_to_le32(skb_out->len);
++	}
++
++	if (!cdc_ncm_sg_verify_ntb(ctx, skb_out))
++		goto invalid_ntb;
++
++	cdc_ncm_sg_clear_delayed_ndp(ctx);
++
++	final_sgs = ctx->tx_sg_cnt;
++	cdc_ncm_sg_reset(ctx);
++
++	ctx->tx_overhead += skb_out->len - ctx->tx_curr_frame_payload;
++	ctx->tx_ntbs++;
++	ctx->tx_datagrams += accepted;
++	if (accepted == 1)
++		ctx->tx_single_pkt_ntbs++;
++	ctx->tx_sg_ntbs++;
++	ctx->tx_sg_segs_total += final_sgs;
++
++	usbnet_set_skb_tx_stats(skb_out, accepted,
++				(long)ctx->tx_curr_frame_payload - skb_out->len);
++
++	if (ctx->tx_rem_skb)
++		cdc_ncm_tx_timeout_start(ctx);
++
++	ctx->tx_last_submit_ns = ktime_get_ns();
++
++	return skb_out;
++
++invalid_ntb:
++	ctx->tx_curr_skb = skb_out;
++	ctx->tx_curr_frame_num = accepted;
++	ctx->tx_timer_pending = 0;
++	cdc_ncm_drop_curr_tx_locked(ctx);
++	dev->net->stats.tx_dropped += accepted;
++	if (ctx->tx_rem_skb)
++		cdc_ncm_tx_timeout_start(ctx);
++	return NULL;
++
++exit_no_skb:
++	if (ctx->tx_curr_skb && (accepted > 0 || ctx->tx_rem_skb))
++		cdc_ncm_tx_timeout_start(ctx);
++	return NULL;
++
++fallback_linear:
++	ctx->tx_sg_fallback_linear++;
++	return cdc_ncm_fill_tx_frame(dev, skb, sign);
++}
++
+ struct sk_buff *
+ cdc_ncm_fill_tx_frame(struct usbnet *dev, struct sk_buff *skb, __le32 sign)
+ {
+@@ -1213,6 +2129,11 @@ cdc_ncm_fill_tx_frame(struct usbnet *dev, struct sk_buff *skb, __le32 sign)
+ 	u8 ready2send = 0;
+ 	u32 delayed_ndp_size;
+ 	size_t padding_count;
++	bool fresh_ntb = (ctx->tx_curr_skb == NULL);
++	bool xmit_more = skb ? netdev_xmit_more() : false;
++	bool will_idle_flush = false;
++	bool single_idle_skb = false;
++	size_t idle_pkt_len = 0;
+ 
+ 	/* When our NDP gets written in cdc_ncm_ndp(), then skb_out->len gets updated
+ 	 * accordingly. Otherwise, we should check here.
+@@ -1225,6 +2146,20 @@ cdc_ncm_fill_tx_frame(struct usbnet *dev, struct sk_buff *skb, __le32 sign)
+ 	else
+ 		delayed_ndp_size = 0;
+ 
++	if (!skb && !ctx->tx_curr_skb && !ctx->tx_rem_skb)
++		return NULL;
++
++	if (fresh_ntb && skb && !ctx->tx_rem_skb && ctx->is_ndp16 &&
++	    !(ctx->drvflags & CDC_NCM_FLAG_NDP_TO_END) &&
++	    ctx->tx_low_mem_val == 0 &&
++	    ctx->max_ndp_size >= CDC_NCM_SINGLE_NDP16_SIZE &&
++	    ctx->control &&
++	    !cdc_ncm_comm_intf_is_mbim(ctx->control->cur_altsetting) &&
++	    cdc_ncm_should_idle_flush(dev, ctx, true, 1, xmit_more)) {
++		will_idle_flush = true;
++		idle_pkt_len = skb->len;
++	}
++
+ 	/* if there is a remaining skb, it gets priority */
+ 	if (skb != NULL) {
+ 		swap(skb, ctx->tx_rem_skb);
+@@ -1240,6 +2175,18 @@ cdc_ncm_fill_tx_frame(struct usbnet *dev, struct sk_buff *skb, __le32 sign)
+ 	if (!skb_out) {
+ 		if (ctx->tx_low_mem_val == 0) {
+ 			ctx->tx_curr_size = ctx->tx_max;
++			if (will_idle_flush) {
++				size_t idle_sz = sizeof(struct usb_cdc_ncm_nth16) +
++					ctx->tx_ndp_modulus + CDC_NCM_SINGLE_NDP16_SIZE +
++					ctx->tx_modulus + ctx->tx_remainder +
++					idle_pkt_len + 1;
++
++				if (idle_sz < ctx->tx_max &&
++				    idle_sz <= ctx->min_tx_pkt) {
++					ctx->tx_curr_size = idle_sz;
++					single_idle_skb = true;
++				}
++			}
+ 			skb_out = alloc_skb(ctx->tx_curr_size, GFP_ATOMIC);
+ 			/* If the memory allocation fails we will wait longer
+ 			 * each time before attempting another full size
+@@ -1256,6 +2203,7 @@ cdc_ncm_fill_tx_frame(struct usbnet *dev, struct sk_buff *skb, __le32 sign)
+ 			}
+ 		}
+ 		if (skb_out == NULL) {
++			single_idle_skb = false;
+ 			/* See if a very small allocation is possible.
+ 			 * We will send this packet immediately and hope
+ 			 * that there is more memory available later.
+@@ -1291,9 +2239,11 @@ cdc_ncm_fill_tx_frame(struct usbnet *dev, struct sk_buff *skb, __le32 sign)
+ 
+ 		/* recent payload counter for this skb_out */
+ 		ctx->tx_curr_frame_payload = 0;
++		ctx->tx_curr_is_sg = false;
+ 	}
+ 
+-	for (n = ctx->tx_curr_frame_num; n < ctx->tx_max_datagrams; n++) {
++	for (n = ctx->tx_curr_frame_num;
++	     n < (single_idle_skb ? 1 : ctx->tx_max_datagrams); n++) {
+ 		/* send any remaining skb first */
+ 		if (skb == NULL) {
+ 			skb = ctx->tx_rem_skb;
+@@ -1307,7 +2257,9 @@ cdc_ncm_fill_tx_frame(struct usbnet *dev, struct sk_buff *skb, __le32 sign)
+ 
+ 		/* get the appropriate NDP for this skb */
+ 		if (ctx->is_ndp16)
+-			ndp.ndp16 = cdc_ncm_ndp16(ctx, skb_out, sign, skb->len + ctx->tx_modulus + ctx->tx_remainder);
++			ndp.ndp16 = cdc_ncm_ndp16_alloc(ctx, skb_out, sign,
++						 skb->len + ctx->tx_modulus + ctx->tx_remainder,
++						 single_idle_skb ? CDC_NCM_SINGLE_NDP16_SIZE : ctx->max_ndp_size);
+ 		else
+ 			ndp.ndp32 = cdc_ncm_ndp32(ctx, skb_out, sign, skb->len + ctx->tx_modulus + ctx->tx_remainder);
+ 
+@@ -1337,6 +2289,30 @@ cdc_ncm_fill_tx_frame(struct usbnet *dev, struct sk_buff *skb, __le32 sign)
+ 			break;
+ 		}
+ 
++		/* verify output tailroom and copy payload before committing DPE */
++		if (skb_tailroom(skb_out) < skb->len) {
++			dev_kfree_skb_any(skb);
++			skb = NULL;
++			dev->net->stats.tx_dropped++;
++			if (n > 0)
++				ready2send = 1;
++			break;
++		}
++		if (skb_is_nonlinear(skb)) {
++			if (skb_copy_bits(skb, 0, skb_out->data + skb_out->len,
++					  skb->len)) {
++				dev_kfree_skb_any(skb);
++				skb = NULL;
++				dev->net->stats.tx_dropped++;
++				if (n > 0)
++					ready2send = 1;
++				break;
++			}
++		} else {
++			memcpy(skb_out->data + skb_out->len, skb->data,
++			       skb->len);
++		}
++
+ 		/* calculate frame number within this NDP */
+ 		if (ctx->is_ndp16) {
+ 			ndplen = le16_to_cpu(ndp.ndp16->wLength);
+@@ -1354,7 +2330,7 @@ cdc_ncm_fill_tx_frame(struct usbnet *dev, struct sk_buff *skb, __le32 sign)
+ 			ndp.ndp32->dpe32[index].dwDatagramIndex = cpu_to_le32(skb_out->len);
+ 			ndp.ndp32->wLength = cpu_to_le16(ndplen + sizeof(struct usb_cdc_ncm_dpe32));
+ 		}
+-		skb_put_data(skb_out, skb->data, skb->len);
++		skb_put(skb_out, skb->len);
+ 		ctx->tx_curr_frame_payload += skb->len;	/* count real tx payload data */
+ 		dev_kfree_skb_any(skb);
+ 		skb = NULL;
+@@ -1377,19 +2353,31 @@ cdc_ncm_fill_tx_frame(struct usbnet *dev, struct sk_buff *skb, __le32 sign)
+ 	ctx->tx_curr_frame_num = n;
+ 
+ 	if (n == 0) {
+-		/* wait for more frames */
+-		/* push variables */
++		if (ctx->tx_rem_skb) {
++			/* wait for more frames */
++			/* push variables */
++			ctx->tx_curr_skb = skb_out;
++			goto exit_no_skb;
++		}
++
+ 		ctx->tx_curr_skb = skb_out;
+-		goto exit_no_skb;
++		cdc_ncm_drop_curr_tx_locked(ctx);
++		return NULL;
+ 
+ 	} else if ((n < ctx->tx_max_datagrams) && (ready2send == 0) && (ctx->timer_interval > 0)) {
+-		/* wait for more frames */
+-		/* push variables */
+-		ctx->tx_curr_skb = skb_out;
+-		/* set the pending count */
+-		if (n < CDC_NCM_RESTART_TIMER_DATAGRAM_CNT)
+-			ctx->tx_timer_pending = CDC_NCM_TIMER_PENDING_CNT;
+-		goto exit_no_skb;
++		if (single_idle_skb ||
++		    cdc_ncm_should_idle_flush(dev, ctx, fresh_ntb, n, xmit_more)) {
++			ctx->tx_reason_xmit_flush++;
++		} else {
++			/* wait for more frames */
++			/* push variables */
++			ctx->tx_curr_skb = skb_out;
++			/* set the pending count */
++			if (n < CDC_NCM_RESTART_TIMER_DATAGRAM_CNT)
++				ctx->tx_timer_pending =
++					cdc_ncm_timer_pending_cnt(dev, ctx);
++			goto exit_no_skb;
++		}
+ 
+ 	} else {
+ 		if (n == ctx->tx_max_datagrams)
+@@ -1448,10 +2436,15 @@ cdc_ncm_fill_tx_frame(struct usbnet *dev, struct sk_buff *skb, __le32 sign)
+ 
+ 	/* return skb */
+ 	ctx->tx_curr_skb = NULL;
++	ctx->tx_curr_is_sg = false;
+ 
+ 	/* keep private stats: framing overhead and number of NTBs */
+ 	ctx->tx_overhead += skb_out->len - ctx->tx_curr_frame_payload;
+ 	ctx->tx_ntbs++;
++	ctx->tx_datagrams += n;
++	if (n == 1)
++		ctx->tx_single_pkt_ntbs++;
++	ctx->tx_payload_copied_bytes += ctx->tx_curr_frame_payload;
+ 
+ 	/* usbnet will count all the framing overhead by default.
+ 	 * Adjust the stats so that the tx_bytes counter show real
+@@ -1460,6 +2453,8 @@ cdc_ncm_fill_tx_frame(struct usbnet *dev, struct sk_buff *skb, __le32 sign)
+ 	usbnet_set_skb_tx_stats(skb_out, n,
+ 				(long)ctx->tx_curr_frame_payload - skb_out->len);
+ 
++	ctx->tx_last_submit_ns = ktime_get_ns();
++
+ 	return skb_out;
+ 
+ alloc_failed:
+@@ -1500,6 +2495,10 @@ static void cdc_ncm_txpath_bh(struct tasklet_struct *t)
+ 	struct usbnet *dev = ctx->dev;
+ 
+ 	spin_lock(&ctx->mtx);
++	if (!ctx->tx_curr_skb && !ctx->tx_rem_skb) {
++		spin_unlock(&ctx->mtx);
++		return;
++	}
+ 	if (ctx->tx_timer_pending != 0) {
+ 		ctx->tx_timer_pending--;
+ 		cdc_ncm_tx_timeout_start(ctx);
+@@ -1531,14 +2530,57 @@ cdc_ncm_tx_fixup(struct usbnet *dev, struct sk_buff *skb, gfp_t flags)
+ 	if (ctx == NULL)
+ 		goto error;
+ 
+-	spin_lock_bh(&ctx->mtx);
++	/* BHs or IRQs are always off here. netpoll only disables IRQs, and
++	 * spin_unlock_bh() would then run softirqs with the txq lock held.
++	 */
++	spin_lock(&ctx->mtx);
+ 
+-	if (ctx->is_ndp16)
+-		skb_out = cdc_ncm_fill_tx_frame(dev, skb, cpu_to_le32(USB_CDC_NCM_NDP16_NOCRC_SIGN));
+-	else
+-		skb_out = cdc_ncm_fill_tx_frame(dev, skb, cpu_to_le32(USB_CDC_NCM_NDP32_NOCRC_SIGN));
++	{
++		__le32 sign = cpu_to_le32(ctx->is_ndp16 ?
++					  USB_CDC_NCM_NDP16_NOCRC_SIGN :
++					  USB_CDC_NCM_NDP32_NOCRC_SIGN);
++		u16 min_tx_pkt = ctx->min_tx_pkt;
++		bool use_sg = false;
++
++		if (ctx->tx_curr_skb != NULL) {
++			use_sg = ctx->tx_curr_is_sg;
++		} else if (cdc_ncm_zero_page && dev->can_dma_sg &&
++			   ctx->tx_sg_max >= 8 &&
++			   !cdc_ncm_comm_intf_is_mbim(ctx->control->cur_altsetting)) {
++			const struct sk_buff *first =
++				ctx->tx_rem_skb ? ctx->tx_rem_skb : skb;
++			unsigned int min_sg_len = READ_ONCE(tx_sg_min_len);
++			bool will_idle_flush = skb && !ctx->tx_rem_skb &&
++				cdc_ncm_should_idle_flush(dev, ctx, true, 1,
++							  netdev_xmit_more());
++
++			if (!first)
++				use_sg = false;
++			else if (first->len < min_sg_len) {
++				ctx->tx_sg_skipped_small++;
++				ctx->tx_sg_skipped_min_len++;
++				use_sg = false;
++			} else if (will_idle_flush) {
++				ctx->tx_sg_skipped_small++;
++				ctx->tx_sg_skipped_idle++;
++				use_sg = false;
++			} else if (cdc_ncm_sg_can_start(ctx, dev, first,
++						      min_tx_pkt))
++				use_sg = true;
++			else
++				ctx->tx_sg_fallback_linear++;
++		} else if (!ctx->tx_curr_skb && skb) {
++			ctx->tx_sg_ineligible++;
++		}
+ 
+-	spin_unlock_bh(&ctx->mtx);
++		if (use_sg)
++			skb_out = cdc_ncm_fill_tx_frame_sg(dev, skb, sign,
++							   min_tx_pkt);
++		else
++			skb_out = cdc_ncm_fill_tx_frame(dev, skb, sign);
++	}
++
++	spin_unlock(&ctx->mtx);
+ 	return skb_out;
+ 
+ error:
+@@ -1652,6 +2694,7 @@ int cdc_ncm_rx_verify_ndp16(struct sk_buff *skb_in, int ndpoffset)
+ 	struct usbnet *dev = netdev_priv(skb_in->dev);
+ 	struct usb_cdc_ncm_ndp16 *ndp16;
+ 	int ret = -EINVAL;
++	size_t ndp_len;
+ 
+ 	if ((ndpoffset + sizeof(struct usb_cdc_ncm_ndp16)) > skb_in->len) {
+ 		netif_dbg(dev, rx_err, dev->net, "invalid NDP offset  <%u>\n",
+@@ -1671,8 +2714,8 @@ int cdc_ncm_rx_verify_ndp16(struct sk_buff *skb_in, int ndpoffset)
+ 					sizeof(struct usb_cdc_ncm_dpe16));
+ 	ret--; /* we process NDP entries except for the last one */
+ 
+-	if ((sizeof(struct usb_cdc_ncm_ndp16) +
+-	     ret * (sizeof(struct usb_cdc_ncm_dpe16))) > skb_in->len) {
++	ndp_len = struct_size_t(struct usb_cdc_ncm_ndp16, dpe16, ret);
++	if (ndpoffset + ndp_len > skb_in->len) {
+ 		netif_dbg(dev, rx_err, dev->net, "Invalid nframes = %d\n", ret);
+ 		ret = -EINVAL;
+ 	}
+@@ -1688,6 +2731,7 @@ int cdc_ncm_rx_verify_ndp32(struct sk_buff *skb_in, int ndpoffset)
+ 	struct usbnet *dev = netdev_priv(skb_in->dev);
+ 	struct usb_cdc_ncm_ndp32 *ndp32;
+ 	int ret = -EINVAL;
++	size_t ndp_len;
+ 
+ 	if ((ndpoffset + sizeof(struct usb_cdc_ncm_ndp32)) > skb_in->len) {
+ 		netif_dbg(dev, rx_err, dev->net, "invalid NDP offset  <%u>\n",
+@@ -1707,8 +2751,8 @@ int cdc_ncm_rx_verify_ndp32(struct sk_buff *skb_in, int ndpoffset)
+ 					sizeof(struct usb_cdc_ncm_dpe32));
+ 	ret--; /* we process NDP entries except for the last one */
+ 
+-	if ((sizeof(struct usb_cdc_ncm_ndp32) +
+-	     ret * (sizeof(struct usb_cdc_ncm_dpe32))) > skb_in->len) {
++	ndp_len = struct_size_t(struct usb_cdc_ncm_ndp32, dpe32, ret);
++	if (ndpoffset + ndp_len > skb_in->len) {
+ 		netif_dbg(dev, rx_err, dev->net, "Invalid nframes = %d\n", ret);
+ 		ret = -EINVAL;
+ 	}
+@@ -1808,11 +2852,42 @@ next_ndp:
+ 			break;
+ 
+ 		} else {
+-			/* create a fresh copy to reduce truesize */
+-			skb = netdev_alloc_skb_ip_align(dev->net,  len);
+-			if (!skb)
+-				goto error;
+-			skb_put_data(skb, skb_in->data + offset, len);
++			const u8 *pkt_ptr = skb_in->data + offset;
++			unsigned int thresh = READ_ONCE(rx_frag_thresh);
++
++			if (skb_in->head_frag && !skb_is_nonlinear(skb_in) &&
++			    thresh >= 144 && len > thresh) {
++				struct page *head_page = virt_to_head_page(skb_in->head);
++				unsigned int headroom = 48 + NET_IP_ALIGN;
++				unsigned int frag_len = len - 128;
++
++				skb = __netdev_alloc_skb(dev->net, headroom + 128, GFP_ATOMIC);
++				if (!skb)
++					goto error;
++				skb_reserve(skb, headroom);
++				skb_put_data(skb, pkt_ptr, 128);
++				page_ref_inc(head_page);
++				skb_add_rx_frag(skb, 0, head_page,
++						(const u8 *)(pkt_ptr + 128) -
++						(const u8 *)page_address(head_page),
++						frag_len, SKB_DATA_ALIGN(frag_len));
++				ctx->rx_frag_hits++;
++			} else {
++				/* create a fresh copy to reduce truesize */
++				skb = netdev_alloc_skb_ip_align(dev->net, len);
++				if (!skb)
++					goto error;
++				skb_put_data(skb, pkt_ptr, len);
++				if (len <= thresh)
++					ctx->rx_full_copy_small++;
++				else if (thresh < 144)
++					ctx->rx_full_copy_threshold++;
++				else if (skb_is_nonlinear(skb_in))
++					ctx->rx_full_copy_nonlinear++;
++				else
++					ctx->rx_full_copy_no_page++;
++				ctx->rx_full_copy++;
++			}
+ 			usbnet_skb_return(dev, skb);
+ 			payload += len;	/* count payload bytes in this NTB */
+ 		}
+@@ -1898,6 +2973,14 @@ static void cdc_ncm_status(struct usbnet *dev, struct urb *urb)
+ 	}
+ }
+ 
++static void cdc_ncm_update_filter(struct usbnet *dev)
++{
++	struct cdc_ncm_ctx *ctx = (struct cdc_ncm_ctx *)dev->data[0];
++
++	if (ctx->filtering_supported)
++		usbnet_cdc_update_filter(dev);
++}
++
+ static const struct driver_info cdc_ncm_info = {
+ 	.description = "CDC NCM (NO ZLP)",
+ 	.flags = FLAG_POINTTOPOINT | FLAG_NO_SETINT | FLAG_MULTI_PACKET
+@@ -1908,7 +2991,7 @@ static const struct driver_info cdc_ncm_info = {
+ 	.status = cdc_ncm_status,
+ 	.rx_fixup = cdc_ncm_rx_fixup,
+ 	.tx_fixup = cdc_ncm_tx_fixup,
+-	.set_rx_mode = usbnet_cdc_update_filter,
++	.set_rx_mode = cdc_ncm_update_filter,
+ };
+ 
+ /* Same as cdc_ncm_info, but with FLAG_SEND_ZLP  */
+@@ -1922,7 +3005,7 @@ static const struct driver_info cdc_ncm_zlp_info = {
+ 	.status = cdc_ncm_status,
+ 	.rx_fixup = cdc_ncm_rx_fixup,
+ 	.tx_fixup = cdc_ncm_tx_fixup,
+-	.set_rx_mode = usbnet_cdc_update_filter,
++	.set_rx_mode = cdc_ncm_update_filter,
+ };
+ 
+ /* Same as cdc_ncm_info, but with FLAG_WWAN */
+@@ -1936,7 +3019,7 @@ static const struct driver_info wwan_info = {
+ 	.status = cdc_ncm_status,
+ 	.rx_fixup = cdc_ncm_rx_fixup,
+ 	.tx_fixup = cdc_ncm_tx_fixup,
+-	.set_rx_mode = usbnet_cdc_update_filter,
++	.set_rx_mode = cdc_ncm_update_filter,
+ };
+ 
+ /* Same as wwan_info, but with FLAG_NOARP  */
+@@ -1950,7 +3033,7 @@ static const struct driver_info wwan_noarp_info = {
+ 	.status = cdc_ncm_status,
+ 	.rx_fixup = cdc_ncm_rx_fixup,
+ 	.tx_fixup = cdc_ncm_tx_fixup,
+-	.set_rx_mode = usbnet_cdc_update_filter,
++	.set_rx_mode = cdc_ncm_update_filter,
+ };
+ 
+ static const struct usb_device_id cdc_devs[] = {
+@@ -2017,6 +3100,14 @@ static const struct usb_device_id cdc_devs[] = {
+ 	  .driver_info = (unsigned long)&wwan_info,
+ 	},
+ 
++	/* tag TD Tech (MT5700/MT5700M) devices as wwan */
++	{ USB_VENDOR_AND_INTERFACE_INFO(0x3466,
++					USB_CLASS_COMM,
++					USB_CDC_SUBCLASS_NCM,
++					USB_CDC_PROTO_NONE),
++	  .driver_info = (unsigned long)&wwan_info,
++	},
++
+ 	/* Infineon(now Intel) HSPA Modem platform */
+ 	{ USB_DEVICE_AND_INTERFACE_INFO(0x1519, 0x0443,
+ 		USB_CLASS_COMM,
+@@ -2031,6 +3122,13 @@ static const struct usb_device_id cdc_devs[] = {
+ 	  .driver_info = (unsigned long)&wwan_info,
+ 	},
+ 
++	/* Intel modem (label from OEM reads Fibocom L850-GL) */
++	{ USB_DEVICE_AND_INTERFACE_INFO(0x8087, 0x095a,
++		USB_CLASS_COMM,
++		USB_CDC_SUBCLASS_NCM, USB_CDC_PROTO_NONE),
++	  .driver_info = (unsigned long)&wwan_info,
++	},
++
+ 	/* DisplayLink docking stations */
+ 	{ .match_flags = USB_DEVICE_ID_MATCH_INT_INFO
+ 		| USB_DEVICE_ID_MATCH_VENDOR,
+@@ -2063,7 +3161,30 @@ static struct usb_driver cdc_ncm_driver = {
+ 	.disable_hub_initiated_lpm = 1,
+ };
+ 
+-module_usb_driver(cdc_ncm_driver);
++static int __init cdc_ncm_module_init(void)
++{
++	int ret;
++
++	cdc_ncm_zero_page = alloc_page(GFP_KERNEL | __GFP_ZERO);
++	ret = usb_register(&cdc_ncm_driver);
++	if (ret && cdc_ncm_zero_page) {
++		put_page(cdc_ncm_zero_page);
++		cdc_ncm_zero_page = NULL;
++	}
++
++	return ret;
++}
++module_init(cdc_ncm_module_init);
++
++static void __exit cdc_ncm_module_exit(void)
++{
++	usb_deregister(&cdc_ncm_driver);
++	if (cdc_ncm_zero_page) {
++		put_page(cdc_ncm_zero_page);
++		cdc_ncm_zero_page = NULL;
++	}
++}
++module_exit(cdc_ncm_module_exit);
+ 
+ MODULE_AUTHOR("Hans Petter Selasky");
+ MODULE_DESCRIPTION("USB CDC NCM host driver");
+diff --git a/drivers/net/usb/huawei_cdc_ncm.c b/drivers/net/usb/huawei_cdc_ncm.c
+--- a/drivers/net/usb/huawei_cdc_ncm.c
++++ b/drivers/net/usb/huawei_cdc_ncm.c
+@@ -203,6 +203,19 @@ static const struct usb_device_id huawei_cdc_ncm_devs[] = {
+ 	{ USB_VENDOR_AND_INTERFACE_INFO(0x12d1, 0xff, 0x03, 0x16),
+ 	  .driver_info = (unsigned long)&huawei_cdc_ncm_info,
+ 	},
++	{ USB_VENDOR_AND_INTERFACE_INFO(0x12d1, 0xff, 0x06, 0x16),
++	  .driver_info = (unsigned long)&huawei_cdc_ncm_info,
++	},
++	/* TD Tech (Huawei Balong-derived) MT5700/MT5700M NCM devices */
++	{ USB_VENDOR_AND_INTERFACE_INFO(0x3466, 0xff, 0x02, 0x16),
++	  .driver_info = (unsigned long)&huawei_cdc_ncm_info,
++	},
++	{ USB_VENDOR_AND_INTERFACE_INFO(0x3466, 0xff, 0x03, 0x16),
++	  .driver_info = (unsigned long)&huawei_cdc_ncm_info,
++	},
++	{ USB_VENDOR_AND_INTERFACE_INFO(0x3466, 0xff, 0x06, 0x16),
++	  .driver_info = (unsigned long)&huawei_cdc_ncm_info,
++	},
+ 
+ 	/* Terminating entry */
+ 	{
+diff --git a/drivers/net/usb/rndis_host.c b/drivers/net/usb/rndis_host.c
+--- a/drivers/net/usb/rndis_host.c
++++ b/drivers/net/usb/rndis_host.c
+@@ -16,6 +16,11 @@
+ #include <linux/usb/rndis_host.h>
+ #include <linux/overflow.h>
+ 
++static uint __read_mostly rx_frag_thresh = 512;
++module_param(rx_frag_thresh, uint, 0644);
++MODULE_PARM_DESC(rx_frag_thresh,
++		 "Minimum packet length for RNDIS RX page-frag header split (default 512; min 144, 0=off)");
++
+ 
+ /*
+  * RNDIS is NDIS remoted over USB.  It's a MSFT variant of CDC ACM ... of
+@@ -347,9 +352,9 @@ generic_rndis_bind(struct usbnet *dev, struct usb_interface *intf, int flags)
+ 	dev->rx_urb_size &= ~(dev->maxpacket - 1);
+ 	if (dev->driver_info->flags & FLAG_WWAN) {
+ 		if (dev->udev->speed >= USB_SPEED_SUPER)
+-			dev->rx_urb_size = 32 * 1024;
++			dev->rx_urb_size = 31 * 1024;
+ 		else if (dev->udev->speed == USB_SPEED_HIGH)
+-			dev->rx_urb_size = 16 * 1024;
++			dev->rx_urb_size = 15 * 1024;
+ 	}
+ 	u.init->max_transfer_size = cpu_to_le32(dev->rx_urb_size);
+ 
+@@ -444,6 +449,12 @@ generic_rndis_bind(struct usbnet *dev, struct usb_interface *intf, int flags)
+ 	}
+ 
+ 	retval = 0;
++	if (dev->driver_info->tx_fixup == rndis_tx_fixup &&
++	    usb_device_no_sg_constraint(dev->udev)) {
++		dev->can_dma_sg = 1;
++		net->features |= NETIF_F_SG;
++		net->hw_features |= NETIF_F_SG;
++	}
+ 
+ 	kfree(u.buf);
+ 	return retval;
+@@ -500,11 +511,17 @@ EXPORT_SYMBOL_GPL(rndis_unbind);
+  */
+ int rndis_rx_fixup(struct usbnet *dev, struct sk_buff *skb)
+ {
++	bool rx_assemble = !!(dev->driver_info->flags & FLAG_RX_ASSEMBLE);
+ 	bool dst_mac_fixup;
+ 
+ 	/* This check is no longer done by usbnet */
+-	if (skb->len < dev->net->hard_header_len)
++	if (skb->len < sizeof(struct rndis_data_hdr)) {
++		if (rx_assemble) {
++			dev->net->stats.rx_errors++;
++			dev->net->stats.rx_length_errors++;
++		}
+ 		return 0;
++	}
+ 
+ 	dst_mac_fixup = !!(dev->driver_info->data & RNDIS_DRIVER_DATA_DST_MAC_FIXUP);
+ 
+@@ -513,7 +530,14 @@ int rndis_rx_fixup(struct usbnet *dev, struct sk_buff *skb)
+ 		struct rndis_data_hdr	*hdr = (void *)skb->data;
+ 		struct sk_buff		*skb2;
+ 		u32			msg_type, msg_len, data_offset, data_len;
+-		u32			overflow_check;
++		u32			overflow_check, rem_msg;
++
++		if (unlikely(skb->len < sizeof(*hdr))) {
++			dev->net->stats.rx_frame_errors++;
++			if (rx_assemble)
++				dev->net->stats.rx_errors++;
++			return 0;
++		}
+ 
+ 		msg_type = le32_to_cpu(hdr->msg_type);
+ 		msg_len = le32_to_cpu(hdr->msg_len);
+@@ -521,20 +545,70 @@ int rndis_rx_fixup(struct usbnet *dev, struct sk_buff *skb)
+ 		data_len = le32_to_cpu(hdr->data_len);
+ 
+ 		/* don't choke if we see oob, per-packet data, etc */
+-		if (unlikely(msg_type != RNDIS_MSG_PACKET || skb->len < msg_len
+-				|| (data_offset + data_len + 8) > msg_len
+-				|| check_add_overflow(data_offset, data_len, &overflow_check)
+-				|| check_add_overflow(overflow_check, 8, &overflow_check))) {
++		if (unlikely(msg_type != RNDIS_MSG_PACKET ||
++			     msg_len < sizeof(*hdr) ||
++			     skb->len < msg_len ||
++			     data_len < ETH_HLEN ||
++			     check_add_overflow(data_offset, data_len, &overflow_check) ||
++			     check_add_overflow(overflow_check, 8U, &overflow_check) ||
++			     overflow_check > msg_len)) {
+ 			dev->net->stats.rx_frame_errors++;
++			if (rx_assemble)
++				dev->net->stats.rx_errors++;
+ 			netdev_dbg(dev->net, "bad rndis message %d/%d/%d/%d, len %d\n",
+-				   le32_to_cpu(hdr->msg_type),
+-				   msg_len, data_offset, data_len, skb->len);
++				   msg_type, msg_len, data_offset, data_len, skb->len);
+ 			return 0;
+ 		}
++		rem_msg = msg_len - (8 + data_offset);
+ 		skb_pull(skb, 8 + data_offset);
+ 
++		if (rx_assemble) {
++			const unsigned int headroom = 48 + NET_IP_ALIGN;
++			unsigned int thresh = READ_ONCE(rx_frag_thresh);
++
++			if (skb->head_frag && !skb_is_nonlinear(skb) &&
++			    thresh >= 144 && data_len > thresh) {
++				const unsigned int head_len = 128;
++				struct page *head_page = virt_to_head_page(skb->head);
++				unsigned int frag_len = data_len - head_len;
++
++				skb2 = netdev_alloc_skb(dev->net, headroom + head_len);
++				if (unlikely(!skb2)) {
++					dev->net->stats.rx_errors++;
++					dev->net->stats.rx_dropped++;
++					return 0;
++				}
++				skb_reserve(skb2, headroom);
++				skb_put_data(skb2, skb->data, head_len);
++				get_page(head_page);
++				skb_add_rx_frag(skb2, 0, head_page,
++						(const u8 *)(skb->data + head_len) -
++						(const u8 *)page_address(head_page),
++						frag_len, SKB_DATA_ALIGN(frag_len));
++			} else {
++				skb2 = netdev_alloc_skb(dev->net, headroom + data_len);
++				if (unlikely(!skb2)) {
++					dev->net->stats.rx_errors++;
++					dev->net->stats.rx_dropped++;
++					return 0;
++				}
++				skb_reserve(skb2, headroom);
++				skb_put_data(skb2, skb->data, data_len);
++			}
++
++			if (unlikely(dst_mac_fixup))
++				usbnet_cdc_zte_rx_fixup(dev, skb2);
++
++			usbnet_skb_return(dev, skb2);
++
++			if (skb->len <= rem_msg || (skb->len - rem_msg) < sizeof(*hdr))
++				return 0;
++			skb_pull(skb, rem_msg);
++			continue;
++		}
++
+ 		/* at most one packet left? */
+-		if (likely((data_len - skb->len) <= sizeof *hdr)) {
++		if (likely(skb->len <= rem_msg || (skb->len - rem_msg) < sizeof(*hdr))) {
+ 			skb_trim(skb, data_len);
+ 			break;
+ 		}
+@@ -543,7 +617,7 @@ int rndis_rx_fixup(struct usbnet *dev, struct sk_buff *skb)
+ 		skb2 = skb_clone(skb, GFP_ATOMIC);
+ 		if (unlikely(!skb2))
+ 			break;
+-		skb_pull(skb, msg_len - sizeof *hdr);
++		skb_pull(skb, rem_msg);
+ 		skb_trim(skb2, data_len);
+ 
+ 		if (unlikely(dst_mac_fixup))
+@@ -552,6 +626,9 @@ int rndis_rx_fixup(struct usbnet *dev, struct sk_buff *skb)
+ 		usbnet_skb_return(dev, skb2);
+ 	}
+ 
++	if (rx_assemble)
++		return 0;
++
+ 	/* caller will usbnet_skb_return the remaining packet */
+ 	if (unlikely(dst_mac_fixup))
+ 		usbnet_cdc_zte_rx_fixup(dev, skb);
+@@ -574,9 +651,9 @@ rndis_tx_fixup(struct usbnet *dev, struct sk_buff *skb, gfp_t flags)
+ 		if (unlikely((sizeof *hdr) <= room))
+ 			goto fill;
+ 
+-		/* enough room, but needs to be readjusted? */
++		/* enough room, but needs to be readjusted (linear SKBs only)? */
+ 		room += skb_tailroom(skb);
+-		if (likely((sizeof *hdr) <= room)) {
++		if (!skb_is_nonlinear(skb) && likely((sizeof *hdr) <= room)) {
+ 			skb->data = memmove(skb->head + sizeof *hdr,
+ 					    skb->data, len);
+ 			skb_set_tail_pointer(skb, len);
+@@ -584,6 +661,9 @@ rndis_tx_fixup(struct usbnet *dev, struct sk_buff *skb, gfp_t flags)
+ 		}
+ 	}
+ 
++	if (skb_cow_head(skb, sizeof *hdr) == 0)
++		goto fill;
++
+ 	/* create a new skb, with the correct size (and tailpad) */
+ 	skb2 = skb_copy_expand(skb, sizeof *hdr, 1, flags);
+ 	dev_kfree_skb_any(skb);
+@@ -610,7 +690,7 @@ EXPORT_SYMBOL_GPL(rndis_tx_fixup);
+ 
+ static const struct driver_info	rndis_info = {
+ 	.description =	"RNDIS device",
+-	.flags =	FLAG_ETHER | FLAG_POINTTOPOINT | FLAG_FRAMING_RN | FLAG_NO_SETINT,
++	.flags =	FLAG_ETHER | FLAG_POINTTOPOINT | FLAG_FRAMING_RN | FLAG_NO_SETINT | FLAG_RX_ASSEMBLE,
+ 	.bind =		rndis_bind,
+ 	.unbind =	rndis_unbind,
+ 	.status =	rndis_status,
+@@ -620,7 +700,7 @@ static const struct driver_info	rndis_info = {
+ 
+ static const struct driver_info	rndis_poll_status_info = {
+ 	.description =	"RNDIS device (poll status before control)",
+-	.flags =	FLAG_ETHER | FLAG_POINTTOPOINT | FLAG_FRAMING_RN | FLAG_NO_SETINT,
++	.flags =	FLAG_ETHER | FLAG_POINTTOPOINT | FLAG_FRAMING_RN | FLAG_NO_SETINT | FLAG_RX_ASSEMBLE,
+ 	.data =		RNDIS_DRIVER_DATA_POLL_STATUS,
+ 	.bind =		rndis_bind,
+ 	.unbind =	rndis_unbind,
+@@ -631,7 +711,7 @@ static const struct driver_info	rndis_poll_status_info = {
+ 
+ static const struct driver_info	zte_rndis_info = {
+ 	.description =	"ZTE RNDIS device",
+-	.flags =	FLAG_ETHER | FLAG_POINTTOPOINT | FLAG_FRAMING_RN | FLAG_NO_SETINT,
++	.flags =	FLAG_ETHER | FLAG_POINTTOPOINT | FLAG_FRAMING_RN | FLAG_NO_SETINT | FLAG_RX_ASSEMBLE,
+ 	.data =		RNDIS_DRIVER_DATA_DST_MAC_FIXUP,
+ 	.bind =		zte_rndis_bind,
+ 	.unbind =	rndis_unbind,
+@@ -642,7 +722,28 @@ static const struct driver_info	zte_rndis_info = {
+ 
+ static const struct driver_info asr_rndis_info = {
+ 	.description =	"Asr RNDIS device",
+-	.flags =	FLAG_WWAN | FLAG_POINTTOPOINT | FLAG_FRAMING_RN | FLAG_NO_SETINT | FLAG_NOARP,
++	.flags =	FLAG_WWAN | FLAG_POINTTOPOINT | FLAG_FRAMING_RN | FLAG_NO_SETINT | FLAG_NOARP | FLAG_RX_ASSEMBLE,
++	.bind =		rndis_bind,
++	.unbind =	rndis_unbind,
++	.status =	rndis_status,
++	.rx_fixup =	rndis_rx_fixup,
++	.tx_fixup =	rndis_tx_fixup,
++};
++
++static const struct driver_info wwan_rndis_info = {
++	.description =	"WWAN RNDIS device",
++	.flags =	FLAG_WWAN | FLAG_POINTTOPOINT | FLAG_FRAMING_RN | FLAG_NO_SETINT | FLAG_RX_ASSEMBLE,
++	.bind =		rndis_bind,
++	.unbind =	rndis_unbind,
++	.status =	rndis_status,
++	.rx_fixup =	rndis_rx_fixup,
++	.tx_fixup =	rndis_tx_fixup,
++};
++
++static const struct driver_info wwan_rndis_poll_status_info = {
++	.description =	"WWAN RNDIS device (poll status before control)",
++	.flags =	FLAG_WWAN | FLAG_POINTTOPOINT | FLAG_FRAMING_RN | FLAG_NO_SETINT | FLAG_RX_ASSEMBLE,
++	.data =		RNDIS_DRIVER_DATA_POLL_STATUS,
+ 	.bind =		rndis_bind,
+ 	.unbind =	rndis_unbind,
+ 	.status =	rndis_status,
+@@ -673,18 +774,176 @@ static const struct usb_device_id	products [] = {
+ 	USB_VENDOR_AND_INTERFACE_INFO(0x19d2,
+ 				      USB_CLASS_COMM, 2 /* ACM */, 0x0ff),
+ 	.driver_info = (unsigned long)&zte_rndis_info,
++}, {
++	/* Quectel 5G/LTE RNDIS (ACM framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x2c7c,
++				      USB_CLASS_COMM, 2 /* ACM */, 0x0ff),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* Fibocom 5G/LTE RNDIS (ACM framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x2cb7,
++				      USB_CLASS_COMM, 2 /* ACM */, 0x0ff),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* Fibocom Unisoc 5G/LTE RNDIS (ACM framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x3763,
++				      USB_CLASS_COMM, 2 /* ACM */, 0x0ff),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* Fibocom alternate 5G/LTE RNDIS (ACM framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x3c93,
++				      USB_CLASS_COMM, 2 /* ACM */, 0x0ff),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* SIMCom 5G/LTE RNDIS (ACM framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x1e0e,
++				      USB_CLASS_COMM, 2 /* ACM */, 0x0ff),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* Sierra Wireless 5G/LTE RNDIS (ACM framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x1199,
++				      USB_CLASS_COMM, 2 /* ACM */, 0x0ff),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* MeiG 5G/LTE RNDIS (ACM framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x2dee,
++				      USB_CLASS_COMM, 2 /* ACM */, 0x0ff),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* Gosuncn 5G/LTE RNDIS (ACM framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x305a,
++				      USB_CLASS_COMM, 2 /* ACM */, 0x0ff),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* TD Tech 5G/LTE RNDIS (ACM framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x3466,
++				      USB_CLASS_COMM, 2 /* ACM */, 0x0ff),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* Huawei 5G/LTE RNDIS (ACM framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x12d1,
++				      USB_CLASS_COMM, 2 /* ACM */, 0x0ff),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* MediaTek 5G/LTE RNDIS (ACM framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x0e8d,
++				      USB_CLASS_COMM, 2 /* ACM */, 0x0ff),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* Unisoc 5G/LTE RNDIS (ACM framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x1782,
++				      USB_CLASS_COMM, 2 /* ACM */, 0x0ff),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* Qualcomm 5G/LTE RNDIS (ACM framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x05c6,
++				      USB_CLASS_COMM, 2 /* ACM */, 0x0ff),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* Neoway 5G/LTE RNDIS (ACM framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x2949,
++				      USB_CLASS_COMM, 2 /* ACM */, 0x0ff),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* LongSung 5G/LTE RNDIS (ACM framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x1c9e,
++				      USB_CLASS_COMM, 2 /* ACM */, 0x0ff),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* Rolling Wireless 5G/LTE RNDIS (ACM framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x33f8,
++				      USB_CLASS_COMM, 2 /* ACM */, 0x0ff),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* Foxconn 5G/LTE RNDIS (ACM framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x0489,
++				      USB_CLASS_COMM, 2 /* ACM */, 0x0ff),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* Cinterion 5G/LTE RNDIS (ACM framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x1e2d,
++				      USB_CLASS_COMM, 2 /* ACM */, 0x0ff),
++	.driver_info = (unsigned long) &wwan_rndis_info,
+ }, {
+ 	/* RNDIS is MSFT's un-official variant of CDC ACM */
+ 	USB_INTERFACE_INFO(USB_CLASS_COMM, 2 /* ACM */, 0x0ff),
+ 	.driver_info = (unsigned long) &rndis_info,
++}, {
++	/* Quectel 5G/LTE RNDIS (ActiveSync framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x2c7c, USB_CLASS_MISC, 1, 1),
++	.driver_info = (unsigned long) &wwan_rndis_poll_status_info,
++}, {
++	/* Fibocom 5G/LTE RNDIS (ActiveSync framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x2cb7, USB_CLASS_MISC, 1, 1),
++	.driver_info = (unsigned long) &wwan_rndis_poll_status_info,
++}, {
++	/* Fibocom Unisoc 5G/LTE RNDIS (ActiveSync framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x3763, USB_CLASS_MISC, 1, 1),
++	.driver_info = (unsigned long) &wwan_rndis_poll_status_info,
++}, {
++	/* Fibocom alternate 5G/LTE RNDIS (ActiveSync framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x3c93, USB_CLASS_MISC, 1, 1),
++	.driver_info = (unsigned long) &wwan_rndis_poll_status_info,
++}, {
++	/* SIMCom 5G/LTE RNDIS (ActiveSync framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x1e0e, USB_CLASS_MISC, 1, 1),
++	.driver_info = (unsigned long) &wwan_rndis_poll_status_info,
++}, {
++	/* Sierra Wireless 5G/LTE RNDIS (ActiveSync framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x1199, USB_CLASS_MISC, 1, 1),
++	.driver_info = (unsigned long) &wwan_rndis_poll_status_info,
++}, {
++	/* MeiG 5G/LTE RNDIS (ActiveSync framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x2dee, USB_CLASS_MISC, 1, 1),
++	.driver_info = (unsigned long) &wwan_rndis_poll_status_info,
++}, {
++	/* Gosuncn 5G/LTE RNDIS (ActiveSync framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x305a, USB_CLASS_MISC, 1, 1),
++	.driver_info = (unsigned long) &wwan_rndis_poll_status_info,
++}, {
++	/* TD Tech 5G/LTE RNDIS (ActiveSync framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x3466, USB_CLASS_MISC, 1, 1),
++	.driver_info = (unsigned long) &wwan_rndis_poll_status_info,
++}, {
++	/* Huawei 5G/LTE RNDIS (ActiveSync framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x12d1, USB_CLASS_MISC, 1, 1),
++	.driver_info = (unsigned long) &wwan_rndis_poll_status_info,
++}, {
++	/* MediaTek 5G/LTE RNDIS (ActiveSync framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x0e8d, USB_CLASS_MISC, 1, 1),
++	.driver_info = (unsigned long) &wwan_rndis_poll_status_info,
++}, {
++	/* Unisoc 5G/LTE RNDIS (ActiveSync framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x1782, USB_CLASS_MISC, 1, 1),
++	.driver_info = (unsigned long) &wwan_rndis_poll_status_info,
++}, {
++	/* Qualcomm 5G/LTE RNDIS (ActiveSync framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x05c6, USB_CLASS_MISC, 1, 1),
++	.driver_info = (unsigned long) &wwan_rndis_poll_status_info,
++}, {
++	/* Neoway 5G/LTE RNDIS (ActiveSync framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x2949, USB_CLASS_MISC, 1, 1),
++	.driver_info = (unsigned long) &wwan_rndis_poll_status_info,
++}, {
++	/* LongSung 5G/LTE RNDIS (ActiveSync framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x1c9e, USB_CLASS_MISC, 1, 1),
++	.driver_info = (unsigned long) &wwan_rndis_poll_status_info,
++}, {
++	/* Rolling Wireless 5G/LTE RNDIS (ActiveSync framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x33f8, USB_CLASS_MISC, 1, 1),
++	.driver_info = (unsigned long) &wwan_rndis_poll_status_info,
++}, {
++	/* Foxconn 5G/LTE RNDIS (ActiveSync framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x0489, USB_CLASS_MISC, 1, 1),
++	.driver_info = (unsigned long) &wwan_rndis_poll_status_info,
++}, {
++	/* Cinterion 5G/LTE RNDIS (ActiveSync framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x1e2d, USB_CLASS_MISC, 1, 1),
++	.driver_info = (unsigned long) &wwan_rndis_poll_status_info,
+ }, {
+ 	/* "ActiveSync" is an undocumented variant of RNDIS, used in WM5 */
+ 	USB_INTERFACE_INFO(USB_CLASS_MISC, 1, 1),
+ 	.driver_info = (unsigned long) &rndis_poll_status_info,
+-}, {
+-	/* RNDIS for tethering */
+-	USB_INTERFACE_INFO(USB_CLASS_WIRELESS_CONTROLLER, 1, 3),
+-	.driver_info = (unsigned long) &rndis_info,
+ }, {
+ 	/* Quectel EG060V rndis device */
+ 	USB_DEVICE_AND_INTERFACE_INFO(0x2c7c, 0x6004,
+@@ -715,6 +974,172 @@ static const struct usb_device_id	products [] = {
+ 	USB_DEVICE_AND_INTERFACE_INFO(0x2dee, 0x4d49,
+ 				      USB_CLASS_WIRELESS_CONTROLLER, 1, 3),
+ 	.driver_info = (unsigned long) &asr_rndis_info,
++}, {
++	/* Quectel 5G/LTE RNDIS */
++	USB_VENDOR_AND_INTERFACE_INFO(0x2c7c,
++				      USB_CLASS_WIRELESS_CONTROLLER, 1, 3),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* Fibocom 5G/LTE RNDIS */
++	USB_VENDOR_AND_INTERFACE_INFO(0x2cb7,
++				      USB_CLASS_WIRELESS_CONTROLLER, 1, 3),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* Fibocom Unisoc 5G/LTE RNDIS */
++	USB_VENDOR_AND_INTERFACE_INFO(0x3763,
++				      USB_CLASS_WIRELESS_CONTROLLER, 1, 3),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* Fibocom alternate 5G/LTE RNDIS */
++	USB_VENDOR_AND_INTERFACE_INFO(0x3c93,
++				      USB_CLASS_WIRELESS_CONTROLLER, 1, 3),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* SIMCom 5G/LTE RNDIS */
++	USB_VENDOR_AND_INTERFACE_INFO(0x1e0e,
++				      USB_CLASS_WIRELESS_CONTROLLER, 1, 3),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* Sierra Wireless 5G/LTE RNDIS */
++	USB_VENDOR_AND_INTERFACE_INFO(0x1199,
++				      USB_CLASS_WIRELESS_CONTROLLER, 1, 3),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* MeiG 5G/LTE RNDIS */
++	USB_VENDOR_AND_INTERFACE_INFO(0x2dee,
++				      USB_CLASS_WIRELESS_CONTROLLER, 1, 3),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* Gosuncn 5G/LTE RNDIS */
++	USB_VENDOR_AND_INTERFACE_INFO(0x305a,
++				      USB_CLASS_WIRELESS_CONTROLLER, 1, 3),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* TD Tech 5G/LTE RNDIS */
++	USB_VENDOR_AND_INTERFACE_INFO(0x3466,
++				      USB_CLASS_WIRELESS_CONTROLLER, 1, 3),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* Huawei 5G/LTE RNDIS */
++	USB_VENDOR_AND_INTERFACE_INFO(0x12d1,
++				      USB_CLASS_WIRELESS_CONTROLLER, 1, 3),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* MediaTek 5G/LTE RNDIS */
++	USB_VENDOR_AND_INTERFACE_INFO(0x0e8d,
++				      USB_CLASS_WIRELESS_CONTROLLER, 1, 3),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* Unisoc 5G/LTE RNDIS */
++	USB_VENDOR_AND_INTERFACE_INFO(0x1782,
++				      USB_CLASS_WIRELESS_CONTROLLER, 1, 3),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* Qualcomm 5G/LTE RNDIS */
++	USB_VENDOR_AND_INTERFACE_INFO(0x05c6,
++				      USB_CLASS_WIRELESS_CONTROLLER, 1, 3),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* Neoway 5G/LTE RNDIS */
++	USB_VENDOR_AND_INTERFACE_INFO(0x2949,
++				      USB_CLASS_WIRELESS_CONTROLLER, 1, 3),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* LongSung 5G/LTE RNDIS */
++	USB_VENDOR_AND_INTERFACE_INFO(0x1c9e,
++				      USB_CLASS_WIRELESS_CONTROLLER, 1, 3),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* Rolling Wireless 5G/LTE RNDIS */
++	USB_VENDOR_AND_INTERFACE_INFO(0x33f8,
++				      USB_CLASS_WIRELESS_CONTROLLER, 1, 3),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* Foxconn 5G/LTE RNDIS */
++	USB_VENDOR_AND_INTERFACE_INFO(0x0489,
++				      USB_CLASS_WIRELESS_CONTROLLER, 1, 3),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* Cinterion 5G/LTE RNDIS */
++	USB_VENDOR_AND_INTERFACE_INFO(0x1e2d,
++				      USB_CLASS_WIRELESS_CONTROLLER, 1, 3),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* RNDIS for tethering */
++	USB_INTERFACE_INFO(USB_CLASS_WIRELESS_CONTROLLER, 1, 3),
++	.driver_info = (unsigned long) &rndis_info,
++}, {
++	/* Quectel 5G/LTE RNDIS (MISC 4/1 framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x2c7c, USB_CLASS_MISC, 4, 1),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* Fibocom 5G/LTE RNDIS (MISC 4/1 framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x2cb7, USB_CLASS_MISC, 4, 1),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* Fibocom Unisoc 5G/LTE RNDIS (MISC 4/1 framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x3763, USB_CLASS_MISC, 4, 1),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* Fibocom alternate 5G/LTE RNDIS (MISC 4/1 framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x3c93, USB_CLASS_MISC, 4, 1),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* SIMCom 5G/LTE RNDIS (MISC 4/1 framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x1e0e, USB_CLASS_MISC, 4, 1),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* Sierra Wireless 5G/LTE RNDIS (MISC 4/1 framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x1199, USB_CLASS_MISC, 4, 1),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* MeiG 5G/LTE RNDIS (MISC 4/1 framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x2dee, USB_CLASS_MISC, 4, 1),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* Gosuncn 5G/LTE RNDIS (MISC 4/1 framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x305a, USB_CLASS_MISC, 4, 1),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* TD Tech 5G/LTE RNDIS (MISC 4/1 framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x3466, USB_CLASS_MISC, 4, 1),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* Huawei 5G/LTE RNDIS (MISC 4/1 framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x12d1, USB_CLASS_MISC, 4, 1),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* MediaTek 5G/LTE RNDIS (MISC 4/1 framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x0e8d, USB_CLASS_MISC, 4, 1),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* Unisoc 5G/LTE RNDIS (MISC 4/1 framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x1782, USB_CLASS_MISC, 4, 1),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* Qualcomm 5G/LTE RNDIS (MISC 4/1 framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x05c6, USB_CLASS_MISC, 4, 1),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* Neoway 5G/LTE RNDIS (MISC 4/1 framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x2949, USB_CLASS_MISC, 4, 1),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* LongSung 5G/LTE RNDIS (MISC 4/1 framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x1c9e, USB_CLASS_MISC, 4, 1),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* Rolling Wireless 5G/LTE RNDIS (MISC 4/1 framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x33f8, USB_CLASS_MISC, 4, 1),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* Foxconn 5G/LTE RNDIS (MISC 4/1 framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x0489, USB_CLASS_MISC, 4, 1),
++	.driver_info = (unsigned long) &wwan_rndis_info,
++}, {
++	/* Cinterion 5G/LTE RNDIS (MISC 4/1 framing) */
++	USB_VENDOR_AND_INTERFACE_INFO(0x1e2d, USB_CLASS_MISC, 4, 1),
++	.driver_info = (unsigned long) &wwan_rndis_info,
+ }, {
+ 	/* Novatel Verizon USB730L */
+ 	USB_INTERFACE_INFO(USB_CLASS_MISC, 4, 1),
+diff --git a/include/linux/usb/cdc_ncm.h b/include/linux/usb/cdc_ncm.h
+--- a/include/linux/usb/cdc_ncm.h
++++ b/include/linux/usb/cdc_ncm.h
+@@ -140,6 +140,7 @@ struct cdc_ncm_ctx {
+ 	u16 tx_seq;
+ 	u16 rx_seq;
+ 	u16 min_tx_pkt;
++	u16 tx_curr_min_tx_pkt;
+ 
+ 	/* statistics */
+ 	u32 tx_curr_frame_payload;
+@@ -147,10 +148,34 @@ struct cdc_ncm_ctx {
+ 	u32 tx_reason_ndp_full;
+ 	u32 tx_reason_timeout;
+ 	u32 tx_reason_max_datagram;
++	u32 tx_reason_xmit_flush;
+ 	u64 tx_overhead;
+ 	u64 tx_ntbs;
+ 	u64 rx_overhead;
+ 	u64 rx_ntbs;
++	u64 tx_datagrams;
++	u64 tx_single_pkt_ntbs;
++	u64 tx_payload_copied_bytes;
++	u64 rx_frag_hits;
++	u64 rx_full_copy;
++	u64 rx_full_copy_small;
++	u64 rx_full_copy_threshold;
++	u64 rx_full_copy_nonlinear;
++	u64 rx_full_copy_no_page;
++	u64 tx_sg_ntbs;
++	u64 tx_sg_segs_total;
++	u64 tx_sg_fallback_linear;
++	u64 tx_sg_skipped_small;
++	u64 tx_sg_skipped_min_len;
++	u64 tx_sg_skipped_idle;
++	u64 tx_sg_ineligible;
++	struct sk_buff *tx_sg_tail;
++	struct sk_buff *tx_sg_tail_skb;
++	struct sk_buff *tx_sg_cached_tail_skb;
++	u64 tx_last_submit_ns;
++	u16 tx_sg_cnt;
++	u16 tx_sg_max;
++	bool tx_curr_is_sg;
+ };
+ 
+ u8 cdc_ncm_select_altsetting(struct usb_interface *intf);

@@ -1,0 +1,203 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 16:00:00 +0800
+Subject: [PATCH] mt_wifi: harden STA datapath, sanity, config, and WPA paths
+
+Consolidate STA sanity bounds, controlled-port/data guards, ioctl safety,
+and WPA state validation.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+diff --git a/mt_wifi/embedded/sta/sanity.c b/mt_wifi/embedded/sta/sanity.c
+--- a/mt_wifi/embedded/sta/sanity.c
++++ b/mt_wifi/embedded/sta/sanity.c
+@@ -371,12 +371,14 @@ BOOLEAN PeerAssocRspSanity(
+ 			break;
+ 
+ 		case IE_RSNXE:
++			if (((UINT)pEid->Len + 2) > MAX_LEN_OF_RSNXEIE)
++				return FALSE;
+ #ifdef DOT11R_FT_SUPPORT
+ 			ft_mic_cont.rsnxe_ptr = (PUINT8) pEid;
+ 			ft_mic_cont.rsnxe_len = pEid->Len + 2;
+ #endif /* DOT11R_FT_SUPPORT */
+ 			/* Copy whole RSNXE context */
+-			NdisMoveMemory(&ie_list->rsnxe_ie_len, pEid, pEid->Len + 2);
++			NdisMoveMemory(&ie_list->rsnxe_ie[0], pEid, pEid->Len + 2);
+ 			ie_list->rsnxe_ie_len = pEid->Len + 2;
+ 			break;
+ 
+@@ -400,6 +402,9 @@ BOOLEAN PeerAssocRspSanity(
+ 		{
+ 			/*parse EXTENSION EID*/
+ 			UCHAR *extension_id = (UCHAR *)pEid + 2;
++
++			if (pEid->Len < 1)
++				break;
+ #ifdef DOT11_HE_AX
+ 			parse_he_assoc_rsp_ies((UINT8 *)pEid, ie_list);
+ #endif
+@@ -407,8 +412,14 @@ BOOLEAN PeerAssocRspSanity(
+ 			case IE_EXTENSION_ID_ECDH:
+ #ifdef CONFIG_OWE_SUPPORT
+ 			{
+-				UCHAR *ext_ie_length = (UCHAR *)pEid + 1;
+-				os_zero_mem(ie_list->ecdh_ie.public_key, *ext_ie_length-3);
++				if (pEid->Len <= 3 ||
++				    pEid->Len > (1 + 2 + sizeof(ie_list->ecdh_ie.public_key))) {
++					MTWF_DBG(pAd, DBG_CAT_CLIENT, DBG_SUBCAT_ALL, DBG_LVL_DEBUG,
++						"Invalid ECDH IE Len=%d, drop!\n", pEid->Len);
++					break;
++				}
++				os_zero_mem(ie_list->ecdh_ie.public_key,
++					    sizeof(ie_list->ecdh_ie.public_key));
+ 				ie_list->ecdh_ie.ext_ie_id = IE_WLAN_EXTENSION;
+ 				ie_list->ecdh_ie.length = pEid->Len;
+ 				NdisMoveMemory(&ie_list->ecdh_ie.ext_id_ecdh, pEid->Octet, pEid->Len);
+diff --git a/mt_wifi/embedded/sta/sta.c b/mt_wifi/embedded/sta/sta.c
+--- a/mt_wifi/embedded/sta/sta.c
++++ b/mt_wifi/embedded/sta/sta.c
+@@ -659,7 +659,7 @@ INT sta_inf_close(struct wifi_dev *wdev)
+ #if defined(CONFIG_FAST_NAT_SUPPORT) && (defined(CONFIG_WIFI_PKT_FWD) || defined(CONFIG_WIFI_PKT_FWD_MODULE))
+ 	if (wf_ra_sw_nat_hook_rx_bkup != NULL)
+ 		MTWF_DBG(pAd, DBG_CAT_AP, DBG_SUBCAT_ALL, DBG_LVL_INFO,
+-		 "wf_ra_sw_nat_hook_rx_bkup:%p\n"t, wf_ra_sw_nat_hook_rx_bkup);
++		 "wf_ra_sw_nat_hook_rx_bkup:%p\n", wf_ra_sw_nat_hook_rx_bkup);
+ 
+ 	wf_ra_sw_nat_hook_rx_bkup = NULL;
+ 
+@@ -1610,6 +1610,7 @@ BOOLEAN apcli_fill_non_offload_tx_blk(RTMP_ADAPTER *pAd, struct wifi_dev *wdev,
+ 					if (apCliPkt) {
+ 						pPacket = apCliPkt;
+ 						pTxBlk->pSrcBufHeader = RTMP_GET_PKT_SRC_VA(pPacket);
++						pTxBlk->pSrcBufData = pTxBlk->pSrcBufHeader;
+ 						pTxBlk->SrcBufLen = RTMP_GET_PKT_LEN(pPacket);
+ 						pTxBlk->pPacket = apCliPkt;
+ 					} else {
+@@ -1624,6 +1625,7 @@ BOOLEAN apcli_fill_non_offload_tx_blk(RTMP_ADAPTER *pAd, struct wifi_dev *wdev,
+ 							RELEASE_NDIS_PACKET(pAd, pPacket, NDIS_STATUS_SUCCESS);
+ 							pPacket = apCliPkt;
+ 							pTxBlk->pSrcBufHeader = RTMP_GET_PKT_SRC_VA(pPacket);
++							pTxBlk->pSrcBufData = pTxBlk->pSrcBufHeader;
+ 							pTxBlk->SrcBufLen = RTMP_GET_PKT_LEN(pPacket);
+ 							pTxBlk->pPacket = apCliPkt;
+ 						}
+@@ -1635,9 +1637,16 @@ BOOLEAN apcli_fill_non_offload_tx_blk(RTMP_ADAPTER *pAd, struct wifi_dev *wdev,
+ 						if (pMacAddr) {
+ #ifdef APCLI_AS_WDS_STA_SUPPORT
+ 						if (pAd->StaCfg[pMacEntry->func_tb_idx].wdev.wds_enable == 0)
+-
+ #endif /* APCLI_AS_WDS_STA_SUPPORT */
++						{
++							if (skb_ensure_writable(RTPKT_TO_OSPKT(pPacket), LENGTH_802_3) != 0)
++								return FALSE;
++							pSrcBufVA = GET_OS_PKT_DATAPTR(pPacket);
++							pTxBlk->pSrcBufHeader = pSrcBufVA;
++							pTxBlk->pSrcBufData = pTxBlk->pSrcBufHeader;
++							pTxBlk->SrcBufLen = GET_OS_PKT_LEN(pPacket);
+ 							NdisMoveMemory(pSrcBufVA + 6, pMacAddr, MAC_ADDR_LEN);
++						}
+ 					}
+ 					}
+ 
+@@ -1790,6 +1799,7 @@ BOOLEAN apcli_fill_offload_tx_blk(RTMP_ADAPTER *pAd, struct wifi_dev *wdev, TX_B
+ 		if (convertPkt) {
+ 			pPacket = convertPkt;
+ 			pTxBlk->pSrcBufHeader = RTMP_GET_PKT_SRC_VA(pPacket);
++			pTxBlk->pSrcBufData = pTxBlk->pSrcBufHeader;
+ 			pTxBlk->SrcBufLen = RTMP_GET_PKT_LEN(pPacket);
+ 			pTxBlk->pPacket = convertPkt;
+ 		} else {
+@@ -1804,6 +1814,7 @@ BOOLEAN apcli_fill_offload_tx_blk(RTMP_ADAPTER *pAd, struct wifi_dev *wdev, TX_B
+ 				RELEASE_NDIS_PACKET(pAd, pPacket, NDIS_STATUS_SUCCESS);
+ 				pPacket = convertPkt;
+ 				pTxBlk->pSrcBufHeader = RTMP_GET_PKT_SRC_VA(pPacket);
++				pTxBlk->pSrcBufData = pTxBlk->pSrcBufHeader;
+ 				pTxBlk->SrcBufLen = RTMP_GET_PKT_LEN(pPacket);
+ 				pTxBlk->pPacket = convertPkt;
+ 			}
+@@ -1813,7 +1824,12 @@ BOOLEAN apcli_fill_offload_tx_blk(RTMP_ADAPTER *pAd, struct wifi_dev *wdev, TX_B
+ 			if ((pMacAddr != NULL)
+ 			   ) {
+ 				if (pMacAddr) {
++					if (skb_ensure_writable(RTPKT_TO_OSPKT(pPacket), LENGTH_802_3) != 0)
++						return FALSE;
+ 					pSrcBufVA = GET_OS_PKT_DATAPTR(pPacket);
++					pTxBlk->pSrcBufHeader = pSrcBufVA;
++					pTxBlk->pSrcBufData = pTxBlk->pSrcBufHeader;
++					pTxBlk->SrcBufLen = GET_OS_PKT_LEN(pPacket);
+ 					NdisMoveMemory(pSrcBufVA + 6, pMacAddr, MAC_ADDR_LEN);
+ 				}
+ 			}
+diff --git a/mt_wifi/embedded/sta/sta_cfg.c b/mt_wifi/embedded/sta/sta_cfg.c
+--- a/mt_wifi/embedded/sta/sta_cfg.c
++++ b/mt_wifi/embedded/sta/sta_cfg.c
+@@ -8454,17 +8454,17 @@ INT RtmpIoctl_rt_ioctl_siwencodeext(RTMP_ADAPTER *pAd, VOID *pData, ULONG Data,
+ 					else
+ 						fnSetCipherKey(pAd, keyIdx, CIPHER_TKIP, TRUE, pIoctlSec->pData, pIoctlSec->length, wdev);
+ 
+-						STA_PORT_SECURED_BY_WDEV(pAd, wdev);
++					STA_PORT_SECURED_BY_WDEV(pAd, wdev);
+ 				} else {
+ 					if (pIoctlSec->ext_flags & RT_CMD_STA_IOCTL_SECURTIY_EXT_SET_TX_KEY) {
+ 						fnSetCipherKey(pAd, keyIdx, CIPHER_TKIP, FALSE, pIoctlSec->pData, pIoctlSec->length, wdev);
+ 
+ 						if (IS_AKM_WPA2(wdev->SecConfig.AKMMap) || IS_AKM_WPA2PSK(wdev->SecConfig.AKMMap))
+-				    STA_PORT_SECURED_BY_WDEV(pAd, wdev);
++							STA_PORT_SECURED_BY_WDEV(pAd, wdev);
+ 					} else if (pIoctlSec->ext_flags & RT_CMD_STA_IOCTL_SECURTIY_EXT_GROUP_KEY) {
+ 						fnSetCipherKey(pAd, keyIdx, CIPHER_TKIP, TRUE, pIoctlSec->pData, pIoctlSec->length, wdev);
+ 						/* set 802.1x port control */
+-				STA_PORT_SECURED_BY_WDEV(pAd, wdev);
++						STA_PORT_SECURED_BY_WDEV(pAd, wdev);
+ 					}
+ 				}
+ 
+diff --git a/mt_wifi/embedded/sta/sta_data.c b/mt_wifi/embedded/sta/sta_data.c
+--- a/mt_wifi/embedded/sta/sta_data.c
++++ b/mt_wifi/embedded/sta/sta_data.c
+@@ -501,6 +501,8 @@ INT sta_ieee_802_3_data_rx(RTMP_ADAPTER *pAd, struct wifi_dev *wdev, RX_BLK *pRx
+ 	if ((pRxBlk->FN == 0) && (pFmeCtrl->MoreFrag != 0)) {
+ 		bFragment = TRUE;
+ 		de_fragment_data_pkt(pAd, pRxBlk);
++		if (!pRxBlk->pRxPacket)
++			return TRUE;
+ 	}
+ 
+ 	if (pRxInfo->U2M)
+@@ -844,6 +846,9 @@ INT sta_ieee_802_11_data_rx(RTMP_ADAPTER *pAd, struct wifi_dev *wdev, RX_BLK *pR
+ 	if ((pRxBlk->FN != 0) || (pFmeCtrl->MoreFrag != 0)) {
+ 		bFragment = TRUE;
+ 		de_fragment_data_pkt(pAd, pRxBlk);
++		if (!pRxBlk->pRxPacket)
++			return TRUE;
++		pFmeCtrl = (FRAME_CONTROL *)pRxBlk->FC;
+ 	}
+ 
+ 	if (pRxBlk->pRxPacket) {
+@@ -851,7 +856,12 @@ INT sta_ieee_802_11_data_rx(RTMP_ADAPTER *pAd, struct wifi_dev *wdev, RX_BLK *pR
+ 		 *	process complete frame which encrypted by TKIP,
+ 		 *	Minus MIC length and calculate the MIC value
+ 		 */
+-		if (bFragment && (pFmeCtrl->Wep) && IS_CIPHER_TKIP_Entry(pEntry)) {
++		if (bFragment && pFmeCtrl && (pFmeCtrl->Wep) && IS_CIPHER_TKIP_Entry(pEntry)) {
++			if (pRxBlk->DataSize <= 8) {
++				RELEASE_NDIS_PACKET(pAd, pRxBlk->pRxPacket, NDIS_STATUS_FAILURE);
++				pRxBlk->pRxPacket = NULL;
++				return TRUE;
++			}
+ 			pRxBlk->DataSize -= 8;
+ 
+ 			if (rtmp_chk_tkip_mic(pAd, pEntry, pRxBlk) == FALSE)
+diff --git a/mt_wifi/embedded/sta/wpa.c b/mt_wifi/embedded/sta/wpa.c
+--- a/mt_wifi/embedded/sta/wpa.c
++++ b/mt_wifi/embedded/sta/wpa.c
+@@ -212,7 +212,8 @@ VOID WpaMicFailureReportFrame(
+ 		RT_HMAC_MD5(pStaCfg->PTK, LEN_PTK_KCK, pOutBuffer, FrameLen, Mic, MD5_DIGEST_SIZE);
+ 	}
+ 
+-	NdisMoveMemory(pPacket->KeyDesc.KeyMicAndData, Mic, LEN_KEY_DESC_MIC);
++	NdisMoveMemory((UCHAR *)pPacket + offsetof(EAPOL_PACKET, KeyDesc.KeyMicAndData),
++		Mic, LEN_KEY_DESC_MIC);
+ 	/* copy frame to Tx ring and send MIC failure report frame to authenticator */
+ 	datalen = CONV_ARRARY_TO_UINT16(pPacket->Body_Len);
+ 	if (datalen < 65535) {

@@ -1,0 +1,17 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 16:00:00 +0800
+Subject: [PATCH] iwinfo: mtd empty proc initial off
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/iwinfo_utils.c
++++ b/iwinfo_utils.c
+@@ -342,7 +342,7 @@
+ 	uint16_t *bc;
+ 	uint16_t ident;
+ 
+-	int fd, off;
++	int fd, off = -1;
+ 	ssize_t ident_len;
+ 	unsigned int len;
+ 	char buf[128];

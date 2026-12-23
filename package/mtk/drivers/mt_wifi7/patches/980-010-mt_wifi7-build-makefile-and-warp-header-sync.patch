@@ -1,0 +1,148 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 16:00:00 +0800
+Subject: [PATCH] mt_wifi7: update build rules, GCC flags, and warp header sync
+
+Consolidate mt_wifi_ap/Makefile, hw_ctrl/rules.mk cold-TU/compiler flag
+updates, and warp driver header synchronization.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+diff --git a/mt_wifi/hw_ctrl/rules.mk b/mt_wifi/hw_ctrl/rules.mk
+--- a/mt_wifi/hw_ctrl/rules.mk
++++ b/mt_wifi/hw_ctrl/rules.mk
+@@ -22,6 +22,7 @@ obj_hw_ctrl += \
+ 	$(HW_CTRL_PATH)/cmm_asic_mt_fw.o\
+ 	$(HW_CTRL_PATH)/hwifi_main.o\
+ 	$(HW_CTRL_PATH)/hw_ctrl.o\
++	$(HW_CTRL_PATH)/hw_ctrl_npu_mcast.o\
+ 	$(HW_CTRL_PATH)/physical_device.o\
+ 	$(HW_CTRL_PATH)/physical_device_thread.o\
+ 	$(HW_CTRL_PATH)/physical_device_workq.o\
+diff --git a/mt_wifi_ap/Makefile b/mt_wifi_ap/Makefile
+--- a/mt_wifi_ap/Makefile
++++ b/mt_wifi_ap/Makefile
+@@ -44,14 +44,7 @@ WM_RAM ?= rebb
+ 
+ TARGET ?= LINUX
+ 
+-ifneq ($(CONFIG_GCC_VERSION), )
+-ifeq ($(shell expr $(CONFIG_GCC_VERSION) \>= 8.4.0), 1)
+-# this option only have after 8.x.x
+-# workaround of bin compare on preflight will get the .rodata.str1.8 and it's abs path of __FILE__
+-# will false the compare due to build server folder is not the same
+-ccflags-y += -fmacro-prefix-map=$(shell dirname $(realpath $(lastword $(MAKEFILE_LIST))))=
+-endif
+-endif
++ccflags-y += $(call cc-option,-fmacro-prefix-map=$(shell dirname $(realpath $(lastword $(MAKEFILE_LIST))))=)
+ 
+ #Using Driver Native feature configuration or not
+ ifneq ($(CONFIG_SUPPORT_OPENWRT),y)
+@@ -284,6 +277,37 @@ endif
+ ccflags-y += -Wframe-larger-than=4096
+ endif
+ 
++# Compile large cold control-plane, configuration, ioctl, ATE, WSC, and MCU command TUs with -Os
++CFLAGS_$(PARENT_DIR)/chip/mcu/cmm_fw_uni_cmd.o += -Os
++CFLAGS_$(PARENT_DIR)/ap/ap_cfg.o += -Os
++CFLAGS_$(PARENT_DIR)/common/cmm_info.o += -Os
++CFLAGS_$(PARENT_DIR)/hw_ctrl/sr_cmd.o += -Os
++CFLAGS_$(PARENT_DIR)/feature/wps/wsc.o += -Os
++CFLAGS_$(PARENT_DIR)/common/cmm_cfg.o += -Os
++CFLAGS_$(PARENT_DIR)/ate/wlan_service/agent/agent.o += -Os
++CFLAGS_$(PARENT_DIR)/profiles/cmm_profile.o += -Os
++CFLAGS_$(PARENT_DIR)/sta/sta_cfg.o += -Os
++CFLAGS_$(PARENT_DIR)/common/cmm_rdm_mt.o += -Os
++CFLAGS_$(PARENT_DIR)/chip/mcu/mt_cmd.o += -Os
++CFLAGS_$(PARENT_DIR)/feature/vow/ap_vow.o += -Os
++CFLAGS_$(PARENT_DIR)/chip/mt7992/mt7992_dbg.o += -Os
++CFLAGS_$(PARENT_DIR)/chip/mt7990/mt7990_dbg.o += -Os
++CFLAGS_$(PARENT_DIR)/ate/ate_agent.o += -Os
++CFLAGS_$(PARENT_DIR)/ap/ap_muru.o += -Os
++CFLAGS_$(PARENT_DIR)/feature/txbf/ap_mumimo.o += -Os
++CFLAGS_$(PARENT_DIR)/chip/mcu/fw_cmd.o += -Os
++CFLAGS_$(PARENT_DIR)/feature/wps/wsc_tlv.o += -Os
++CFLAGS_$(PARENT_DIR)/feature/hs_r2/wnm.o += -Os
++CFLAGS_$(PARENT_DIR)/dvt/pre_cfg.o += -Os
++CFLAGS_$(PARENT_DIR)/profiles/ap_profile.o += -Os
++CFLAGS_$(PARENT_DIR)/ap/ap_autoChSel.o += -Os
++CFLAGS_$(PARENT_DIR)/os/linux/cfg80211/cfg80211.o += -Os
++CFLAGS_$(PARENT_DIR)/os/linux/cfg80211/cfg80211_ap.o += -Os
++CFLAGS_$(PARENT_DIR)/os/linux/cfg80211/cfg80211_util.o += -Os
++CFLAGS_$(PARENT_DIR)/os/linux/ap_ioctl.o += -Os
++CFLAGS_$(PARENT_DIR)/os/linux/sta_ioctl.o += -Os
++CFLAGS_$(PARENT_DIR)/os/linux/rt_profile.o += -Os
++
+ PHONY := clean install uninstall
+ 
+ # Declare the contents of the .PHONY variable as phony.  We keep that
+diff --git a/warp_driver/warp/warp.h b/warp_driver/warp/warp.h
+--- a/warp_driver/warp/warp.h
++++ b/warp_driver/warp/warp.h
+@@ -17,6 +17,8 @@
+ #ifndef _WARP_H
+ #define _WARP_H
+ 
++#include <linux/mutex.h>
++#include <linux/interrupt.h>
+ #include "wdma.h"
+ #include "wed.h"
+ #include "warp_wifi.h"
+@@ -51,11 +53,33 @@ struct warp_wifi_cr_map {
+ };
+ 
+ #define MAX_MAP_TABLE_SIZE 32
++enum warp_ring_state {
++	WARP_RING_DOWN = 0,
++	WARP_RING_STARTING,
++	WARP_RING_READY,
++	WARP_RING_STOPPING,
++	WARP_RING_FAILED,
++};
++
++#define WARP_RES_TXBM        BIT(0)
++#define WARP_RES_RXBM        BIT(1)
++#define WARP_RES_RX_PAGE_BM  BIT(2)
++#define WARP_RES_DYBM        BIT(3)
++#define WARP_RES_HW_RING     BIT(4)
++#define WARP_RES_HIF_TXD     BIT(5)
++
+ struct warp_entry {
+ 	u8 idx;
+ 	u8 slot_id;
++	bool ring_ready;
++	bool irq_gated;
++	enum warp_ring_state ring_state;
++	u32 res_mask;
++	spinlock_t ring_lock;
++	struct mutex state_lock;
+ 	struct wifi_entry wifi;
+ 	struct platform_driver pdriver;
++	char pdriver_name[MAX_NAME_SIZE];
+ 	struct wdma_entry wdma;
+ 	struct wed_entry wed;
+ 	struct platform_device *pdev;
+@@ -200,12 +224,24 @@ warp_register_client(struct wifi_hw *hw, struct wifi_ops *ops);
+ void
+ warp_client_remove(void *priv_data);
+ 
++/*
++*
++*/
++int
++warp_ring_init_checked(void *priv_data, bool *cleanup_failed);
++
+ /*
+ *
+ */
+ int
+ warp_ring_init(void *priv_data);
+ 
++/*
++*
++*/
++int
++warp_ring_exit_checked(void *priv_data);
++
+ /*
+ *
+ */

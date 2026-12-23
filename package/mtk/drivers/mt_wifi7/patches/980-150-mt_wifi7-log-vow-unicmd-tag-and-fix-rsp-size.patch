@@ -1,0 +1,164 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 12:30:00 +0800
+Subject: [PATCH] mt_wifi7: skip Besra VOW tag 0x0A, fix tag 0x09, and log VOW UniCmd errors
+
+Preserve host-side band_idx bookkeeping in vow_mbss_grp_band_map() with
+index bounds checks while skipping the unsupported tag 0x0A UniCmd on
+VOW_GEN >= VOW_GEN_BESRA, and add defense-in-depth guards in
+uni_cmd_vow_set_at_estimator_group(). Also populate u1BandIdx for tag
+0x09, validate group_id bounds, return NDIS_STATUS_INVALID_DATA on
+unknown subcommands, and fix cpu2le16 to cpu2le32 on u4GroupRatioBitMask.
+
+Attach a VOW-specific response wrapper in UniCmdVOWUpdate() to log band,
+TLV count, and the first TLV tag whenever the firmware rejects a VOW
+command, and pass sizeof(UNI_EVENT_VOW_T) + u4RespStructSize instead of
+sizeof(u4RespStructSize) as the expected response length on queries.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+diff --git a/mt_wifi/feature/vow/ap_vow.c b/mt_wifi/feature/vow/ap_vow.c
+--- a/mt_wifi/feature/vow/ap_vow.c
++++ b/mt_wifi/feature/vow/ap_vow.c
+@@ -1811,12 +1811,18 @@
+ 
+ 
+ 	if (wdev) {
++		if ((UCHAR)wdev->func_idx >= VOW_MAX_GROUP_NUM)
++			return;
+ 		band_idx = HcGetBandByWdev(wdev);
+-		func_idx = wdev->func_idx;
++		func_idx = (UCHAR)wdev->func_idx;
+ 		group_idx = pad->bss_group.group_idx[func_idx];
++		if (group_idx >= VOW_MAX_GROUP_NUM)
++			return;
+ 		/* MBSS <--> group 1 to 1 mapping, ex: SSID0 --> Group0 */
+ 		vow_group_band_map(pad, band_idx, group_idx);
+ 		pad->vow_bss_cfg[group_idx].band_idx = band_idx;
++		if (pad->vow_gen.VOW_GEN >= VOW_GEN_BESRA)
++			return;
+ #ifdef WIFI_UNIFIED_COMMAND
+ 		if (pChipCap->uni_cmd_support)
+ 			uni_cmd_vow_set_at_estimator_group(pad, ENUM_AT_PROC_EST_GROUP_TO_BAND_MAPPING, group_idx);
+diff --git a/mt_wifi/chip/mcu/cmm_fw_uni_cmd.c b/mt_wifi/chip/mcu/cmm_fw_uni_cmd.c
+--- a/mt_wifi/chip/mcu/cmm_fw_uni_cmd.c
++++ b/mt_wifi/chip/mcu/cmm_fw_uni_cmd.c
+@@ -30465,7 +30465,10 @@
+ 	NdisZeroMemory(&VOWParam, sizeof(UNI_CMD_VOW_PARAM_T));
+ 	switch (subcmd) {
+ 	case ENUM_AT_PROC_EST_GROUP_RATIO_CTRL:
++		if (group_id >= UNICMD_VOW_BWC_GROUP_NUMBER)
++			return NDIS_STATUS_INVALID_DATA;
+ 		VOWParam.VOWTagValid[UNI_CMD_VOW_AT_PROC_EST_GROUP_RATIO] = TRUE;
++		pVowATProcEstGroupRatio->u1BandIdx = hc_get_hw_band_idx(pad);
+ 		pVowATProcEstGroupRatio->u4GroupRatioBitMask |= (1UL << group_id);
+ 		pVowATProcEstGroupRatio->u2GroupMaxRatioValue[group_id] = pad->vow_bss_cfg[group_id].max_airtime_ratio;
+ 		pVowATProcEstGroupRatio->u2GroupMinRatioValue[group_id] = pad->vow_bss_cfg[group_id].min_airtime_ratio;
+@@ -30477,6 +30480,10 @@
+ 		break;
+ 
+ 	case ENUM_AT_PROC_EST_GROUP_TO_BAND_MAPPING:
++		if (pad->vow_gen.VOW_GEN >= VOW_GEN_BESRA)
++			return NDIS_STATUS_SUCCESS;
++		if (group_id >= VOW_MAX_GROUP_NUM)
++			return NDIS_STATUS_INVALID_DATA;
+ 		VOWParam.VOWTagValid[UNI_CMD_VOW_AT_PROC_EST_GROUP_TO_BAND_MAPPING] = TRUE;
+ 		pVowATProcEstGroupToBandMapping->ucGrouptoSelectBand = group_id;
+ 		pVowATProcEstGroupToBandMapping->ucBandSelectedfromGroup = pad->vow_bss_cfg[group_id].band_idx;
+@@ -30488,6 +30495,7 @@
+ 	default:
+ 		MTWF_DBG(pad, DBG_CAT_AP, CATAP_VOW, DBG_LVL_INFO,
+ 				"(No such command = 0x%x)\n", subcmd);
++		return NDIS_STATUS_INVALID_DATA;
+ 	}
+ 
+ 	ret = UniCmdVOWUpdate(pad, &VOWParam, TRUE, HOST2N9, NULL);
+@@ -30511,7 +30519,7 @@
+ 	/* Fill TLV format */
+ 	pUniCmdVowATProc->u2Tag = cpu2le16(UNI_CMD_VOW_AT_PROC_EST_GROUP_RATIO);
+ 	pUniCmdVowATProc->u2Length = cpu2le16(sizeof(UNI_CMD_VOW_AT_PROC_EST_GROUP_RATIO_T));
+-	pUniCmdVowATProc->u4GroupRatioBitMask = cpu2le16(pUniCmdVowATProc->u4GroupRatioBitMask);
++	pUniCmdVowATProc->u4GroupRatioBitMask = cpu2le32(pUniCmdVowATProc->u4GroupRatioBitMask);
+ 	for (i = 0; i < UNICMD_VOW_BWC_GROUP_NUMBER; i++) {
+ 		pUniCmdVowATProc->u2GroupMaxRatioValue[i] = cpu2le16(pUniCmdVowATProc->u2GroupMaxRatioValue[i]);
+ 		pUniCmdVowATProc->u2GroupMinRatioValue[i] = cpu2le16(pUniCmdVowATProc->u2GroupMinRatioValue[i]);
+@@ -31514,6 +31522,36 @@
+ }
+ 
+ 
++static VOID UniCmdVowResultRsp(struct cmd_msg *msg, char *payload, UINT16 payload_len)
++{
++	struct UNI_EVENT_CMD_RESULT_T *UniCmdResult =
++		(struct UNI_EVENT_CMD_RESULT_T *)payload;
++
++	if (!msg)
++		return;
++
++	if (!payload || payload_len < sizeof(struct UNI_EVENT_CMD_RESULT_T)) {
++		UINT32 meta = msg->wcid;
++
++		MTWF_DBG(NULL, DBG_CAT_AP, CATAP_VOW, DBG_LVL_WARN,
++			"mt_wifi VOW UniCmd short rsp: len=%u band=%u tlv_cnt=%u first_tag=0x%04x\n",
++			payload_len,
++			(meta >> 24) & 0xFF, (meta >> 16) & 0xFF, meta & 0xFFFF);
++		return;
++	}
++
++	UniCmdResultRsp(msg, payload, payload_len);
++
++	if (UniCmdResult->u4Status != 0 || UniCmdResult->u2CID != msg->attr.type) {
++		UINT32 meta = msg->wcid;
++
++		MTWF_DBG(NULL, DBG_CAT_AP, CATAP_VOW, DBG_LVL_WARN,
++			"mt_wifi VOW UniCmd error: cid=0x%x status=0x%x band=%u tlv_cnt=%u first_tag=0x%04x\n",
++			UniCmdResult->u2CID, UniCmdResult->u4Status,
++			(meta >> 24) & 0xFF, (meta >> 16) & 0xFF, meta & 0xFFFF);
++	}
++}
++
+ INT32 UniCmdVOWUpdate(
+ 	struct _RTMP_ADAPTER *pAd,
+ 	P_UNI_CMD_VOW_PARAM_T pVOWParam,
+@@ -31525,6 +31563,7 @@
+ 	INT32					Ret = NDIS_STATUS_SUCCESS;
+ 	UINT8					i = 0;
+ 	UINT16					u2TLVNumber = 0;
++	UINT16					u2FirstTag = 0xFFFF;
+ 	PUCHAR					pTempBuf = NULL;
+ 	PUCHAR					pNextHeadBuf = NULL;
+ 	UINT32					u4CmdNeedMaxBufSize = 0;
+@@ -31581,6 +31620,12 @@
+ 
+ 	/* Step 5: Calculate real buffer size */
+ 	u4RealUseBufSize = (pNextHeadBuf - pTempBuf);
++	if (u4RealUseBufSize >= u4ComCmdSize + sizeof(UINT16)) {
++		UINT16 raw_tag = 0;
++
++		memcpy(&raw_tag, pTempBuf + u4ComCmdSize, sizeof(raw_tag));
++		u2FirstTag = le2cpu16(raw_tag);
++	}
+ 
+ 	MTWF_DBG(pAd, DBG_CAT_AP, CATAP_VOW, DBG_LVL_INFO,
+ 		"Operation=%s, TLV Num = %d, CmdNeedMaxBufSize = %d, u4RealUseBufSize = %d, u4RespStructSize=%d\n",
+@@ -31639,10 +31684,10 @@
+ 				if (isSet) {
+ 					SET_CMD_ATTR_CTRL_FLAGS(attr, INIT_LEN_VAR_UNI_CMD_SET_AND_WAIT_RETRY_RSP);
+ 					SET_CMD_ATTR_RSP_EXPECT_SIZE(attr, sizeof(struct UNI_EVENT_CMD_RESULT_T));
+-					SET_CMD_ATTR_RSP_HANDLER(attr, UniCmdResultRsp);
++					SET_CMD_ATTR_RSP_HANDLER(attr, UniCmdVowResultRsp);
+ 				} else if (u4RespStructSize > 0) {
+ 					SET_CMD_ATTR_CTRL_FLAGS(attr, INIT_LEN_VAR_UNI_CMD_QUERY_AND_WAIT_RETRY_RSP);
+-					SET_CMD_ATTR_RSP_EXPECT_SIZE(attr, sizeof(u4RespStructSize));
++					SET_CMD_ATTR_RSP_EXPECT_SIZE(attr, sizeof(UNI_EVENT_VOW_T) + u4RespStructSize);
+ 					SET_CMD_ATTR_RSP_HANDLER(attr, UniEventVowHandler);
+ 				} else {
+ 					MTWF_DBG(pAd, DBG_CAT_AP, CATAP_VOW, DBG_LVL_ERROR,
+@@ -31657,6 +31702,9 @@
+ 				SET_CMD_ATTR_RSP_HANDLER(attr, NULL);
+ 			}
+ 			AndesInitCmdMsg(msg, attr);
++			msg->wcid = ((UINT32)hc_get_hw_band_idx(pAd) << 24) |
++				    ((UINT32)(u2TLVNumber & 0xFF) << 16) |
++				    u2FirstTag;
+ 
+ 			/* Follow fragment rule if need */
+ 			msg->total_frag = uTotalFrag;

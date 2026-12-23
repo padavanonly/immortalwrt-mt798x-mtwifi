@@ -1,0 +1,2145 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 16:00:00 +0800
+Subject: [PATCH] netfilter: flowtable: harden PPE fallback, IPv6 bridge, and WWAN offload
+
+Consolidate nf_flow_table, nft_flow_offload, and xt_FLOWOFFLOAD updates for
+PPE fallback, raw-IP WWAN offload, IPv6 bridge offload, and netlink bounds.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+diff --git a/include/net/netfilter/nf_flow_table.h b/include/net/netfilter/nf_flow_table.h
+--- a/include/net/netfilter/nf_flow_table.h
++++ b/include/net/netfilter/nf_flow_table.h
+@@ -3,6 +3,7 @@
+ 
+ #include <linux/in.h>
+ #include <linux/in6.h>
++#include <linux/mtk_qos_mark.h>
+ #include <linux/netdevice.h>
+ #include <linux/rhashtable-types.h>
+ #include <linux/rcupdate.h>
+@@ -16,6 +17,8 @@
+ struct nf_flowtable;
+ struct nf_flow_rule;
+ struct flow_offload;
++struct nf_conn;
++struct sk_buff;
+ enum flow_offload_tuple_dir;
+ 
+ struct nf_flow_key {
+@@ -138,6 +141,7 @@ struct flow_offload_tuple {
+ 					encap_num:2,
+ 					in_vlan_ingress:2;
+ 	u8				tos;
++	u8				mtk_qos_qid;
+ 	u16				mtu;
+ 	union {
+ 		struct {
+@@ -184,9 +188,37 @@ struct flow_offload {
+ 	unsigned long				flags;
+ 	u16					type;
+ 	u32					timeout;
++	struct hlist_node			hnat_ct_node;
++	bool					hnat_ct_indexed;
++	u8					hw_fail_cnt;
++	unsigned long				hw_retry_ts;
++	unsigned long				last_ct_sync_jiffies;
+ 	struct rcu_head				rcu_head;
+ };
+ 
++static inline void flow_offload_mtk_qos_init(struct flow_offload *flow,
++					     enum ip_conntrack_dir dir,
++					     const struct sk_buff *skb)
++{
++	u32 qid;
++
++	if (!skb || (unsigned int)dir >= FLOW_OFFLOAD_DIR_MAX ||
++	    unlikely(skb->mark == MTK_HNAT_PPD_MARK))
++		return;
++
++	if (skb->mark & MTK_QOS_MARK_VALID) {
++		qid = (skb->mark & MTK_QOS_MARK_QID_MASK) >> MTK_QOS_MARK_SHIFT;
++		flow->tuplehash[dir].tuple.mtk_qos_qid =
++			MTK_FLOW_QOS_QID_VALID | (qid & MTK_FLOW_QOS_QID_MASK);
++		return;
++	}
++
++	qid = mtk_qos_extract_mark_qid(skb->mark);
++	if (qid)
++		flow->tuplehash[dir].tuple.mtk_qos_qid =
++			MTK_FLOW_QOS_QID_VALID | (qid & MTK_FLOW_QOS_QID_MASK);
++}
++
+ enum flow_offload_tnl {
+ 	FLOW_OFFLOAD_TNL_GRETAP,
+ 	FLOW_OFFLOAD_TNL_PPTP,
+@@ -205,8 +237,9 @@ struct flow_offload_hw_path {
+ 
+ 	u8 eth_src[ETH_ALEN];
+ 	u8 eth_dest[ETH_ALEN];
+-	u16 vlan_proto;
+-	u16 vlan_id;
++	__be16 vlan_proto[2];
++	u16 vlan_id[2];
++	u8 num_vlans;
+ 	u16 pppoe_sid;
+ 	u16 dsa_port;
+ 	u32 skb_hash;
+@@ -314,12 +347,16 @@ void nf_flow_table_gc_run(struct nf_flowtable *flow_table);
+ void nf_flow_table_gc_cleanup(struct nf_flowtable *flowtable,
+ 			      struct net_device *dev);
+ void nf_flow_table_cleanup(struct net_device *dev);
++void nf_flow_table_cleanup_net(struct net *net);
+ 
+ int nf_flow_table_init(struct nf_flowtable *flow_table);
+ void nf_flow_table_free(struct nf_flowtable *flow_table);
+ 
+ void flow_offload_teardown(struct flow_offload *flow);
+-void flow_offload_teardown_by_tuple(struct flow_offload_tuple *tuple);
++void flow_offload_teardown_by_tuple(struct net *net,
++				    const struct flow_offload_tuple *tuple,
++				    u16 zone);
++void flow_offload_teardown_by_mac(const u8 *mac);
+ 
+ int nf_flow_table_iterate(struct nf_flowtable *flow_table,
+                       void (*iter)(struct nf_flowtable *flowtable,
+@@ -368,12 +405,12 @@ int nf_flow_rule_route_ipv6(struct net *net, struct flow_offload *flow,
+ int nf_flow_table_offload_init(void);
+ void nf_flow_table_offload_exit(void);
+ 
+-static inline __be16 __nf_flow_pppoe_proto(const struct sk_buff *skb)
++static inline __be16 __nf_flow_pppoe_proto_offset(const struct sk_buff *skb,
++						  u32 offset)
+ {
+ 	__be16 proto;
+ 
+-	proto = *((__be16 *)(skb_mac_header(skb) + ETH_HLEN +
+-			     sizeof(struct pppoe_hdr)));
++	proto = *((__be16 *)(skb->data + offset + sizeof(struct pppoe_hdr)));
+ 	switch (proto) {
+ 	case htons(PPP_IP):
+ 		return htons(ETH_P_IP);
+@@ -384,12 +421,28 @@ static inline __be16 __nf_flow_pppoe_proto(const struct sk_buff *skb)
+ 	return 0;
+ }
+ 
++static inline __be16 __nf_flow_pppoe_proto(const struct sk_buff *skb)
++{
++	return __nf_flow_pppoe_proto_offset(skb, 0);
++}
++
++static inline bool nf_flow_pppoe_proto_offset(struct sk_buff *skb, u32 offset,
++					      __be16 *inner_proto)
++{
++	if (!pskb_may_pull(skb, offset + PPPOE_SES_HLEN))
++		return false;
++
++	*inner_proto = __nf_flow_pppoe_proto_offset(skb, offset);
++
++	return *inner_proto != 0;
++}
++
+ static inline bool nf_flow_pppoe_proto(struct sk_buff *skb, __be16 *inner_proto)
+ {
+-	if (!pskb_may_pull(skb, ETH_HLEN + PPPOE_SES_HLEN))
++	if (!pskb_may_pull(skb, skb_mac_offset(skb) + ETH_HLEN + PPPOE_SES_HLEN))
+ 		return false;
+ 
+-	*inner_proto = __nf_flow_pppoe_proto(skb);
++	*inner_proto = __nf_flow_pppoe_proto_offset(skb, 0);
+ 
+ 	return true;
+ }
+@@ -415,4 +468,133 @@ static inline void nf_flow_table_fini_proc(struct net *net)
+ }
+ #endif /* CONFIG_NF_FLOW_TABLE_PROCFS */
+ 
++#define MTK_PPE_OCCUPANCY_WATERMARK_PERMILLE	800
++
++struct mtk_roam_batch;
++struct mtk_roam_stats;
++
++struct mtk_flow_multitier_ops {
++	void (*get_ppe_occupancy)(u32 *bound, u32 *total);
++	bool (*roam_flush_mac)(const u8 *mac, const struct net_device *dev,
++			       u16 vid);
++	bool (*ingress_pass_to_hnat)(const struct sk_buff *skb,
++				     const struct net_device *in_dev,
++				     bool *is_promote_candidate);
++	bool (*defer_sw_admit)(const struct sk_buff *skb,
++			       const struct nf_conn *ct);
++	bool (*ct_hw_impossible)(const struct nf_conn *ct);
++	void (*refresh_ppe_occupancy)(void);
++	u32 (*roam_flush_batch)(const struct mtk_roam_batch *batch);
++	void (*roam_stats)(struct mtk_roam_stats *stats);
++};
++
++#if IS_REACHABLE(CONFIG_NF_FLOW_TABLE)
++int mtk_flow_multitier_register_ops(const struct mtk_flow_multitier_ops *ops);
++void mtk_flow_multitier_unregister_ops(const struct mtk_flow_multitier_ops *ops);
++struct flow_offload *nf_flow_table_lookup_by_ct_rcu(const struct nf_conn *ct);
++int nf_flow_table_flush_by_ct(struct nf_conn *ct);
++void nf_flow_multitier_roam_flush(const u8 *mac, const struct net_device *dev,
++				  u16 vid);
++u64 nf_flow_table_get_tier2_count(void);
++void nf_flow_multitier_get_ppe_occupancy(u32 *bound, u32 *total);
++bool nf_flow_multitier_ppe_over_watermark(void);
++void nf_flow_multitier_inc_watermark_defer(void);
++void nf_flow_multitier_inc_hw_fail_backoff(void);
++void nf_flow_multitier_account_sw_pkt(unsigned int len);
++bool nf_flow_multitier_ingress_ctrl_pkt(const struct sk_buff *skb,
++					const struct net_device *in_dev);
++bool nf_flow_multitier_should_promote(const struct sk_buff *skb,
++				      const struct net_device *in_dev,
++				      struct flow_offload *flow);
++bool nf_flow_multitier_defer_sw_admit(const struct sk_buff *skb,
++				      const struct nf_conn *ct);
++void nf_flow_multitier_note_hw_fail(struct flow_offload *flow,
++				    bool count_metric);
++#else
++static inline int
++mtk_flow_multitier_register_ops(const struct mtk_flow_multitier_ops *ops)
++{
++	return 0;
++}
++
++static inline void
++mtk_flow_multitier_unregister_ops(const struct mtk_flow_multitier_ops *ops)
++{
++}
++
++static inline struct flow_offload *
++nf_flow_table_lookup_by_ct_rcu(const struct nf_conn *ct)
++{
++	return NULL;
++}
++
++static inline int nf_flow_table_flush_by_ct(struct nf_conn *ct)
++{
++	return 0;
++}
++
++static inline void
++nf_flow_multitier_roam_flush(const u8 *mac, const struct net_device *dev,
++			     u16 vid)
++{
++}
++
++static inline u64 nf_flow_table_get_tier2_count(void)
++{
++	return 0;
++}
++
++static inline void nf_flow_multitier_get_ppe_occupancy(u32 *bound, u32 *total)
++{
++	if (bound)
++		*bound = 0;
++	if (total)
++		*total = 0;
++}
++
++static inline bool nf_flow_multitier_ppe_over_watermark(void)
++{
++	return false;
++}
++
++static inline void nf_flow_multitier_inc_watermark_defer(void)
++{
++}
++
++static inline void nf_flow_multitier_inc_hw_fail_backoff(void)
++{
++}
++
++static inline void nf_flow_multitier_account_sw_pkt(unsigned int len)
++{
++}
++
++static inline bool
++nf_flow_multitier_ingress_ctrl_pkt(const struct sk_buff *skb,
++				   const struct net_device *in_dev)
++{
++	return false;
++}
++
++static inline bool
++nf_flow_multitier_should_promote(const struct sk_buff *skb,
++				 const struct net_device *in_dev,
++				 struct flow_offload *flow)
++{
++	return false;
++}
++
++static inline bool
++nf_flow_multitier_defer_sw_admit(const struct sk_buff *skb,
++				 const struct nf_conn *ct)
++{
++	return false;
++}
++
++static inline void
++nf_flow_multitier_note_hw_fail(struct flow_offload *flow, bool count_metric)
++{
++}
++#endif
++
+ #endif /* _NF_FLOW_TABLE_H */
+diff --git a/net/netfilter/nf_flow_table_core.c b/net/netfilter/nf_flow_table_core.c
+--- a/net/netfilter/nf_flow_table_core.c
++++ b/net/netfilter/nf_flow_table_core.c
+@@ -5,17 +5,75 @@
+ #include <linux/netfilter.h>
+ #include <linux/rhashtable.h>
+ #include <linux/netdevice.h>
++#include <linux/hashtable.h>
++#include <linux/math64.h>
++#include <linux/proc_fs.h>
++#include <linux/seq_file.h>
++#include <linux/u64_stats_sync.h>
++#include <linux/workqueue.h>
+ #include <net/ip.h>
+ #include <net/ip6_route.h>
++#include <net/neighbour.h>
++#include <net/switchdev.h>
+ #include <net/netfilter/nf_flow_table.h>
++#include <net/mtk_roam.h>
+ #include <net/netfilter/nf_conntrack.h>
+ #include <net/netfilter/nf_conntrack_qos.h>
+ #include <net/netfilter/nf_conntrack_core.h>
+ #include <net/netfilter/nf_conntrack_l4proto.h>
+ #include <net/netfilter/nf_conntrack_tuple.h>
+ 
++#if IS_ENABLED(CONFIG_NET_MEDIATEK_SOC) && IS_REACHABLE(CONFIG_NET_MEDIATEK_SOC)
++extern u64 mtk_hnat_get_ser_epoch(void);
++#endif
++
+ static DEFINE_MUTEX(flowtable_lock);
+ static LIST_HEAD(flowtables);
++static DEFINE_HASHTABLE(nf_flow_ct_ht, 10);
++static DEFINE_SPINLOCK(nf_flow_ct_ht_lock);
++static DEFINE_MUTEX(mtk_flow_multitier_ops_lock);
++static const struct mtk_flow_multitier_ops __rcu *mtk_flow_multitier_ops_ptr;
++
++struct mtk_flow_tier2_pcpu_stats {
++	u64_stats_t packets;
++	u64_stats_t bytes;
++	struct u64_stats_sync syncp;
++};
++
++static DEFINE_PER_CPU(struct mtk_flow_tier2_pcpu_stats, mtk_flow_tier2_stats);
++static atomic64_t mtk_flow_tier2_sw_flows = ATOMIC64_INIT(0);
++static atomic64_t mtk_flow_watermark_defers = ATOMIC64_INIT(0);
++static atomic64_t mtk_flow_hw_fail_backoffs = ATOMIC64_INIT(0);
++static atomic64_t mtk_flow_roam_flushes = ATOMIC64_INIT(0);
++
++static void nf_flow_ct_ht_insert(struct flow_offload *flow)
++{
++	if (!flow || !flow->ct)
++		return;
++
++	spin_lock_bh(&nf_flow_ct_ht_lock);
++	if (!flow->hnat_ct_indexed) {
++		hash_add_rcu(nf_flow_ct_ht, &flow->hnat_ct_node,
++			     (unsigned long)flow->ct);
++		flow->hnat_ct_indexed = true;
++		atomic64_inc(&mtk_flow_tier2_sw_flows);
++	}
++	spin_unlock_bh(&nf_flow_ct_ht_lock);
++}
++
++static void nf_flow_ct_ht_remove(struct flow_offload *flow)
++{
++	if (!flow)
++		return;
++
++	spin_lock_bh(&nf_flow_ct_ht_lock);
++	if (flow->hnat_ct_indexed) {
++		hlist_del_init_rcu(&flow->hnat_ct_node);
++		flow->hnat_ct_indexed = false;
++		atomic64_dec(&mtk_flow_tier2_sw_flows);
++	}
++	spin_unlock_bh(&nf_flow_ct_ht_lock);
++}
+ 
+ static void
+ flow_offload_fill_dir(struct flow_offload *flow,
+@@ -62,6 +120,11 @@ struct flow_offload *flow_offload_alloc(struct nf_conn *ct)
+ 
+ 	refcount_inc(&ct->ct_general.use);
+ 	flow->ct = ct;
++	INIT_HLIST_NODE(&flow->hnat_ct_node);
++	flow->hnat_ct_indexed = false;
++	flow->hw_fail_cnt = 0;
++	flow->hw_retry_ts = 0;
++	flow->last_ct_sync_jiffies = jiffies;
+ 
+ 	flow_offload_fill_dir(flow, FLOW_OFFLOAD_DIR_ORIGINAL);
+ 	flow_offload_fill_dir(flow, FLOW_OFFLOAD_DIR_REPLY);
+@@ -215,6 +278,7 @@ static void flow_offload_free_rcu(struct rcu_head *rcu_head)
+ 
+ void flow_offload_free(struct flow_offload *flow)
+ {
++	nf_flow_ct_ht_remove(flow);
+ 	switch (flow->type) {
+ 	case NF_FLOW_OFFLOAD_ROUTE:
+ 		flow_offload_route_release(flow);
+@@ -302,6 +366,7 @@ int flow_offload_add(struct nf_flowtable *flow_table, struct flow_offload *flow)
+ 		return err;
+ 	}
+ 
++	nf_flow_ct_ht_insert(flow);
+ 	nf_ct_refresh(flow->ct, NF_CT_DAY);
+ 
+ 	if (nf_flowtable_hw_offload(flow_table)) {
+@@ -339,6 +404,7 @@ static inline bool nf_flow_has_expired(const struct flow_offload *flow)
+ static void flow_offload_del(struct nf_flowtable *flow_table,
+ 			     struct flow_offload *flow)
+ {
++	nf_flow_ct_ht_remove(flow);
+ 	rhashtable_remove_fast(&flow_table->rhashtable,
+ 			       &flow->tuplehash[FLOW_OFFLOAD_DIR_ORIGINAL].node,
+ 			       nf_flow_offload_rhash_params);
+@@ -350,36 +416,125 @@ static void flow_offload_del(struct nf_flowtable *flow_table,
+ 
+ void flow_offload_teardown(struct flow_offload *flow)
+ {
+-	nf_ct_qos_clear(flow->ct);
+-	clear_bit(IPS_OFFLOAD_BIT, &flow->ct->status);
+-	if (!test_and_set_bit(NF_FLOW_TEARDOWN, &flow->flags))
++	if (likely(flow->ct)) {
++		nf_ct_qos_clear(flow->ct);
++		clear_bit(IPS_OFFLOAD_BIT, &flow->ct->status);
++	}
++	if (!test_and_set_bit(NF_FLOW_TEARDOWN, &flow->flags) &&
++	    likely(flow->ct))
+ 		flow_offload_fixup_ct(flow->ct);
+ }
+ EXPORT_SYMBOL_GPL(flow_offload_teardown);
+ 
+-void flow_offload_teardown_by_tuple(struct flow_offload_tuple *tuple)
++struct flow_offload_tuple_match {
++	const struct flow_offload_tuple *tuple;
++	struct net *net;
++	u16 zone;
++};
++
++static bool flow_offload_tuple_equal(const struct flow_offload_tuple *left,
++				     const struct flow_offload_tuple *right)
+ {
+-	struct net_device *netdev;
+-	struct nf_flowtable *flowtable;
+-	struct flow_offload_tuple_rhash *tuplehash;
+-	struct flow_offload *flow;
++	if (left->l3proto != right->l3proto ||
++	    left->l4proto != right->l4proto ||
++	    left->src_port != right->src_port ||
++	    left->dst_port != right->dst_port)
++		return false;
++
++	switch (left->l3proto) {
++	case NFPROTO_IPV4:
++		return left->src_v4.s_addr == right->src_v4.s_addr &&
++		       left->dst_v4.s_addr == right->dst_v4.s_addr;
++	case NFPROTO_IPV6:
++		return ipv6_addr_equal(&left->src_v6, &right->src_v6) &&
++		       ipv6_addr_equal(&left->dst_v6, &right->dst_v6);
++	default:
++		return false;
++	}
++}
++
++static void nf_flow_table_do_cleanup_tuple(struct nf_flowtable *flowtable,
++					   struct flow_offload *flow,
++					   void *data)
++{
++	struct flow_offload_tuple_match *match = data;
++	const struct nf_conntrack_zone *ct_zone;
+ 	int dir;
+ 
+-	list_for_each_entry(flowtable, &flowtables, list) {
+-		for_each_netdev(&init_net, netdev) {
+-			tuple->iifidx = netdev->ifindex;
+-			tuplehash = flow_offload_lookup(flowtable, tuple);
+-			if (!tuplehash)
+-				continue;
+-
+-			dir = tuplehash->tuple.dir;
+-			flow = container_of(tuplehash, struct flow_offload, tuplehash[dir]);
++	if (!net_eq(nf_ct_net(flow->ct), match->net))
++		return;
++
++	ct_zone = nf_ct_zone(flow->ct);
++	if (ct_zone->id != match->zone)
++		return;
++
++	for (dir = 0; dir < FLOW_OFFLOAD_DIR_MAX; dir++) {
++		if (flow_offload_tuple_equal(&flow->tuplehash[dir].tuple,
++					     match->tuple)) {
+ 			flow_offload_teardown(flow);
++			return;
+ 		}
++	}
++}
++
++void flow_offload_teardown_by_tuple(struct net *net,
++				    const struct flow_offload_tuple *tuple,
++				    u16 zone)
++{
++	struct flow_offload_tuple_match match = {
++		.tuple = tuple,
++		.net = net,
++		.zone = zone,
+ 	};
++	struct nf_flowtable *flowtable;
++
++	mutex_lock(&flowtable_lock);
++	list_for_each_entry(flowtable, &flowtables, list)
++		nf_flow_table_iterate(flowtable,
++				      nf_flow_table_do_cleanup_tuple, &match);
++	mutex_unlock(&flowtable_lock);
+ }
+ EXPORT_SYMBOL_GPL(flow_offload_teardown_by_tuple);
+ 
++static void nf_flow_teardown_by_mac(struct nf_flowtable *flowtable,
++				    struct flow_offload *flow, void *data)
++{
++	const u8 *mac = data;
++	int dir;
++
++	if (test_bit(NF_FLOW_TEARDOWN, &flow->flags))
++		return;
++
++	for (dir = 0; dir < FLOW_OFFLOAD_DIR_MAX; dir++) {
++		const struct flow_offload_tuple *t = &flow->tuplehash[dir].tuple;
++
++		/* out unions with dst_cache, only valid for XMIT_DIRECT */
++		if (t->xmit_type != FLOW_OFFLOAD_XMIT_DIRECT)
++			continue;
++
++		if (ether_addr_equal(t->out.h_dest, mac)) {
++			flow_offload_teardown(flow);
++			return;
++		}
++	}
++}
++
++/* Tear down every offloaded flow destined to @mac, so the software shortcut and
++ * any hardware offload get rebuilt for the port the client has roamed to.
++ * Sleeps on flowtable_lock: process context only.
++ */
++void flow_offload_teardown_by_mac(const u8 *mac)
++{
++	struct nf_flowtable *flowtable;
++
++	mutex_lock(&flowtable_lock);
++	list_for_each_entry(flowtable, &flowtables, list)
++		nf_flow_table_iterate(flowtable, nf_flow_teardown_by_mac,
++				      (void *)mac);
++	mutex_unlock(&flowtable_lock);
++}
++EXPORT_SYMBOL_GPL(flow_offload_teardown_by_mac);
++
+ struct flow_offload_tuple_rhash *
+ flow_offload_lookup(struct nf_flowtable *flow_table,
+ 		    struct flow_offload_tuple *tuple)
+@@ -743,6 +898,30 @@ void nf_flow_table_cleanup(struct net_device *dev)
+ }
+ EXPORT_SYMBOL_GPL(nf_flow_table_cleanup);
+ 
++static void nf_flow_table_do_cleanup_net(struct nf_flowtable *flowtable,
++					 struct flow_offload *flow, void *data)
++{
++	struct net *net = data;
++
++	if (net_eq(nf_ct_net(flow->ct), net))
++		flow_offload_teardown(flow);
++}
++
++void nf_flow_table_cleanup_net(struct net *net)
++{
++	struct nf_flowtable *flowtable;
++
++	mutex_lock(&flowtable_lock);
++	list_for_each_entry(flowtable, &flowtables, list) {
++		nf_flow_table_iterate(flowtable,
++				      nf_flow_table_do_cleanup_net, net);
++		flush_delayed_work(&flowtable->gc_work);
++		nf_flow_table_offload_flush(flowtable);
++	}
++	mutex_unlock(&flowtable_lock);
++}
++EXPORT_SYMBOL_GPL(nf_flow_table_cleanup_net);
++
+ void nf_flow_table_free(struct nf_flowtable *flow_table)
+ {
+ 	mutex_lock(&flowtable_lock);
+@@ -821,10 +1000,577 @@ static struct notifier_block flow_offload_netdev_notifier = {
+ 	.notifier_call	= nf_flow_table_netdev_event,
+ };
+ 
++int mtk_flow_multitier_register_ops(const struct mtk_flow_multitier_ops *ops)
++{
++	const struct mtk_flow_multitier_ops *cur;
++
++	if (!ops)
++		return -EINVAL;
++
++	mutex_lock(&mtk_flow_multitier_ops_lock);
++	cur = rcu_dereference_protected(mtk_flow_multitier_ops_ptr,
++					lockdep_is_held(&mtk_flow_multitier_ops_lock));
++	if (cur && cur != ops) {
++		mutex_unlock(&mtk_flow_multitier_ops_lock);
++		return -EBUSY;
++	}
++	rcu_assign_pointer(mtk_flow_multitier_ops_ptr, ops);
++	mutex_unlock(&mtk_flow_multitier_ops_lock);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(mtk_flow_multitier_register_ops);
++
++void mtk_flow_multitier_unregister_ops(const struct mtk_flow_multitier_ops *ops)
++{
++	const struct mtk_flow_multitier_ops *cur;
++
++	mutex_lock(&mtk_flow_multitier_ops_lock);
++	cur = rcu_dereference_protected(mtk_flow_multitier_ops_ptr,
++					lockdep_is_held(&mtk_flow_multitier_ops_lock));
++	if (!ops || cur == ops) {
++		RCU_INIT_POINTER(mtk_flow_multitier_ops_ptr, NULL);
++		mutex_unlock(&mtk_flow_multitier_ops_lock);
++		synchronize_rcu();
++		return;
++	}
++	mutex_unlock(&mtk_flow_multitier_ops_lock);
++}
++EXPORT_SYMBOL_GPL(mtk_flow_multitier_unregister_ops);
++
++struct flow_offload *nf_flow_table_lookup_by_ct_rcu(const struct nf_conn *ct)
++{
++	struct flow_offload *flow;
++
++	if (!ct)
++		return NULL;
++
++	hash_for_each_possible_rcu(nf_flow_ct_ht, flow, hnat_ct_node,
++				   (unsigned long)ct) {
++		if (flow->ct == ct && !test_bit(NF_FLOW_TEARDOWN, &flow->flags))
++			return flow;
++	}
++
++	return NULL;
++}
++EXPORT_SYMBOL_GPL(nf_flow_table_lookup_by_ct_rcu);
++
++int nf_flow_table_flush_by_ct(struct nf_conn *ct)
++{
++	struct flow_offload *flow;
++	int flushed = 0;
++
++	if (!ct)
++		return 0;
++
++	rcu_read_lock();
++	hash_for_each_possible_rcu(nf_flow_ct_ht, flow, hnat_ct_node,
++				   (unsigned long)ct) {
++		if (flow->ct == ct && !test_bit(NF_FLOW_TEARDOWN, &flow->flags)) {
++			flow_offload_teardown(flow);
++			flushed++;
++		}
++	}
++	rcu_read_unlock();
++
++	return flushed;
++}
++EXPORT_SYMBOL_GPL(nf_flow_table_flush_by_ct);
++
++u64 nf_flow_table_get_tier2_count(void)
++{
++	s64 val = atomic64_read(&mtk_flow_tier2_sw_flows);
++
++	return val > 0 ? (u64)val : 0ULL;
++}
++EXPORT_SYMBOL_GPL(nf_flow_table_get_tier2_count);
++
++void nf_flow_multitier_get_ppe_occupancy(u32 *bound, u32 *total)
++{
++	const struct mtk_flow_multitier_ops *ops;
++	u32 b = 0, t = 0;
++
++	if (bound)
++		*bound = 0;
++	if (total)
++		*total = 0;
++
++	rcu_read_lock();
++	ops = rcu_dereference(mtk_flow_multitier_ops_ptr);
++	if (ops && ops->get_ppe_occupancy)
++		ops->get_ppe_occupancy(&b, &t);
++	rcu_read_unlock();
++
++	if (bound)
++		*bound = b;
++	if (total)
++		*total = t;
++}
++EXPORT_SYMBOL_GPL(nf_flow_multitier_get_ppe_occupancy);
++
++bool nf_flow_multitier_ppe_over_watermark(void)
++{
++	u32 bound = 0, total = 0, permille;
++
++	nf_flow_multitier_get_ppe_occupancy(&bound, &total);
++	if (!total)
++		return false;
++
++	permille = min_t(u32, 1000U, (u32)div_u64((u64)bound * 1000ULL, total));
++	return permille >= MTK_PPE_OCCUPANCY_WATERMARK_PERMILLE;
++}
++EXPORT_SYMBOL_GPL(nf_flow_multitier_ppe_over_watermark);
++
++void nf_flow_multitier_inc_watermark_defer(void)
++{
++	atomic64_inc(&mtk_flow_watermark_defers);
++}
++EXPORT_SYMBOL_GPL(nf_flow_multitier_inc_watermark_defer);
++
++void nf_flow_multitier_inc_hw_fail_backoff(void)
++{
++	atomic64_inc(&mtk_flow_hw_fail_backoffs);
++}
++EXPORT_SYMBOL_GPL(nf_flow_multitier_inc_hw_fail_backoff);
++
++void nf_flow_multitier_account_sw_pkt(unsigned int len)
++{
++	struct mtk_flow_tier2_pcpu_stats *st = get_cpu_ptr(&mtk_flow_tier2_stats);
++
++	u64_stats_update_begin(&st->syncp);
++	u64_stats_inc(&st->packets);
++	u64_stats_add(&st->bytes, len);
++	u64_stats_update_end(&st->syncp);
++	put_cpu_ptr(&mtk_flow_tier2_stats);
++}
++EXPORT_SYMBOL_GPL(nf_flow_multitier_account_sw_pkt);
++
++bool nf_flow_multitier_ingress_ctrl_pkt(const struct sk_buff *skb,
++					const struct net_device *in_dev)
++{
++	const struct mtk_flow_multitier_ops *ops;
++	bool pass = false;
++
++	rcu_read_lock();
++	ops = rcu_dereference(mtk_flow_multitier_ops_ptr);
++	if (ops && ops->ingress_pass_to_hnat)
++		pass = ops->ingress_pass_to_hnat(skb, in_dev, NULL);
++	rcu_read_unlock();
++
++	return pass;
++}
++EXPORT_SYMBOL_GPL(nf_flow_multitier_ingress_ctrl_pkt);
++
++bool nf_flow_multitier_should_promote(const struct sk_buff *skb,
++				      const struct net_device *in_dev,
++				      struct flow_offload *flow)
++{
++	const struct mtk_flow_multitier_ops *ops;
++	bool promote = false;
++	bool pass = false;
++
++	if (!flow)
++		return false;
++
++	if (READ_ONCE(flow->hw_fail_cnt) &&
++	    time_before(jiffies, READ_ONCE(flow->hw_retry_ts)))
++		return false;
++
++	rcu_read_lock();
++	ops = rcu_dereference(mtk_flow_multitier_ops_ptr);
++	if (ops && ops->ct_hw_impossible && flow->ct &&
++	    ops->ct_hw_impossible(flow->ct)) {
++		rcu_read_unlock();
++		return false;
++	}
++	if (ops && ops->ingress_pass_to_hnat)
++		pass = ops->ingress_pass_to_hnat(skb, in_dev, &promote);
++	rcu_read_unlock();
++
++	return pass && promote;
++}
++EXPORT_SYMBOL_GPL(nf_flow_multitier_should_promote);
++
++bool nf_flow_multitier_defer_sw_admit(const struct sk_buff *skb,
++				      const struct nf_conn *ct)
++{
++	const struct mtk_flow_multitier_ops *ops;
++	bool defer = false;
++
++	rcu_read_lock();
++	ops = rcu_dereference(mtk_flow_multitier_ops_ptr);
++	if (ops && ops->defer_sw_admit)
++		defer = ops->defer_sw_admit(skb, ct);
++	rcu_read_unlock();
++
++	return defer;
++}
++EXPORT_SYMBOL_GPL(nf_flow_multitier_defer_sw_admit);
++
++void nf_flow_multitier_note_hw_fail(struct flow_offload *flow,
++				    bool count_metric)
++{
++	u8 cnt, shift;
++	unsigned long backoff;
++
++	if (!flow)
++		return;
++
++	cnt = READ_ONCE(flow->hw_fail_cnt);
++	shift = min_t(u8, cnt, 6);
++	backoff = min_t(unsigned long, (unsigned long)HZ << shift, 60UL * HZ);
++
++	if (cnt < U8_MAX)
++		WRITE_ONCE(flow->hw_fail_cnt, cnt + 1);
++	WRITE_ONCE(flow->hw_retry_ts, jiffies + backoff);
++	if (count_metric)
++		nf_flow_multitier_inc_hw_fail_backoff();
++}
++EXPORT_SYMBOL_GPL(nf_flow_multitier_note_hw_fail);
++
++static u32 mtk_roam_hits(const struct mtk_roam_batch *batch, const u8 *addr)
++{
++	unsigned int k;
++	u32 hits = 0;
++
++	for (k = 0; k < batch->count; k++)
++		if (ether_addr_equal(batch->keys[k].mac, addr))
++			hits |= BIT(k);
++	return hits;
++}
++
++static u32 nf_flow_tuple_roam_hits(const struct flow_offload *flow,
++				      enum flow_offload_tuple_dir dir,
++				      const struct mtk_roam_batch *batch)
++{
++	const struct flow_offload_tuple *tuple = &flow->tuplehash[dir].tuple;
++	const struct flow_offload_tuple *other_tuple = &flow->tuplehash[!dir].tuple;
++	const struct dst_entry *dst;
++	struct neighbour *n;
++	u32 matched = 0;
++
++	if (tuple->xmit_type == FLOW_OFFLOAD_XMIT_DIRECT) {
++		return mtk_roam_hits(batch, tuple->out.h_dest) |
++		       mtk_roam_hits(batch, tuple->out.h_source);
++	}
++
++	if (tuple->xmit_type == FLOW_OFFLOAD_XMIT_NEIGH) {
++		dst = READ_ONCE(tuple->dst_cache);
++		if (dst && dst->ops && dst->ops->neigh_lookup) {
++			const void *daddr = (tuple->l3proto == NFPROTO_IPV4) ?
++				(const void *)&other_tuple->src_v4 :
++				(const void *)&other_tuple->src_v6;
++
++			n = dst_neigh_lookup(dst, daddr);
++			if (n) {
++				read_lock_bh(&n->lock);
++				matched = mtk_roam_hits(batch, n->ha);
++				read_unlock_bh(&n->lock);
++				neigh_release(n);
++			}
++		}
++	}
++
++	return matched;
++}
++
++static struct mtk_roam_queue mtk_roam_queue;
++static DEFINE_SPINLOCK(mtk_roam_flush_lock);
++
++static void mtk_roam_process_batch(const struct mtk_roam_batch *batch,
++				   const struct net_device *dev)
++{
++	const struct mtk_flow_multitier_ops *ops;
++	struct flow_offload *flow;
++	struct mtk_roam_stats result = { .attempted = batch->count };
++	unsigned int bkt, k;
++	unsigned long flags;
++	u32 hits = 0;
++
++	mutex_lock(&mtk_flow_multitier_ops_lock);
++	ops = rcu_dereference_protected(mtk_flow_multitier_ops_ptr,
++					lockdep_is_held(&mtk_flow_multitier_ops_lock));
++	if (!dev && ops && ops->roam_flush_batch) {
++		hits = ops->roam_flush_batch(batch);
++	} else if (ops && ops->roam_flush_mac) {
++		for (k = 0; k < batch->count; k++)
++			if (ops->roam_flush_mac(batch->keys[k].mac, dev,
++						batch->keys[k].vid))
++				hits |= BIT(k);
++	} else {
++		result.skipped_unavailable++;
++	}
++	mutex_unlock(&mtk_flow_multitier_ops_lock);
++
++	for (bkt = 0; bkt < HASH_SIZE(nf_flow_ct_ht); ) {
++		unsigned int end = min_t(unsigned int, bkt + 16, HASH_SIZE(nf_flow_ct_ht));
++
++		rcu_read_lock();
++		for (; bkt < end; bkt++) {
++			hlist_for_each_entry_rcu(flow, &nf_flow_ct_ht[bkt], hnat_ct_node) {
++				u32 matches;
++
++				if (test_bit(NF_FLOW_TEARDOWN, &flow->flags)) {
++					result.skipped_teardown++;
++					continue;
++				}
++				matches = nf_flow_tuple_roam_hits(flow, FLOW_OFFLOAD_DIR_ORIGINAL,
++								 batch);
++				matches |= nf_flow_tuple_roam_hits(flow, FLOW_OFFLOAD_DIR_REPLY,
++								  batch);
++				if (matches) {
++					result.matched_entries++;
++					flow_offload_teardown(flow);
++					if (test_bit(NF_FLOW_TEARDOWN, &flow->flags))
++						result.teardown_marked++;
++					hits |= matches;
++				}
++			}
++		}
++		rcu_read_unlock();
++		cond_resched();
++	}
++	result.matched_keys = hweight32(hits);
++	if (hits)
++		atomic64_add(result.matched_keys, &mtk_flow_roam_flushes);
++
++	spin_lock_irqsave(&mtk_roam_flush_lock, flags);
++	mtk_roam_queue.stats.attempted += result.attempted;
++	mtk_roam_queue.stats.matched_keys += result.matched_keys;
++	mtk_roam_queue.stats.matched_entries += result.matched_entries;
++	mtk_roam_queue.stats.teardown_marked += result.teardown_marked;
++	mtk_roam_queue.stats.skipped_unavailable += result.skipped_unavailable;
++	mtk_roam_queue.stats.skipped_teardown += result.skipped_teardown;
++	spin_unlock_irqrestore(&mtk_roam_flush_lock, flags);
++}
++
++void nf_flow_multitier_roam_flush(const u8 *mac, const struct net_device *dev,
++				  u16 vid)
++{
++	struct mtk_roam_batch batch = { .count = 1 };
++
++	if (!mac || !is_valid_ether_addr(mac))
++		return;
++	ether_addr_copy(batch.keys[0].mac, mac);
++	batch.keys[0].vid = vid;
++	mtk_roam_process_batch(&batch, dev);
++}
++EXPORT_SYMBOL_GPL(nf_flow_multitier_roam_flush);
++
++static void mtk_roam_flush_worker(struct work_struct *work)
++{
++	struct mtk_roam_batch batch;
++	unsigned long flags;
++
++	spin_lock_irqsave(&mtk_roam_flush_lock, flags);
++	while (mtk_roam_take(&mtk_roam_queue, &batch)) {
++		spin_unlock_irqrestore(&mtk_roam_flush_lock, flags);
++		mtk_roam_process_batch(&batch, NULL);
++		spin_lock_irqsave(&mtk_roam_flush_lock, flags);
++		mtk_roam_queue.stats.processed += batch.count;
++	}
++	spin_unlock_irqrestore(&mtk_roam_flush_lock, flags);
++}
++
++static DECLARE_WORK(mtk_roam_flush_work, mtk_roam_flush_worker);
++
++static int nf_flow_table_switchdev_event(struct notifier_block *this,
++					 unsigned long event, void *ptr)
++{
++	const struct switchdev_notifier_fdb_info *fdb_info;
++	unsigned long flags;
++	bool queued;
++
++	if (event != SWITCHDEV_FDB_ADD_TO_DEVICE &&
++	    event != SWITCHDEV_FDB_ADD_TO_BRIDGE)
++		return NOTIFY_DONE;
++
++	fdb_info = ptr;
++	if (!fdb_info || !fdb_info->addr || fdb_info->is_local)
++		return NOTIFY_DONE;
++
++	if (is_zero_ether_addr(fdb_info->addr) ||
++	    is_multicast_ether_addr(fdb_info->addr))
++		return NOTIFY_DONE;
++
++	spin_lock_irqsave(&mtk_roam_flush_lock, flags);
++	queued = mtk_roam_push(&mtk_roam_queue, fdb_info->addr, fdb_info->vid);
++	spin_unlock_irqrestore(&mtk_roam_flush_lock, flags);
++
++	if (queued)
++		schedule_work(&mtk_roam_flush_work);
++	return NOTIFY_DONE;
++}
++
++static struct notifier_block flow_offload_switchdev_notifier = {
++	.notifier_call	= nf_flow_table_switchdev_event,
++};
++
++#ifdef CONFIG_PROC_FS
++static struct proc_dir_entry *mtk_flow_multitier_proc_entry;
++
++static void mtk_roam_show(struct seq_file *seq, const char *name,
++			  const struct mtk_roam_stats *s)
++{
++	seq_printf(seq, "%s_accepted %llu\n", name, s->accepted);
++	seq_printf(seq, "%s_duplicates %llu\n", name, s->duplicates);
++	seq_printf(seq, "%s_reserve %llu\n", name, s->reserve);
++	seq_printf(seq, "%s_dropped %llu\n", name, s->dropped);
++	/* processed counts queue dispatch attempts, not successful invalidation. */
++	seq_printf(seq, "%s_processed %llu\n", name, s->processed);
++	seq_printf(seq, "%s_dequeued_attempts %llu\n", name, s->processed);
++	seq_printf(seq, "%s_overflow_accepted %llu\n", name, s->overflow_accepted);
++	seq_printf(seq, "%s_overflow_drained %llu\n", name, s->overflow_drained);
++	seq_printf(seq, "%s_overflow_dropped %llu\n", name, s->overflow_dropped);
++	seq_printf(seq, "%s_attempted_keys %llu\n", name, s->attempted);
++	seq_printf(seq, "%s_matched_keys %llu\n", name, s->matched_keys);
++	seq_printf(seq, "%s_matched_entries %llu\n", name, s->matched_entries);
++	seq_printf(seq, "%s_invalidated_entries %llu\n", name, s->invalidated_entries);
++	seq_printf(seq, "%s_cache_clear_ok %llu\n", name, s->cache_clear_ok);
++	seq_printf(seq, "%s_cache_clear_fail %llu\n", name, s->cache_clear_fail);
++	seq_printf(seq, "%s_skipped_unavailable %llu\n", name, s->skipped_unavailable);
++	seq_printf(seq, "%s_skipped_occupancy %llu\n", name, s->skipped_occupancy);
++	seq_printf(seq, "%s_skipped_teardown %llu\n", name, s->skipped_teardown);
++	seq_printf(seq, "%s_teardown_marked %llu\n", name, s->teardown_marked);
++	seq_printf(seq, "%s_peak %u\n", name, s->peak);
++	seq_printf(seq, "%s_depth %u\n", name, s->depth);
++	seq_printf(seq, "%s_overflow_depth %u\n", name, s->overflow_depth);
++	/* Legacy counters above retain their values. A scan includes unrelated
++	 * teardown rows, and observing a bit does not imply a 0 -> 1 transition.
++	 */
++	seq_printf(seq, "%s_scanned_teardown_flows %llu\n", name, s->skipped_teardown);
++	seq_printf(seq, "%s_teardown_flag_observed %llu\n", name, s->teardown_marked);
++	seq_printf(seq, "%s_current_excess_depth %u\n", name,
++		   s->depth > MTK_ROAM_CAPACITY ? s->depth - MTK_ROAM_CAPACITY : 0U);
++}
++
++static int mtk_flow_multitier_proc_show(struct seq_file *seq, void *v)
++{
++	const struct mtk_flow_multitier_ops *ops;
++	struct mtk_roam_stats sw, hw;
++	bool have_hw = false;
++	unsigned long flags;
++	u32 bind = 0, total = 0, permille = 0;
++	u64 tier2_flows, tier2_pkts = 0, tier2_bytes = 0;
++	u64 defers, backoffs, roams, ser_epoch = 0;
++	s64 raw_flows;
++	int cpu;
++
++	mutex_lock(&mtk_flow_multitier_ops_lock);
++	ops = rcu_dereference_protected(mtk_flow_multitier_ops_ptr,
++					lockdep_is_held(&mtk_flow_multitier_ops_lock));
++	if (ops && ops->refresh_ppe_occupancy)
++		ops->refresh_ppe_occupancy();
++	if (ops && ops->roam_stats) {
++		ops->roam_stats(&hw);
++		have_hw = true;
++	}
++	mutex_unlock(&mtk_flow_multitier_ops_lock);
++
++	spin_lock_irqsave(&mtk_roam_flush_lock, flags);
++	sw = mtk_roam_queue.stats;
++	spin_unlock_irqrestore(&mtk_roam_flush_lock, flags);
++	nf_flow_multitier_get_ppe_occupancy(&bind, &total);
++	if (total) {
++		u64 raw = div_u64((u64)bind * 1000ULL, total);
++
++		permille = (raw > 1000ULL) ? 1000U : (u32)raw;
++	}
++
++	for_each_possible_cpu(cpu) {
++		const struct mtk_flow_tier2_pcpu_stats *st =
++			per_cpu_ptr(&mtk_flow_tier2_stats, cpu);
++		unsigned int start;
++		u64 p, b;
++
++		do {
++			start = u64_stats_fetch_begin(&st->syncp);
++			p = u64_stats_read(&st->packets);
++			b = u64_stats_read(&st->bytes);
++		} while (u64_stats_fetch_retry(&st->syncp, start));
++
++		tier2_pkts += p;
++		tier2_bytes += b;
++	}
++
++	raw_flows = atomic64_read(&mtk_flow_tier2_sw_flows);
++	tier2_flows = raw_flows > 0 ? (u64)raw_flows : 0ULL;
++	defers = (u64)atomic64_read(&mtk_flow_watermark_defers);
++	backoffs = (u64)atomic64_read(&mtk_flow_hw_fail_backoffs);
++	roams = (u64)atomic64_read(&mtk_flow_roam_flushes);
++#if IS_ENABLED(CONFIG_NET_MEDIATEK_SOC) && IS_REACHABLE(CONFIG_NET_MEDIATEK_SOC)
++	ser_epoch = mtk_hnat_get_ser_epoch();
++#endif
++
++	seq_printf(seq, "tier1_ppe_bind %u\n", bind);
++	seq_printf(seq, "tier1_ppe_total %u\n", total);
++	seq_printf(seq, "tier1_occupancy_permille %u\n", permille);
++	seq_printf(seq, "tier2_sw_flows %llu\n", tier2_flows);
++	seq_printf(seq, "tier2_sw_packets %llu\n", tier2_pkts);
++	seq_printf(seq, "tier2_sw_bytes %llu\n", tier2_bytes);
++	seq_printf(seq, "watermark_defers %llu\n", defers);
++	seq_printf(seq, "hw_fail_backoffs %llu\n", backoffs);
++	seq_printf(seq, "roam_flushes %llu\n", roams);
++	seq_printf(seq, "ser_epoch %llu\n", ser_epoch);
++	mtk_roam_show(seq, "roam_add", &sw);
++	if (have_hw) {
++		mtk_roam_show(seq, "roam_del", &hw);
++		seq_printf(seq, "ppe_cache_dirty_mask %u\n", hw.ppe_cache_dirty_mask);
++		seq_printf(seq, "ppe_cache_retry_scheduled %llu\n", hw.ppe_cache_retry_scheduled);
++		seq_printf(seq, "ppe_cache_retry_attempts %llu\n", hw.ppe_cache_retry_attempts);
++		seq_printf(seq, "ppe_cache_retry_success %llu\n", hw.ppe_cache_retry_success);
++		seq_printf(seq, "ppe_cache_retry_failure %llu\n", hw.ppe_cache_retry_failure);
++		seq_printf(seq, "ppe_cache_retry_deferred %llu\n", hw.ppe_cache_retry_deferred);
++		seq_printf(seq, "roam_add_hw_attempted %llu\n", hw.add_attempted);
++		seq_printf(seq, "roam_add_hw_matched_keys %llu\n", hw.add_matched_keys);
++		seq_printf(seq, "roam_add_hw_matched_entries %llu\n", hw.add_matched_entries);
++		seq_printf(seq, "roam_add_hw_invalidated_entries %llu\n", hw.add_invalidated_entries);
++		seq_printf(seq, "roam_add_hw_cache_clear_ok %llu\n", hw.add_cache_clear_ok);
++		seq_printf(seq, "roam_add_hw_cache_clear_fail %llu\n", hw.add_cache_clear_fail);
++		seq_printf(seq, "roam_add_hw_skipped_unavailable %llu\n", hw.add_skipped_unavailable);
++		seq_printf(seq, "roam_add_hw_skipped_occupancy %llu\n", hw.add_skipped_occupancy);
++	}
++	return 0;
++}
++
++static int mtk_flow_multitier_proc_init(void)
++{
++	mtk_flow_multitier_proc_entry = proc_create_single("mtk_flow_multitier",
++							   0444,
++							   init_net.proc_net_stat,
++							   mtk_flow_multitier_proc_show);
++	if (!mtk_flow_multitier_proc_entry)
++		return -ENOMEM;
++
++	return 0;
++}
++
++static void mtk_flow_multitier_proc_exit(void)
++{
++	if (mtk_flow_multitier_proc_entry) {
++		remove_proc_entry("mtk_flow_multitier",
++				  init_net.proc_net_stat);
++		mtk_flow_multitier_proc_entry = NULL;
++	}
++}
++#else
++static inline int mtk_flow_multitier_proc_init(void)
++{
++	return 0;
++}
++
++static inline void mtk_flow_multitier_proc_exit(void)
++{
++}
++#endif
++
+ static int __init nf_flow_table_module_init(void)
+ {
++	int cpu;
+ 	int ret;
+ 
++	for_each_possible_cpu(cpu)
++		u64_stats_init(&per_cpu(mtk_flow_tier2_stats, cpu).syncp);
++
+ 	ret = register_pernet_subsys(&nf_flow_table_net_ops);
+ 	if (ret < 0)
+ 		return ret;
+@@ -837,8 +1583,21 @@ static int __init nf_flow_table_module_init(void)
+ 	if (ret)
+ 		goto out_offload_init;
+ 
++	ret = register_switchdev_notifier(&flow_offload_switchdev_notifier);
++	if (ret)
++		goto out_netdev;
++
++	ret = mtk_flow_multitier_proc_init();
++	if (ret)
++		goto out_switchdev;
++
+ 	return 0;
+ 
++out_switchdev:
++	unregister_switchdev_notifier(&flow_offload_switchdev_notifier);
++	flush_work(&mtk_roam_flush_work);
++out_netdev:
++	unregister_netdevice_notifier(&flow_offload_netdev_notifier);
+ out_offload_init:
+ 	nf_flow_table_offload_exit();
+ out_offload:
+@@ -848,6 +1607,9 @@ out_offload:
+ 
+ static void __exit nf_flow_table_module_exit(void)
+ {
++	mtk_flow_multitier_proc_exit();
++	unregister_switchdev_notifier(&flow_offload_switchdev_notifier);
++	flush_work(&mtk_roam_flush_work);
+ 	unregister_netdevice_notifier(&flow_offload_netdev_notifier);
+ 	rcu_barrier();
+ 	nf_flow_table_offload_exit();
+diff --git a/net/netfilter/nf_flow_table_inet.c b/net/netfilter/nf_flow_table_inet.c
+--- a/net/netfilter/nf_flow_table_inet.c
++++ b/net/netfilter/nf_flow_table_inet.c
+@@ -15,21 +15,28 @@ nf_flow_offload_inet_hook(void *priv, struct sk_buff *skb,
+ 	struct vlan_ethhdr *veth;
+ 	__be16 proto;
+ 
+-	switch (skb->protocol) {
+-	case htons(ETH_P_8021Q):
+-		if (!pskb_may_pull(skb, skb_mac_offset(skb) + sizeof(*veth)))
+-			return NF_ACCEPT;
+-
+-		veth = (struct vlan_ethhdr *)skb_mac_header(skb);
+-		proto = veth->h_vlan_encapsulated_proto;
+-		break;
+-	case htons(ETH_P_PPP_SES):
+-		if (!nf_flow_pppoe_proto(skb, &proto))
+-			return NF_ACCEPT;
+-		break;
+-	default:
+-		proto = skb->protocol;
+-		break;
++	u32 offset = 0;
++	int i;
++
++	(void)veth;
++	proto = skb->protocol;
++	for (i = 0; i < NF_FLOW_TABLE_ENCAP_MAX; i++) {
++		if (eth_type_vlan(proto)) {
++			struct vlan_hdr *vhdr;
++
++			if (!pskb_may_pull(skb, offset + VLAN_HLEN))
++				return NF_ACCEPT;
++
++			vhdr = (struct vlan_hdr *)(skb->data + offset);
++			proto = vhdr->h_vlan_encapsulated_proto;
++			offset += VLAN_HLEN;
++		} else if (proto == htons(ETH_P_PPP_SES)) {
++			if (!nf_flow_pppoe_proto_offset(skb, offset, &proto))
++				return NF_ACCEPT;
++			break;
++		} else {
++			break;
++		}
+ 	}
+ 
+ 	switch (proto) {
+diff --git a/net/netfilter/nf_flow_table_ip.c b/net/netfilter/nf_flow_table_ip.c
+--- a/net/netfilter/nf_flow_table_ip.c
++++ b/net/netfilter/nf_flow_table_ip.c
+@@ -14,7 +14,48 @@
+ #include <net/ip6_route.h>
+ #include <net/neighbour.h>
+ #include <net/netfilter/nf_flow_table.h>
++#include <net/netfilter/nf_conntrack.h>
+ #include <net/netfilter/nf_conntrack_acct.h>
++
++static inline void
++nf_flow_restore_mtk_qos(struct sk_buff *skb,
++			const struct flow_offload_tuple *tuple)
++{
++	if ((tuple->mtk_qos_qid & MTK_FLOW_QOS_QID_VALID) &&
++	    likely(skb->mark != MTK_HNAT_PPD_MARK) &&
++	    !(skb->mark & MTK_QOS_MARK_VALID) &&
++	    !mtk_qos_extract_mark_qid(skb->mark))
++		skb->mark = mtk_qos_encode_mark(skb->mark,
++						tuple->mtk_qos_qid & MTK_FLOW_QOS_QID_MASK);
++}
++
++static void
++nf_flow_multitier_ct_keepalive(struct nf_flowtable *flow_table,
++			       struct flow_offload *flow,
++			       enum flow_offload_tuple_dir dir,
++			       struct sk_buff *skb)
++{
++	unsigned long now = jiffies;
++	unsigned long prev = READ_ONCE(flow->last_ct_sync_jiffies);
++	enum ip_conntrack_info ctinfo;
++	u32 timeout;
++
++	if (!time_after(now, prev + HZ))
++		return;
++
++	WRITE_ONCE(flow->last_ct_sync_jiffies, now);
++	if (unlikely(!flow->ct || nf_ct_is_dying(flow->ct)))
++		return;
++
++	ctinfo = (dir == FLOW_OFFLOAD_DIR_ORIGINAL) ?
++		 IP_CT_ESTABLISHED : IP_CT_ESTABLISHED_REPLY;
++	timeout = max_t(u32, flow_offload_get_timeout(flow), NF_CT_DAY);
++	if (flow_table->flags & NF_FLOWTABLE_COUNTER)
++		nf_ct_refresh(flow->ct, timeout);
++	else
++		nf_ct_refresh_acct(flow->ct, ctinfo, skb, timeout);
++	nf_nat_bcm_expect_refresh(flow->ct);
++}
+ /* For layer 4 checksum field offset. */
+ #include <linux/tcp.h>
+ #include <linux/udp.h>
+@@ -141,8 +182,8 @@ static bool ip_has_options(unsigned int thoff)
+ static void nf_flow_tuple_encap(struct sk_buff *skb,
+ 				struct flow_offload_tuple *tuple)
+ {
+-	struct vlan_ethhdr *veth;
+-	struct pppoe_hdr *phdr;
++	__be16 proto = skb->protocol;
++	u32 offset = 0;
+ 	int i = 0;
+ 
+ 	if (skb_vlan_tag_present(skb)) {
+@@ -150,17 +191,27 @@ static void nf_flow_tuple_encap(struct sk_buff *skb,
+ 		tuple->encap[i].proto = skb->vlan_proto;
+ 		i++;
+ 	}
+-	switch (skb->protocol) {
+-	case htons(ETH_P_8021Q):
+-		veth = (struct vlan_ethhdr *)skb_mac_header(skb);
+-		tuple->encap[i].id = ntohs(veth->h_vlan_TCI) & VLAN_VID_MASK;
+-		tuple->encap[i].proto = skb->protocol;
+-		break;
+-	case htons(ETH_P_PPP_SES):
+-		phdr = (struct pppoe_hdr *)skb_network_header(skb);
+-		tuple->encap[i].id = ntohs(phdr->sid);
+-		tuple->encap[i].proto = skb->protocol;
+-		break;
++
++	while (i < NF_FLOW_TABLE_ENCAP_MAX) {
++		if (eth_type_vlan(proto)) {
++			struct vlan_hdr *vhdr;
++
++			vhdr = (struct vlan_hdr *)(skb->data + offset);
++			tuple->encap[i].id = ntohs(vhdr->h_vlan_TCI) & VLAN_VID_MASK;
++			tuple->encap[i].proto = proto;
++			proto = vhdr->h_vlan_encapsulated_proto;
++			offset += VLAN_HLEN;
++			i++;
++		} else if (proto == htons(ETH_P_PPP_SES)) {
++			struct pppoe_hdr *phdr;
++
++			phdr = (struct pppoe_hdr *)(skb->data + offset);
++			tuple->encap[i].id = ntohs(phdr->sid);
++			tuple->encap[i].proto = proto;
++			break;
++		} else {
++			break;
++		}
+ 	}
+ }
+ 
+@@ -277,27 +328,40 @@ static unsigned int nf_flow_xmit_xfrm(struct sk_buff *skb,
+ static bool nf_flow_skb_encap_protocol(struct sk_buff *skb, __be16 proto,
+ 				       u32 *offset)
+ {
+-	struct vlan_ethhdr *veth;
+-	__be16 inner_proto;
++	__be16 cur_proto = skb->protocol;
++	u32 cur_off = 0;
++	int i;
+ 
+-	switch (skb->protocol) {
+-	case htons(ETH_P_8021Q):
+-		if (!pskb_may_pull(skb, skb_mac_offset(skb) + sizeof(*veth)))
++	for (i = 0; i < NF_FLOW_TABLE_ENCAP_MAX; i++) {
++		if (eth_type_vlan(cur_proto)) {
++			struct vlan_hdr *vhdr;
++
++			if (!pskb_may_pull(skb, cur_off + VLAN_HLEN))
++				return false;
++
++			vhdr = (struct vlan_hdr *)(skb->data + cur_off);
++			cur_proto = vhdr->h_vlan_encapsulated_proto;
++			cur_off += VLAN_HLEN;
++			if (cur_proto == proto) {
++				*offset += cur_off;
++				return true;
++			}
++		} else if (cur_proto == htons(ETH_P_PPP_SES)) {
++			__be16 inner_proto;
++
++			if (!nf_flow_pppoe_proto_offset(skb, cur_off,
++							&inner_proto))
++				return false;
++
++			cur_off += PPPOE_SES_HLEN;
++			if (inner_proto == proto) {
++				*offset += cur_off;
++				return true;
++			}
+ 			return false;
+-
+-		veth = (struct vlan_ethhdr *)skb_mac_header(skb);
+-		if (veth->h_vlan_encapsulated_proto == proto) {
+-			*offset += VLAN_HLEN;
+-			return true;
+-		}
+-		break;
+-	case htons(ETH_P_PPP_SES):
+-		if (nf_flow_pppoe_proto(skb, &inner_proto) &&
+-		    inner_proto == proto) {
+-			*offset += PPPOE_SES_HLEN;
+-			return true;
++		} else {
++			break;
+ 		}
+-		break;
+ 	}
+ 
+ 	return false;
+@@ -316,6 +380,7 @@ static void nf_flow_encap_pop(struct sk_buff *skb,
+ 		}
+ 		switch (skb->protocol) {
+ 		case htons(ETH_P_8021Q):
++		case htons(ETH_P_8021AD):
+ 			vlan_hdr = (struct vlan_hdr *)skb->data;
+ 			__skb_pull(skb, VLAN_HLEN);
+ 			vlan_set_encap_proto(skb, vlan_hdr);
+@@ -360,6 +425,9 @@ static unsigned int nf_flow_queue_xmit(struct net *net, struct sk_buff *skb,
+ 	if (!skb)
+ 		return NF_STOLEN;
+ 
++	if (skb_cow_head(skb, LL_RESERVED_SPACE(outdev)))
++		return NF_DROP;
++
+ 	skb->dev = outdev;
+ 	dev_hard_header(skb, skb->dev, type, tuplehash->tuple.out.h_dest,
+ 			tuplehash->tuple.out.h_source, skb->len);
+@@ -448,16 +516,28 @@ nf_flow_offload_ip_hook(void *priv, struct sk_buff *skb,
+ 	__be32 nexthop;
+ 	int ret;
+ 
++	if (nf_flow_multitier_ingress_ctrl_pkt(skb, state->in))
++		return NF_ACCEPT;
++
+ 	tuplehash = nf_flow_offload_lookup(&ctx, flow_table, skb);
+ 	if (!tuplehash)
+ 		return NF_ACCEPT;
+ 
++	dir = tuplehash->tuple.dir;
++	flow = container_of(tuplehash, struct flow_offload, tuplehash[dir]);
++	if (nf_flow_multitier_should_promote(skb, state->in, flow))
++		return NF_ACCEPT;
++
+ 	ret = nf_flow_offload_forward(&ctx, flow_table, tuplehash, skb);
+ 	if (ret < 0)
+ 		return NF_DROP;
+ 	else if (ret == 0)
+ 		return NF_ACCEPT;
+ 
++	nf_flow_multitier_account_sw_pkt(skb->len);
++	nf_flow_multitier_ct_keepalive(flow_table, flow, dir, skb);
++	nf_flow_restore_mtk_qos(skb, &tuplehash->tuple);
++
+ 	if (unlikely(tuplehash->tuple.xmit_type == FLOW_OFFLOAD_XMIT_XFRM)) {
+ 		rt = (struct rtable *)tuplehash->tuple.dst_cache;
+ 		memset(skb->cb, 0, sizeof(struct inet_skb_parm));
+@@ -466,9 +546,6 @@ nf_flow_offload_ip_hook(void *priv, struct sk_buff *skb,
+ 		return nf_flow_xmit_xfrm(skb, state, &rt->dst);
+ 	}
+ 
+-	dir = tuplehash->tuple.dir;
+-	flow = container_of(tuplehash, struct flow_offload, tuplehash[dir]);
+-
+ 	switch (tuplehash->tuple.xmit_type) {
+ 	case FLOW_OFFLOAD_XMIT_NEIGH:
+ 		rt = (struct rtable *)tuplehash->tuple.dst_cache;
+@@ -748,16 +825,28 @@ nf_flow_offload_ipv6_hook(void *priv, struct sk_buff *skb,
+ 	struct rt6_info *rt;
+ 	int ret;
+ 
++	if (nf_flow_multitier_ingress_ctrl_pkt(skb, state->in))
++		return NF_ACCEPT;
++
+ 	tuplehash = nf_flow_offload_ipv6_lookup(&ctx, flow_table, skb);
+ 	if (tuplehash == NULL)
+ 		return NF_ACCEPT;
+ 
++	dir = tuplehash->tuple.dir;
++	flow = container_of(tuplehash, struct flow_offload, tuplehash[dir]);
++	if (nf_flow_multitier_should_promote(skb, state->in, flow))
++		return NF_ACCEPT;
++
+ 	ret = nf_flow_offload_ipv6_forward(&ctx, flow_table, tuplehash, skb);
+ 	if (ret < 0)
+ 		return NF_DROP;
+ 	else if (ret == 0)
+ 		return NF_ACCEPT;
+ 
++	nf_flow_multitier_account_sw_pkt(skb->len);
++	nf_flow_multitier_ct_keepalive(flow_table, flow, dir, skb);
++	nf_flow_restore_mtk_qos(skb, &tuplehash->tuple);
++
+ 	if (unlikely(tuplehash->tuple.xmit_type == FLOW_OFFLOAD_XMIT_XFRM)) {
+ 		rt = dst_rt6_info(tuplehash->tuple.dst_cache);
+ 		memset(skb->cb, 0, sizeof(struct inet6_skb_parm));
+@@ -766,9 +855,6 @@ nf_flow_offload_ipv6_hook(void *priv, struct sk_buff *skb,
+ 		return nf_flow_xmit_xfrm(skb, state, &rt->dst);
+ 	}
+ 
+-	dir = tuplehash->tuple.dir;
+-	flow = container_of(tuplehash, struct flow_offload, tuplehash[dir]);
+-
+ 	switch (tuplehash->tuple.xmit_type) {
+ 	case FLOW_OFFLOAD_XMIT_NEIGH:
+ 		rt = dst_rt6_info(tuplehash->tuple.dst_cache);
+diff --git a/net/netfilter/nf_flow_table_netlink.c b/net/netfilter/nf_flow_table_netlink.c
+--- a/net/netfilter/nf_flow_table_netlink.c
++++ b/net/netfilter/nf_flow_table_netlink.c
+@@ -84,6 +84,9 @@ static inline int ftnetlink_parse_tuple_ip(struct nlattr *attr,
+ 
+ 		tuple->src_v4.s_addr = nla_get_in_addr(tb[FTA_IP_V4_SRC]);
+ 		tuple->dst_v4.s_addr = nla_get_in_addr(tb[FTA_IP_V4_DST]);
++		break;
++	default:
++		return -EAFNOSUPPORT;
+ 	}
+ 
+ 	return err;
+@@ -97,7 +100,7 @@ static inline int ftnetlink_parse_tuple_proto(struct nlattr *attr,
+ 
+ 	err = nla_parse_nested_deprecated(tb, FTA_PROTO_MAX, attr, l4proto_nla_policy, NULL);
+ 
+-	if(err < 0)
++	if (err < 0)
+ 		return err;
+ 
+ 	if (!tb[FTA_PROTO_NUM] || !tb[FTA_PROTO_SPORT] || !tb[FTA_PROTO_DPORT])
+@@ -112,7 +115,7 @@ static inline int ftnetlink_parse_tuple_proto(struct nlattr *attr,
+ 
+ static int ftnetlink_parse_tuple(const struct nlattr * const cda[],
+ 				 struct flow_offload_tuple *tuple,
+-				 int attrtype, int l3proto)
++				 u16 *zone, int attrtype, int l3proto)
+ {
+ 	struct nlattr *tb[FTA_TUPLE_MAX+1];
+ 	int err;
+@@ -126,6 +129,8 @@ static int ftnetlink_parse_tuple(const struct nlattr * const cda[],
+ 	if (!tb[FTA_TUPLE_IP])
+ 		return -EINVAL;
+ 
++	*zone = tb[FTA_TUPLE_ZONE] ? nla_get_u16(tb[FTA_TUPLE_ZONE]) : 0;
++
+ 	/* parse IP */
+ 	tuple->l3proto = l3proto;
+ 	err = ftnetlink_parse_tuple_ip(tb[FTA_TUPLE_IP], tuple);
+@@ -150,20 +155,21 @@ static int ftnetlink_del_nf_flow(struct sk_buff *skb, const struct nfnl_info *in
+ 				 const struct nlattr * const cda[])
+ {
+ 	struct flow_offload_tuple tuple;
++	u16 zone;
+ 	int err = -1;
+ 	struct nfgenmsg *nfmsg = nlmsg_data(info->nlh);
+ 	u_int8_t u3 = nfmsg->nfgen_family;
+ 
+ 	/* parse tuple */
+-	if(!cda[FTA_TUPLE])
++	if (!cda[FTA_TUPLE])
+ 		return -EINVAL;
+ 
+-	err = ftnetlink_parse_tuple(cda, &tuple, FTA_TUPLE, u3);
++	err = ftnetlink_parse_tuple(cda, &tuple, &zone, FTA_TUPLE, u3);
+ 	if (err < 0)
+ 		return err;
+ 
+ 	/* teardown the flow */
+-	flow_offload_teardown_by_tuple(&tuple);
++	flow_offload_teardown_by_tuple(info->net, &tuple, zone);
+ 
+ 	return 0;
+ }
+@@ -177,8 +183,7 @@ static int ftnetlink_add_nf_flow(struct sk_buff *skb, const struct nfnl_info *in
+ static int ftnetlink_flush_table(struct sk_buff *skb, const struct nfnl_info *info,
+ 				 const struct nlattr * const cda[])
+ {
+-	/* NULL device tears down every flow in all flow tables. */
+-	nf_flow_table_cleanup(NULL);
++	nf_flow_table_cleanup_net(info->net);
+ 
+ 	return 0;
+ }
+diff --git a/net/netfilter/nf_flow_table_offload.c b/net/netfilter/nf_flow_table_offload.c
+--- a/net/netfilter/nf_flow_table_offload.c
++++ b/net/netfilter/nf_flow_table_offload.c
+@@ -978,20 +978,40 @@ static int flow_offload_rule_add(struct flow_offload_work *offload,
+ static void flow_offload_work_add(struct flow_offload_work *offload)
+ {
+ 	struct nf_flow_rule *flow_rule[FLOW_OFFLOAD_DIR_MAX];
++	struct flow_offload *flow = offload->flow;
+ 	int err;
+ 
++	if (READ_ONCE(flow->hw_fail_cnt) &&
++	    time_before(jiffies, READ_ONCE(flow->hw_retry_ts))) {
++		nf_flow_multitier_inc_hw_fail_backoff();
++		return;
++	}
++
++	if (nf_flow_multitier_ppe_over_watermark()) {
++		nf_flow_multitier_inc_watermark_defer();
++		return;
++	}
++
+ 	err = nf_flow_offload_alloc(offload, flow_rule);
+ 	if (err < 0)
+-		return;
++		goto err_backoff;
+ 
+ 	err = flow_offload_rule_add(offload, flow_rule);
+-	if (err < 0)
+-		goto out;
++	nf_flow_offload_destroy(flow_rule);
++	if (err < 0) {
++		if (err == -ENOENT &&
++		    test_bit(IPS_HW_OFFLOAD_BIT, &flow->ct->status))
++			return;
++		goto err_backoff;
++	}
+ 
+-	set_bit(IPS_HW_OFFLOAD_BIT, &offload->flow->ct->status);
++	WRITE_ONCE(flow->hw_fail_cnt, 0);
++	WRITE_ONCE(flow->hw_retry_ts, 0);
++	set_bit(IPS_HW_OFFLOAD_BIT, &flow->ct->status);
++	return;
+ 
+-out:
+-	nf_flow_offload_destroy(flow_rule);
++err_backoff:
++	nf_flow_multitier_note_hw_fail(flow, false);
+ }
+ 
+ static void flow_offload_work_del(struct flow_offload_work *offload)
+@@ -1113,6 +1133,17 @@ void nf_flow_offload_add(struct nf_flowtable *flowtable,
+ {
+ 	struct flow_offload_work *offload;
+ 
++	if (READ_ONCE(flow->hw_fail_cnt) &&
++	    time_before(jiffies, READ_ONCE(flow->hw_retry_ts))) {
++		nf_flow_multitier_inc_hw_fail_backoff();
++		return;
++	}
++
++	if (nf_flow_multitier_ppe_over_watermark()) {
++		nf_flow_multitier_inc_watermark_defer();
++		return;
++	}
++
+ 	offload = nf_flow_offload_work_alloc(flowtable, flow, FLOW_CLS_REPLACE);
+ 	if (!offload)
+ 		return;
+diff --git a/net/netfilter/nft_flow_offload.c b/net/netfilter/nft_flow_offload.c
+--- a/net/netfilter/nft_flow_offload.c
++++ b/net/netfilter/nft_flow_offload.c
+@@ -9,11 +9,16 @@
+ #include <linux/netfilter/nf_conntrack_common.h>
+ #include <linux/netfilter/nf_tables.h>
+ #include <net/ip.h> /* for ipv4 options. */
++#include <net/route.h>
++#if IS_ENABLED(CONFIG_IPV6)
++#include <net/ip6_route.h>
++#endif
+ #include <net/netfilter/nf_tables.h>
+ #include <net/netfilter/nf_tables_core.h>
+ #include <net/netfilter/nf_conntrack_qos.h>
+ #include <net/netfilter/nf_conntrack_core.h>
+ #include <net/netfilter/nf_conntrack_extend.h>
++#include <net/netfilter/nf_conntrack_helper.h>
+ #include <net/netfilter/nf_flow_table.h>
+ #include "../bridge/br_private.h"
+ 
+@@ -376,8 +381,20 @@ static int nft_flow_route_routing(const struct nft_pktinfo *pkt,
+ 
+ 	if (route->tuple[dir].xmit_type	== FLOW_OFFLOAD_XMIT_NEIGH &&
+ 	    route->tuple[!dir].xmit_type == FLOW_OFFLOAD_XMIT_NEIGH) {
+-		if (nft_dev_forward_path(pkt, route, ct, dir, ft) ||
+-		    nft_dev_forward_path(pkt, route, ct, !dir, ft)) {
++		int err_dir, err_other;
++
++		/* Evaluate both directions without short-circuiting so one side
++		 * (e.g. pppoe-wan -> eth1) still resolves even when the other
++		 * side (e.g. br-lan -> eth2) falls back to its upper device.
++		 */
++		err_dir = nft_dev_forward_path(pkt, route, ct, dir, ft);
++		err_other = nft_dev_forward_path(pkt, route, ct, !dir, ft);
++		if (((err_dir || err_other) &&
++		     nf_flowtable_hw_offload(&ft->data)) ||
++		    (err_dir &&
++		     !nft_flowtable_find_dev(route->tuple[dir].dst->dev, ft)) ||
++		    (err_other &&
++		     !nft_flowtable_find_dev(route->tuple[!dir].dst->dev, ft))) {
+ 			dst_release(route->tuple[dir].dst);
+ 			dst_release(route->tuple[!dir].dst);
+ 			return -ENOENT;
+@@ -387,44 +404,6 @@ static int nft_flow_route_routing(const struct nft_pktinfo *pkt,
+ 	return 0;
+ }
+ 
+-static int
+-nft_flow_route_dir(const struct nft_pktinfo *pkt,
+-		   const struct nf_conn *ct,
+-		   struct nf_flow_route *route,
+-		   enum ip_conntrack_dir dir,
+-		   int ifindex)
+-{
+-	struct dst_entry *other_dst = NULL;
+-	struct flowi fl;
+-
+-	memset(&fl, 0, sizeof(fl));
+-	switch (nft_pf(pkt)) {
+-	case NFPROTO_IPV4:
+-		fl.u.ip4.daddr = ct->tuplehash[!dir].tuple.src.u3.ip;
+-		fl.u.ip4.flowi4_oif = ifindex;
+-		fl.u.ip4.flowi4_tos = RT_TOS(ip_hdr(pkt->skb)->tos);
+-		fl.u.ip4.flowi4_mark = pkt->skb->mark;
+-		fl.u.ip4.flowi4_flags = FLOWI_FLAG_ANYSRC;
+-		break;
+-	case NFPROTO_IPV6:
+-		fl.u.ip6.saddr = ct->tuplehash[!dir].tuple.dst.u3.in6;
+-		fl.u.ip6.daddr = ct->tuplehash[!dir].tuple.src.u3.in6;
+-		fl.u.ip6.flowi6_oif = ifindex;
+-		fl.u.ip6.flowlabel = ip6_flowinfo(ipv6_hdr(pkt->skb));
+-		fl.u.ip6.flowi6_mark = pkt->skb->mark;
+-		fl.u.ip6.flowi6_flags = FLOWI_FLAG_ANYSRC;
+-		break;
+-	}
+-
+-	nf_route(nft_net(pkt), &other_dst, &fl, false, nft_pf(pkt));
+-	if (!other_dst)
+-		return -ENOENT;
+-
+-	nft_default_forward_path(route, other_dst, dir);
+-
+-	return 0;
+-}
+-
+ static int
+ nft_flow_route_bridging(const struct nft_pktinfo *pkt,
+ 			const struct nf_conn *ct,
+@@ -432,34 +411,66 @@ nft_flow_route_bridging(const struct nft_pktinfo *pkt,
+ 			enum ip_conntrack_dir dir,
+ 			struct nft_flowtable *ft)
+ {
+-	int ret;
++	struct dst_entry *dsts[IP_CT_DIR_MAX] = {};
++	struct net_bridge_port *port;
++	struct net_device *br_dev;
++	int i;
++
++	/* Allocate minimal dsts anchored to the bridge master device to
++	 * supply xmit_type and MTU for bridge forwarding.
++	 */
++	rcu_read_lock();
++	port = br_port_get_rcu(pkt->skb->dev);
++	if (!port || !port->br) {
++		rcu_read_unlock();
++		return -ENOENT;
++	}
++	br_dev = port->br->dev;
++
++	for (i = 0; i < IP_CT_DIR_MAX; i++) {
++		switch (nft_pf(pkt)) {
++		case NFPROTO_IPV4: {
++			struct rtable *rt;
++
++			rt = rt_dst_alloc(br_dev, 0, RTN_UNICAST, true);
++			if (rt)
++				dsts[i] = &rt->dst;
++			break;
++		}
++#if IS_ENABLED(CONFIG_IPV6)
++		case NFPROTO_IPV6: {
++			struct rt6_info *rt;
++
++			rt = ip6_dst_alloc(nft_net(pkt), br_dev, 0);
++			if (rt)
++				dsts[i] = &rt->dst;
++			break;
++		}
++#endif
++		}
++	}
++	rcu_read_unlock();
+ 
+-	ret = nft_flow_route_dir(pkt, ct, route, dir,
+-				 nft_out(pkt)->ifindex);
+-	if (ret)
+-		return ret;
++	if (!dsts[dir] || !dsts[!dir]) {
++		dst_release(dsts[dir]);
++		dst_release(dsts[!dir]);
++		return -ENOENT;
++	}
+ 
+-	ret = nft_flow_route_dir(pkt, ct, route, !dir,
+-				 nft_in(pkt)->ifindex);
+-	if (ret)
+-		goto err_route_dir1;
++	nft_default_forward_path(route, dsts[dir], dir);
++	nft_default_forward_path(route, dsts[!dir], !dir);
+ 
+ 	if (route->tuple[dir].xmit_type == FLOW_OFFLOAD_XMIT_NEIGH &&
+ 	    route->tuple[!dir].xmit_type == FLOW_OFFLOAD_XMIT_NEIGH) {
+ 		if (nft_dev_forward_path(pkt, route, ct, dir, ft) ||
+ 		    nft_dev_forward_path(pkt, route, ct, !dir, ft)) {
+-			ret = -ENOENT;
+-			goto err_route_dir2;
++			dst_release(route->tuple[dir].dst);
++			dst_release(route->tuple[!dir].dst);
++			return -ENOENT;
+ 		}
+ 	}
+ 
+ 	return 0;
+-
+-err_route_dir2:
+-	dst_release(route->tuple[!dir].dst);
+-err_route_dir1:
+-	dst_release(route->tuple[dir].dst);
+-	return ret;
+ }
+ 
+ static bool nft_flow_offload_skip(struct sk_buff *skb, int family)
+@@ -543,8 +554,16 @@ static void nft_flow_offload_eval(const struct nft_expr *expr,
+ 		goto out;
+ 	}
+ 
+-	if (nf_ct_ext_exist(ct, NF_CT_EXT_HELPER) ||
+-	    ct->status & (IPS_SEQ_ADJUST | IPS_NAT_CLASH))
++	if (nf_ct_ext_exist(ct, NF_CT_EXT_HELPER)) {
++		const struct nf_conn_help *help = nfct_help(ct);
++		const struct nf_conntrack_helper *helper;
++
++		helper = help ? rcu_dereference(help->helper) : NULL;
++		if (!helper || !(helper->flags & NF_CT_HELPER_F_OFFLOADABLE))
++			goto out;
++	}
++
++	if (ct->status & (IPS_SEQ_ADJUST | IPS_NAT_CLASH))
+ 		goto out;
+ 
+ 	if (!nf_ct_is_confirmed(ct))
+@@ -574,6 +593,9 @@ static void nft_flow_offload_eval(const struct nft_expr *expr,
+ 			goto out;
+ 	}
+ 
++	if (nf_flow_multitier_defer_sw_admit(pkt->skb, ct))
++		goto out;
++
+ 	if (test_and_set_bit(IPS_OFFLOAD_BIT, &ct->status))
+ 		goto out;
+ 
+@@ -594,6 +616,7 @@ static void nft_flow_offload_eval(const struct nft_expr *expr,
+ 		flow_offload_ct_tcp(ct);
+ 
+ 	nft_flow_offload_dscp_init(flow, ct, dir);
++	flow_offload_mtk_qos_init(flow, dir, pkt->skb);
+ 
+ 	__set_bit(NF_FLOW_HW_BIDIRECTIONAL, &flow->flags);
+ 	ret = flow_offload_add(flowtable, flow);
+diff --git a/net/netfilter/xt_FLOWOFFLOAD.c b/net/netfilter/xt_FLOWOFFLOAD.c
+--- a/net/netfilter/xt_FLOWOFFLOAD.c
++++ b/net/netfilter/xt_FLOWOFFLOAD.c
+@@ -11,6 +11,10 @@
+ #include <linux/netfilter/xt_FLOWOFFLOAD.h>
+ #include <linux/if_vlan.h>
+ #include <net/ip.h>
++#include <net/route.h>
++#if IS_ENABLED(CONFIG_IPV6)
++#include <net/ip6_route.h>
++#endif
+ #include <net/netfilter/nf_conntrack.h>
+ #include <net/netfilter/nf_conntrack_qos.h>
+ #include <net/netfilter/nf_conntrack_extend.h>
+@@ -48,6 +52,7 @@ struct nf_forward_info {
+ };
+ 
+ static DEFINE_SPINLOCK(hooks_lock);
++static DEFINE_MUTEX(hooks_mutex);
+ 
+ struct xt_flowoffload_table flowtable[2];
+ 
+@@ -156,8 +161,10 @@ static void
+ xt_flowoffload_register_hooks(struct xt_flowoffload_table *table)
+ {
+ 	struct xt_flowoffload_hook *hook;
++	int err;
+ 
+ restart:
++	spin_lock_bh(&hooks_lock);
+ 	hlist_for_each_entry(hook, &table->hooks, list) {
+ 		if (hook->registered)
+ 			continue;
+@@ -165,14 +172,20 @@ restart:
+ 		hook->registered = true;
+ 		hook->net = dev_net(hook->ops.dev);
+ 		spin_unlock_bh(&hooks_lock);
+-		nf_register_net_hook(hook->net, &hook->ops);
++		err = nf_register_net_hook(hook->net, &hook->ops);
++		if (err) {
++			spin_lock_bh(&hooks_lock);
++			hlist_del(&hook->list);
++			spin_unlock_bh(&hooks_lock);
++			kfree(hook);
++			goto restart;
++		}
+ 		if (table->ft.flags & NF_FLOWTABLE_HW_OFFLOAD)
+ 			table->ft.type->setup(&table->ft, hook->ops.dev,
+ 					      FLOW_BLOCK_BIND);
+-		spin_lock_bh(&hooks_lock);
+ 		goto restart;
+ 	}
+-
++	spin_unlock_bh(&hooks_lock);
+ }
+ 
+ static bool
+@@ -234,19 +247,27 @@ xt_flowoffload_hook_work(struct work_struct *work)
+ 
+ 	table = container_of(work, struct xt_flowoffload_table, work.work);
+ 
+-	spin_lock_bh(&hooks_lock);
++	mutex_lock(&hooks_mutex);
+ 	xt_flowoffload_register_hooks(table);
++	spin_lock_bh(&hooks_lock);
+ 	hlist_for_each_entry(hook, &table->hooks, list)
+ 		hook->used = false;
+ 	spin_unlock_bh(&hooks_lock);
+ 
+ 	err = nf_flow_table_iterate(&table->ft, xt_flowoffload_check_hook,
+ 				    NULL);
+-	if (err && err != -EAGAIN)
++	if (err && err != -EAGAIN) {
++		mutex_unlock(&hooks_mutex);
+ 		goto out;
++	}
+ 
+-	if (!xt_flowoffload_cleanup_hooks(table))
+-		return;
++	if (xt_flowoffload_cleanup_hooks(table)) {
++		mutex_unlock(&hooks_mutex);
++		goto out;
++	}
++
++	mutex_unlock(&hooks_mutex);
++	return;
+ 
+ out:
+ 	queue_delayed_work(system_power_efficient_wq, &table->work, HZ);
+@@ -577,72 +598,71 @@ xt_flowoffload_route_routing(struct sk_buff *skb, const struct nf_conn *ct,
+ }
+ 
+ static int
+-xt_flowoffload_route_dir(struct sk_buff *skb, struct nf_flow_route *route,
+-			 const struct nf_conn *ct, enum ip_conntrack_dir dir,
+-			 const struct xt_action_param *par, int ifindex,
+-			 struct net_device **devs)
++xt_flowoffload_route_bridging(struct sk_buff *skb, const struct nf_conn *ct,
++			      const struct xt_action_param *par,
++			      struct nf_flow_route *route, enum ip_conntrack_dir dir,
++			      struct net_device **devs)
+ {
+-	struct dst_entry *dst = NULL;
+-	struct flowi fl;
+-
+-	memset(&fl, 0, sizeof(fl));
+-	switch (xt_family(par)) {
+-	case NFPROTO_IPV4:
+-		fl.u.ip4.daddr = ct->tuplehash[!dir].tuple.src.u3.ip;
+-		fl.u.ip4.flowi4_oif = ifindex;
+-		break;
+-	case NFPROTO_IPV6:
+-		fl.u.ip6.saddr = ct->tuplehash[!dir].tuple.dst.u3.in6;
+-		fl.u.ip6.daddr = ct->tuplehash[!dir].tuple.src.u3.in6;
+-		fl.u.ip6.flowi6_oif = ifindex;
+-		break;
+-	}
++	struct dst_entry *dsts[IP_CT_DIR_MAX] = {};
++	struct net_bridge_port *port;
++	struct net_device *br_dev;
++	int i;
+ 
+-	nf_route(xt_net(par), &dst, &fl, false, xt_family(par));
+-	if (!dst)
++	/* Allocate minimal dsts anchored to the bridge master device to
++	 * supply xmit_type and MTU for bridge forwarding.
++	 */
++	rcu_read_lock();
++	port = br_port_get_rcu(skb->dev);
++	if (!port || !port->br) {
++		rcu_read_unlock();
+ 		return -ENOENT;
++	}
++	br_dev = port->br->dev;
+ 
+-	nf_default_forward_path(route, dst, dir, devs);
++	for (i = 0; i < IP_CT_DIR_MAX; i++) {
++		switch (xt_family(par)) {
++		case NFPROTO_IPV4: {
++			struct rtable *rt;
+ 
+-	return 0;
+-}
++			rt = rt_dst_alloc(br_dev, 0, RTN_UNICAST, true);
++			if (rt)
++				dsts[i] = &rt->dst;
++			break;
++		}
++#if IS_ENABLED(CONFIG_IPV6)
++		case NFPROTO_IPV6: {
++			struct rt6_info *rt;
+ 
+-static int
+-xt_flowoffload_route_bridging(struct sk_buff *skb, const struct nf_conn *ct,
+-			      const struct xt_action_param *par,
+-			      struct nf_flow_route *route, enum ip_conntrack_dir dir,
+-			      struct net_device **devs)
+-{
+-	int ret;
++			rt = ip6_dst_alloc(xt_net(par), br_dev, 0);
++			if (rt)
++				dsts[i] = &rt->dst;
++			break;
++		}
++#endif
++		}
++	}
++	rcu_read_unlock();
+ 
+-	ret = xt_flowoffload_route_dir(skb, route, ct, dir, par,
+-				       devs[dir]->ifindex,
+-				       devs);
+-	if (ret)
+-		return ret;
++	if (!dsts[dir] || !dsts[!dir]) {
++		dst_release(dsts[dir]);
++		dst_release(dsts[!dir]);
++		return -ENOENT;
++	}
+ 
+-	ret = xt_flowoffload_route_dir(skb, route, ct, !dir, par,
+-				       devs[!dir]->ifindex,
+-				       devs);
+-	if (ret)
+-		goto err_route_dir1;
++	nf_default_forward_path(route, dsts[dir], dir, devs);
++	nf_default_forward_path(route, dsts[!dir], !dir, devs);
+ 
+ 	if (route->tuple[dir].xmit_type == FLOW_OFFLOAD_XMIT_NEIGH &&
+ 	    route->tuple[!dir].xmit_type == FLOW_OFFLOAD_XMIT_NEIGH) {
+ 		if (nf_dev_forward_path(skb, route, ct, dir, devs) ||
+ 		    nf_dev_forward_path(skb, route, ct, !dir, devs)) {
+-			ret = -ENOENT;
+-			goto err_route_dir2;
++			dst_release(route->tuple[dir].dst);
++			dst_release(route->tuple[!dir].dst);
++			return -ENOENT;
+ 		}
+ 	}
+ 
+ 	return 0;
+-
+-err_route_dir2:
+-	dst_release(route->tuple[!dir].dst);
+-err_route_dir1:
+-	dst_release(route->tuple[dir].dst);
+-	return ret;
+ }
+ 
+ static unsigned int
+@@ -742,6 +762,7 @@ flowoffload_tg(struct sk_buff *skb, const struct xt_action_param *par)
+ 	flow_offload_route_init(flow, &route);
+ 
+ 	xt_flowoffload_dscp_init(flow, ct, dir);
++	flow_offload_mtk_qos_init(flow, dir, skb);
+ 
+ 	if (tcph) {
+ 		ct->proto.tcp.seen[0].flags |= IP_CT_TCP_FLAG_BE_LIBERAL;
+@@ -807,6 +828,7 @@ static int flow_offload_netdev_event(struct notifier_block *this,
+ 	if (event != NETDEV_UNREGISTER)
+ 		return NOTIFY_DONE;
+ 
++	mutex_lock(&hooks_mutex);
+ 	spin_lock_bh(&hooks_lock);
+ 	hook0 = flow_offload_lookup_hook(&flowtable[0], dev);
+ 	if (hook0)
+@@ -818,14 +840,22 @@ static int flow_offload_netdev_event(struct notifier_block *this,
+ 	spin_unlock_bh(&hooks_lock);
+ 
+ 	if (hook0) {
+-		nf_unregister_net_hook(hook0->net, &hook0->ops);
++		if (hook0->registered)
++			nf_unregister_net_hook(hook0->net, &hook0->ops);
+ 		kfree(hook0);
+ 	}
+ 
+ 	if (hook1) {
+-		nf_unregister_net_hook(hook1->net, &hook1->ops);
++		if (hook1->registered) {
++			if (flowtable[1].ft.flags & NF_FLOWTABLE_HW_OFFLOAD)
++				flowtable[1].ft.type->setup(&flowtable[1].ft,
++							    hook1->ops.dev,
++							    FLOW_BLOCK_UNBIND);
++			nf_unregister_net_hook(hook1->net, &hook1->ops);
++		}
+ 		kfree(hook1);
+ 	}
++	mutex_unlock(&hooks_mutex);
+ 
+ 	nf_flow_table_cleanup(dev);
+ 
+@@ -882,11 +912,13 @@ static int __init xt_flowoffload_tg_init(void)
+ {
+ 	int ret;
+ 
+-	register_netdevice_notifier(&flow_offload_netdev_notifier);
++	ret = register_netdevice_notifier(&flow_offload_netdev_notifier);
++	if (ret)
++		return ret;
+ 
+ 	ret = init_flowtable(&flowtable[0]);
+ 	if (ret)
+-		return ret;
++		goto err_unreg_notifier;
+ 
+ 	ret = init_flowtable(&flowtable[1]);
+ 	if (ret)
+@@ -904,15 +936,34 @@ cleanup2:
+ 	nf_flow_table_free(&flowtable[1].ft);
+ cleanup:
+ 	nf_flow_table_free(&flowtable[0].ft);
++err_unreg_notifier:
++	unregister_netdevice_notifier(&flow_offload_netdev_notifier);
+ 	return ret;
+ }
+ 
+ static void __exit xt_flowoffload_tg_exit(void)
+ {
++	struct xt_flowoffload_hook *hook;
++	struct hlist_node *tmp;
++	int i;
++
+ 	xt_unregister_target(&offload_tg_reg);
+ 	unregister_netdevice_notifier(&flow_offload_netdev_notifier);
+-	nf_flow_table_free(&flowtable[0].ft);
+-	nf_flow_table_free(&flowtable[1].ft);
++	for (i = 0; i < ARRAY_SIZE(flowtable); i++) {
++		cancel_delayed_work_sync(&flowtable[i].work);
++		hlist_for_each_entry_safe(hook, tmp, &flowtable[i].hooks, list) {
++			hlist_del(&hook->list);
++			if (hook->registered) {
++				if (flowtable[i].ft.flags & NF_FLOWTABLE_HW_OFFLOAD)
++					flowtable[i].ft.type->setup(&flowtable[i].ft,
++								    hook->ops.dev,
++								    FLOW_BLOCK_UNBIND);
++				nf_unregister_net_hook(hook->net, &hook->ops);
++			}
++			kfree(hook);
++		}
++		nf_flow_table_free(&flowtable[i].ft);
++	}
+ }
+ 
+ MODULE_LICENSE("GPL");

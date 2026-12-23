@@ -1,0 +1,36 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 16:00:00 +0800
+Subject: [PATCH] csstidy: umap at bounds
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/csstidy/umap.hpp
++++ b/csstidy/umap.hpp
+@@ -17,10 +17,12 @@
+  *   along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+ 
++#include <cstddef>
+ #include <cstdlib>
+ #include <iostream>
+ #include <string>
+ #include <vector>
++#include <stdexcept>
+ #include <map>
+ #include <algorithm>
+ #include <iterator>
+@@ -118,10 +120,10 @@
+ 
+ 		valT& at(int index)
+ 		{
+-			if(index < size() && index >= 0)
+-			{
+-				return sortv[index]->second;
+-			}
++			if (index < 0 || static_cast<std::size_t>(index) >= sortv.size())
++				throw std::out_of_range("umap::at");
++
++			return sortv[static_cast<std::size_t>(index)]->second;
+ 		}
+ 
+ 		// Iterator

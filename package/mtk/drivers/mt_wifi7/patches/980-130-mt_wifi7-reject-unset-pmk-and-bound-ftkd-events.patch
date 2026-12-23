@@ -1,0 +1,59 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 16:30:00 +0800
+Subject: [PATCH] mt_wifi7: reject unset personal PMK and bound FT-KDP events
+
+Reject personal-network 4-way Msg2 PTK derivation when the configured PMK
+is all zeros (covering WPA1-PSK, WPA2-PSK, WPA2-PSK-SHA256, FT-PSK, and
+SAE including FT-SAE-EXT with SHA-384 PMK length), and validate ApIdx,
+EventLen, and signal buffer bounds in FT_KDP_EventInform() before
+serializing FT-KDP events.
+
+Co-authored-by: padavanonly <padavanonly@github.com>
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+diff --git a/mt_wifi/common/security/cmm_wpa.c b/mt_wifi/common/security/cmm_wpa.c
+--- a/mt_wifi/common/security/cmm_wpa.c
++++ b/mt_wifi/common/security/cmm_wpa.c
+@@ -6565,6 +6565,24 @@ VOID PeerPairMsg2Action(
+ 	}
+ #endif /* OCE_FILS_SUPPORT */
+ 
++	/* Never derive a personal-network PTK from an empty PMK slot. */
++	if (IS_AKM_WPA1PSK(pSecConfig->AKMMap) ||
++	    IS_AKM_WPA2PSK(pSecConfig->AKMMap) ||
++	    IS_AKM_WPA2PSK_SHA256(pSecConfig->AKMMap) ||
++	    IS_AKM_FT_WPA2PSK(pSecConfig->AKMMap) ||
++	    IS_AKM_SAE(pSecConfig->AKMMap)) {
++		UINT n;
++		UINT pmk_len = (IS_AKM_SHA384(pSecConfig->AKMMap) ||
++				pSecConfig->key_deri_alg == SEC_KEY_DERI_SHA384) ?
++				LEN_PMK_SHA384 : LEN_PMK;
++		UCHAR present = 0;
++
++		for (n = 0; n < pmk_len; n++)
++			present |= pSecConfig->PMK[n];
++		if (!present)
++			return;
++	}
++
+ 	/* Store SNonce*/
+ 	NdisMoveMemory(pHandshake4Way->SNonce, pReceiveEapol->KeyDesc.KeyNonce, LEN_KEY_DESC_NONCE);
+ 
+diff --git a/mt_wifi/feature/ft/ap_ftkd.c b/mt_wifi/feature/ft/ap_ftkd.c
+--- a/mt_wifi/feature/ft/ap_ftkd.c
++++ b/mt_wifi/feature/ft/ap_ftkd.c
+@@ -298,6 +298,14 @@ VOID TYPE_FUNC FT_KDP_EventInform(
+ 		return;
+ 	}
+ 
++	if (ApIdx >= MAX_MBSSID_NUM(pAd) || (EventLen && !pEvent) ||
++	    sizeof(EvtHdr) + EventLen > sizeof(pFtKdp->Content))
++		return;
++#ifdef FT_KDP_FUNC_SOCK_COMM
++	if (RT_SIGNAL_STRUC_HDR_SIZE + sizeof(EvtHdr) + EventLen + 2 > sizeof(RT_SIGNAL_STRUC))
++		return;
++#endif
++
+ #ifndef FT_KDP_FUNC_SOCK_COMM
+ 	if (CHECK_PID_LEGALITY(pObj->IappPid)) {
+ 		/* valid, can do next step */

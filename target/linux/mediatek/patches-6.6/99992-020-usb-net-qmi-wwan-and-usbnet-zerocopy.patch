@@ -1,0 +1,627 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 16:00:00 +0800
+Subject: [PATCH] net: usb: add qmi_wwan compositions, qmimux fixes, and usbnet SG/RX tuning
+
+Consolidate QMI WWAN device compositions, qmimux headroom/MAC/tstats fixes,
+RX page-fragment zerocopy, DMA SG frag-list building, and queue tuning.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+diff --git a/drivers/net/usb/qmi_wwan.c b/drivers/net/usb/qmi_wwan.c
+--- a/drivers/net/usb/qmi_wwan.c
++++ b/drivers/net/usb/qmi_wwan.c
+@@ -22,6 +22,11 @@
+ #include <linux/usb/cdc-wdm.h>
+ #include <linux/u64_stats_sync.h>
+ 
++static uint __read_mostly rx_frag_thresh = 512;
++module_param(rx_frag_thresh, uint, 0644);
++MODULE_PARM_DESC(rx_frag_thresh,
++		 "Minimum packet length for QMAP RX page-frag header split (default 512; min 144, 0=off)");
++
+ /* This driver supports wwan (3G/LTE/?) devices using a vendor
+  * specific management protocol called Qualcomm MSM Interface (QMI) -
+  * in addition to the more common AT commands over serial interface
+@@ -102,6 +107,12 @@ static netdev_tx_t qmimux_start_xmit(struct sk_buff *skb, struct net_device *dev
+ 	struct qmimux_hdr *hdr;
+ 	netdev_tx_t ret;
+ 
++	if (skb_cow_head(skb, sizeof(struct qmimux_hdr))) {
++		dev_kfree_skb_any(skb);
++		dev->stats.tx_dropped++;
++		return NETDEV_TX_OK;
++	}
++
+ 	hdr = skb_push(skb, sizeof(struct qmimux_hdr));
+ 	hdr->pad = 0;
+ 	hdr->mux_id = priv->mux_id;
+@@ -133,7 +144,9 @@ static void qmimux_setup(struct net_device *dev)
+ 	dev->flags           = IFF_POINTOPOINT | IFF_NOARP | IFF_MULTICAST;
+ 	dev->netdev_ops      = &qmimux_netdev_ops;
+ 	dev->mtu             = 1500;
++	dev->needed_headroom = sizeof(struct qmimux_hdr) + ETH_HLEN + 16;
+ 	dev->needs_free_netdev = true;
++	dev->pcpu_stat_type = NETDEV_PCPU_STAT_TSTATS;
+ }
+ 
+ static struct net_device *qmimux_find_dev(struct usbnet *dev, u8 mux_id)
+@@ -164,10 +177,16 @@ static int qmimux_rx_fixup(struct usbnet *dev, struct sk_buff *skb)
+ 	unsigned int len, offset = 0, pad_len, pkt_len;
+ 	struct qmimux_hdr *hdr;
+ 	struct net_device *net;
++	struct net_device *last_net = NULL;
+ 	struct sk_buff *skbn;
+ 	u8 qmimux_hdr_sz = sizeof(*hdr);
++	u8 last_mux_id = 0;
+ 
+ 	while (offset + qmimux_hdr_sz < skb->len) {
++		const u8 *pkt_ptr;
++		__be16 proto;
++		unsigned int headroom;
++
+ 		hdr = (struct qmimux_hdr *)(skb->data + offset);
+ 		len = be16_to_cpu(hdr->pkt_len);
+ 
+@@ -185,28 +204,63 @@ static int qmimux_rx_fixup(struct usbnet *dev, struct sk_buff *skb)
+ 			goto skip;
+ 		pkt_len = len - pad_len;
+ 
+-		net = qmimux_find_dev(dev, hdr->mux_id);
+-		if (!net)
+-			goto skip;
+-		skbn = netdev_alloc_skb(net, pkt_len + LL_MAX_HEADER);
+-		if (!skbn)
+-			return 0;
++		if (likely(last_net && hdr->mux_id == last_mux_id)) {
++			net = last_net;
++		} else {
++			net = qmimux_find_dev(dev, hdr->mux_id);
++			if (!net)
++				goto skip;
++			last_mux_id = hdr->mux_id;
++			last_net = net;
++		}
+ 
+-		switch (skb->data[offset + qmimux_hdr_sz] & 0xf0) {
++		pkt_ptr = skb->data + offset + qmimux_hdr_sz;
++		switch (*pkt_ptr & 0xf0) {
+ 		case 0x40:
+-			skbn->protocol = htons(ETH_P_IP);
++			proto = htons(ETH_P_IP);
+ 			break;
+ 		case 0x60:
+-			skbn->protocol = htons(ETH_P_IPV6);
++			proto = htons(ETH_P_IPV6);
+ 			break;
+ 		default:
+ 			/* not ip - do not know what to do */
+-			kfree_skb(skbn);
+ 			goto skip;
+ 		}
+ 
+-		skb_reserve(skbn, LL_MAX_HEADER);
+-		skb_put_data(skbn, skb->data + offset + qmimux_hdr_sz, pkt_len);
++		headroom = max_t(unsigned int, LL_MAX_HEADER, 48U);
++		{
++			unsigned int thresh = READ_ONCE(rx_frag_thresh);
++
++			if (skb->head_frag && !skb_is_nonlinear(skb) &&
++			    thresh >= 144 && pkt_len > thresh) {
++			struct page *head_page = virt_to_head_page(skb->head);
++			unsigned int frag_len = pkt_len - 128;
++
++			skbn = __netdev_alloc_skb(net, headroom + 128, GFP_ATOMIC);
++			if (!skbn)
++				return 0;
++			skb_reserve(skbn, headroom);
++			skb_put_data(skbn, pkt_ptr, 128);
++			page_ref_inc(head_page);
++			skb_add_rx_frag(skbn, 0, head_page,
++					(const u8 *)(pkt_ptr + 128) -
++					(const u8 *)page_address(head_page),
++					frag_len, SKB_DATA_ALIGN(frag_len));
++			} else {
++				skbn = netdev_alloc_skb(net, pkt_len + headroom);
++				if (!skbn)
++					return 0;
++				skb_reserve(skbn, headroom);
++				skb_put_data(skbn, pkt_ptr, pkt_len);
++			}
++		}
++
++		/* Raw IP packets don't have a MAC header, but other subsystems
++		 * (like xfrm) may still access MAC header offsets, so they must
++		 * be initialized.
++		 */
++		skb_reset_mac_header(skbn);
++		skbn->protocol = proto;
+ 		if (netif_rx(skbn) != NET_RX_SUCCESS) {
+ 			net->stats.rx_errors++;
+ 			return 0;
+@@ -257,12 +311,8 @@ static int qmimux_register_device(struct net_device *real_dev, u8 mux_id)
+ 	priv = netdev_priv(new_dev);
+ 	priv->mux_id = mux_id;
+ 	priv->real_dev = real_dev;
+-
+-	new_dev->tstats = netdev_alloc_pcpu_stats(struct pcpu_sw_netstats);
+-	if (!new_dev->tstats) {
+-		err = -ENOBUFS;
+-		goto out_free_newdev;
+-	}
++	new_dev->hw_features |= (real_dev->hw_features & NETIF_F_SG);
++	new_dev->features |= (real_dev->features & NETIF_F_SG);
+ 
+ 	new_dev->sysfs_groups[0] = &qmi_wwan_sysfs_qmimux_attr_group;
+ 
+@@ -284,6 +334,7 @@ static int qmimux_register_device(struct net_device *real_dev, u8 mux_id)
+ out_unregister_netdev:
+ 	unregister_netdevice(new_dev);
+ 	dev_put(real_dev);
++	return err;
+ 
+ out_free_newdev:
+ 	free_netdev(new_dev);
+@@ -296,7 +347,6 @@ static void qmimux_unregister_device(struct net_device *dev,
+ 	struct qmimux_priv *priv = netdev_priv(dev);
+ 	struct net_device *real_dev = priv->real_dev;
+ 
+-	free_percpu(dev->tstats);
+ 	netdev_upper_dev_unlink(real_dev, dev);
+ 	unregister_netdevice_queue(dev, head);
+ 
+@@ -407,6 +457,27 @@ static ssize_t add_mux_show(struct device *d, struct device_attribute *attr, cha
+ 	return count;
+ }
+ 
++static void qmi_wwan_update_rx_urb_size(struct usbnet *dev)
++{
++	struct qmi_wwan_state *info = (void *)&dev->data;
++	size_t old_rx_urb_size = dev->rx_urb_size;
++
++	if (info->flags & (QMI_WWAN_FLAG_MUX | QMI_WWAN_FLAG_PASS_THROUGH))
++		dev->rx_urb_size = 31 * 1024;
++	else
++		dev->rx_urb_size = dev->hard_mtu;
++
++	if (dev->rx_urb_size == old_rx_urb_size)
++		return;
++
++	if (netif_running(dev->net)) {
++		usbnet_pause_rx(dev);
++		usbnet_unlink_rx_urbs(dev);
++		usbnet_resume_rx(dev);
++	}
++	usbnet_update_max_qlen(dev);
++}
++
+ static ssize_t add_mux_store(struct device *d,  struct device_attribute *attr, const char *buf, size_t len)
+ {
+ 	struct usbnet *dev = netdev_priv(to_net_dev(d));
+@@ -433,6 +504,7 @@ static ssize_t add_mux_store(struct device *d,  struct device_attribute *attr, c
+ 	ret = qmimux_register_device(dev->net, mux_id);
+ 	if (!ret) {
+ 		info->flags |= QMI_WWAN_FLAG_MUX;
++		qmi_wwan_update_rx_urb_size(dev);
+ 		ret = len;
+ 	}
+ err:
+@@ -469,6 +541,7 @@ static ssize_t del_mux_store(struct device *d,  struct device_attribute *attr, c
+ 
+ 	if (!qmimux_has_slaves(dev))
+ 		info->flags &= ~QMI_WWAN_FLAG_MUX;
++	qmi_wwan_update_rx_urb_size(dev);
+ 	ret = len;
+ err:
+ 	rtnl_unlock();
+@@ -492,6 +565,7 @@ static ssize_t pass_through_store(struct device *d,
+ {
+ 	struct usbnet *dev = netdev_priv(to_net_dev(d));
+ 	struct qmi_wwan_state *info;
++	ssize_t ret;
+ 	bool enable;
+ 
+ 	if (kstrtobool(buf, &enable))
+@@ -499,15 +573,21 @@ static ssize_t pass_through_store(struct device *d,
+ 
+ 	info = (void *)&dev->data;
+ 
++	if (!rtnl_trylock())
++		return restart_syscall();
++
+ 	/* no change? */
+-	if (enable == (info->flags & QMI_WWAN_FLAG_PASS_THROUGH))
+-		return len;
++	if (enable == !!(info->flags & QMI_WWAN_FLAG_PASS_THROUGH)) {
++		ret = len;
++		goto out;
++	}
+ 
+ 	/* pass through mode can be set for raw ip devices only */
+ 	if (!(info->flags & QMI_WWAN_FLAG_RAWIP)) {
+ 		netdev_err(dev->net,
+ 			   "Cannot set pass through mode on non ip device\n");
+-		return -EINVAL;
++		ret = -EINVAL;
++		goto out;
+ 	}
+ 
+ 	if (enable)
+@@ -515,7 +595,11 @@ static ssize_t pass_through_store(struct device *d,
+ 	else
+ 		info->flags &= ~QMI_WWAN_FLAG_PASS_THROUGH;
+ 
+-	return len;
++	qmi_wwan_update_rx_urb_size(dev);
++	ret = len;
++out:
++	rtnl_unlock();
++	return ret;
+ }
+ 
+ static DEVICE_ATTR_RW(raw_ip);
+@@ -564,11 +648,11 @@ static const u8 buggy_fw_addr[ETH_ALEN] = {0x00, 0xa0, 0xc6, 0x00, 0x00, 0x00};
+ static int qmi_wwan_rx_fixup(struct usbnet *dev, struct sk_buff *skb)
+ {
+ 	struct qmi_wwan_state *info = (void *)&dev->data;
+-	bool rawip = 0;
++	bool rawip = !!(info->flags & QMI_WWAN_FLAG_RAWIP);
+ 	__be16 proto;
+ 
+ 	/* This check is no longer done by usbnet */
+-	if (skb->len < dev->net->hard_header_len)
++	if (unlikely(!skb->len) || skb->len < dev->net->hard_header_len)
+ 		return 0;
+ 
+ 	if (info->flags & QMI_WWAN_FLAG_MUX)
+@@ -845,7 +929,11 @@ static int qmi_wwan_bind(struct usbnet *dev, struct usb_interface *intf)
+ 	}
+ 	dev->net->netdev_ops = &qmi_wwan_netdev_ops;
+ 	dev->net->sysfs_groups[0] = &qmi_wwan_sysfs_attr_group;
+-	dev->rx_urb_size = 32*1024;
++	if (!status && usb_device_no_sg_constraint(dev->udev)) {
++		dev->can_dma_sg = 1;
++		dev->net->features |= NETIF_F_SG;
++		dev->net->hw_features |= NETIF_F_SG;
++	}
+ err:
+ 	return status;
+ }
+@@ -1252,6 +1340,7 @@ static const struct usb_device_id products[] = {
+ 	{QMI_FIXED_INTF(0x1435, 0xd182, 4)},	/* Wistron NeWeb D18 */
+ 	{QMI_FIXED_INTF(0x1435, 0xd182, 5)},	/* Wistron NeWeb D18 */
+ 	{QMI_FIXED_INTF(0x1435, 0xd191, 4)},	/* Wistron NeWeb D19Q1 */
++	{QMI_QUIRK_SET_DTR(0x1508, 0x1001, 4)},	/* Fibocom NL668 series */
+ 	{QMI_FIXED_INTF(0x1690, 0x7588, 4)},    /* ASKEY WWHC050 */
+ 	{QMI_FIXED_INTF(0x16d8, 0x6003, 0)},	/* CMOTech 6003 */
+ 	{QMI_FIXED_INTF(0x16d8, 0x6007, 0)},	/* CMOTech CHE-628S */
+@@ -1370,7 +1459,11 @@ static const struct usb_device_id products[] = {
+ 	{QMI_FIXED_INTF(0x1bbb, 0x0203, 2)},	/* Alcatel L800MA */
+ 	{QMI_FIXED_INTF(0x2357, 0x0201, 4)},	/* TP-LINK HSUPA Modem MA180 */
+ 	{QMI_FIXED_INTF(0x2357, 0x9000, 4)},	/* TP-LINK MA260 */
++	{QMI_QUIRK_SET_DTR(0x1bc7, 0x0991, 0)}, /* Telit FE990D50 */
+ 	{QMI_QUIRK_SET_DTR(0x1bc7, 0x1031, 3)}, /* Telit LE910C1-EUX */
++	{QMI_QUIRK_SET_DTR(0x1bc7, 0x1034, 2)}, /* Telit LE910C4-WWX */
++	{QMI_QUIRK_SET_DTR(0x1bc7, 0x1037, 4)}, /* Telit LE910C4-WWX */
++	{QMI_QUIRK_SET_DTR(0x1bc7, 0x1038, 3)}, /* Telit LE910C4-WWX */
+ 	{QMI_QUIRK_SET_DTR(0x1bc7, 0x103a, 0)}, /* Telit LE910C4-WWX */
+ 	{QMI_QUIRK_SET_DTR(0x1bc7, 0x1040, 2)},	/* Telit LE922A */
+ 	{QMI_QUIRK_SET_DTR(0x1bc7, 0x1050, 2)},	/* Telit FN980 */
+@@ -1440,18 +1533,24 @@ static const struct usb_device_id products[] = {
+ 	{QMI_QUIRK_SET_DTR(0x22de, 0x9051, 2)}, /* Hucom Wireless HM-211S/K */
+ 	{QMI_FIXED_INTF(0x22de, 0x9061, 3)},	/* WeTelecom WPD-600N */
+ 	{QMI_QUIRK_SET_DTR(0x1e0e, 0x9001, 5)},	/* SIMCom 7100E, 7230E, 7600E ++ */
++	{QMI_QUIRK_SET_DTR(0x1e0e, 0x9071, 3)},	/* SIMCom 8230C ++ */
+ 	{QMI_QUIRK_SET_DTR(0x2c7c, 0x0121, 4)},	/* Quectel EC21 Mini PCIe */
+ 	{QMI_QUIRK_SET_DTR(0x2c7c, 0x0191, 4)},	/* Quectel EG91 */
+ 	{QMI_QUIRK_SET_DTR(0x2c7c, 0x0195, 4)},	/* Quectel EG95 */
+ 	{QMI_FIXED_INTF(0x2c7c, 0x0296, 4)},	/* Quectel BG96 */
+ 	{QMI_QUIRK_SET_DTR(0x2c7c, 0x030e, 4)},	/* Quectel EM05GV2 */
++	{QMI_QUIRK_SET_DTR(0x2cb7, 0x0104, 4)},	/* Fibocom NL678 series */
++	{QMI_QUIRK_SET_DTR(0x2cb7, 0x0112, 0)},	/* Fibocom FG132 */
+ 	{QMI_FIXED_INTF(0x0489, 0xe0b4, 0)},	/* Foxconn T77W968 LTE */
+ 	{QMI_FIXED_INTF(0x0489, 0xe0b5, 0)},	/* Foxconn T77W968 LTE with eSIM support*/
+ 	{QMI_FIXED_INTF(0x2692, 0x9025, 4)},    /* Cellient MPL200 (rebranded Qualcomm 05c6:9025) */
+ 	{QMI_QUIRK_SET_DTR(0x1546, 0x1312, 4)},	/* u-blox LARA-R6 01B */
+ 	{QMI_QUIRK_SET_DTR(0x1546, 0x1342, 4)},	/* u-blox LARA-L6 */
+ 	{QMI_QUIRK_SET_DTR(0x33f8, 0x0104, 4)}, /* Rolling RW101 RMNET */
++	{QMI_QUIRK_SET_DTR(0x33f8, 0x9300, 8)}, /* Rolling RN947R RMNET */
+ 	{QMI_FIXED_INTF(0x2dee, 0x4d22, 5)},    /* MeiG Smart SRM825L */
++	{QMI_QUIRK_SET_DTR(0x2dee, 0x4d63, 0)}, /* MeiG SRM813Q w/ Modem(PPP) */
++	{QMI_QUIRK_SET_DTR(0x2dee, 0x4d64, 0)}, /* MeiG SRM813Q w/ NMEA */
+ 	{QMI_FIXED_INTF(0x2077, 0x2002, 4)},	/* T&W TW04C */
+ 	{QMI_FIXED_INTF(0x2077, 0x2003, 4)},	/* T&W TW12G */
+ 	{QMI_FIXED_INTF(0x2077, 0x2004, 4)},	/* T&W TW510M */
+diff --git a/drivers/net/usb/usbnet.c b/drivers/net/usb/usbnet.c
+--- a/drivers/net/usb/usbnet.c
++++ b/drivers/net/usb/usbnet.c
+@@ -27,6 +27,7 @@
+ #include <linux/mii.h>
+ #include <linux/usb.h>
+ #include <linux/usb/usbnet.h>
++#include <linux/usb/hcd.h>
+ #include <linux/slab.h>
+ #include <linux/kernel.h>
+ #include <linux/pm_runtime.h>
+@@ -386,7 +387,7 @@ void usbnet_update_max_qlen(struct usbnet *dev)
+ 		 * save memory, and iperf tests show 2.5ms qlen can
+ 		 * work well
+ 		 */
+-		dev->rx_qlen = 5 * MAX_QUEUE_MEMORY / dev->rx_urb_size;
++		dev->rx_qlen = 10 * MAX_QUEUE_MEMORY / dev->rx_urb_size;
+ 		dev->tx_qlen = 5 * MAX_QUEUE_MEMORY / dev->hard_mtu;
+ 		break;
+ 	default:
+@@ -500,7 +501,7 @@ static void rx_complete (struct urb *urb);
+ 
+ static int rx_submit (struct usbnet *dev, struct urb *urb, gfp_t flags)
+ {
+-	struct sk_buff		*skb;
++	struct sk_buff		*skb = NULL;
+ 	struct skb_data		*entry;
+ 	int			retval = 0;
+ 	unsigned long		lockflags;
+@@ -512,10 +513,36 @@ static int rx_submit (struct usbnet *dev, struct urb *urb, gfp_t flags)
+ 		return -ENOLINK;
+ 	}
+ 
+-	if (test_bit(EVENT_NO_IP_ALIGN, &dev->flags))
+-		skb = __netdev_alloc_skb(dev->net, size, flags);
+-	else
+-		skb = __netdev_alloc_skb_ip_align(dev->net, size, flags);
++	if (size > SKB_WITH_OVERHEAD(PAGE_SIZE) &&
++	    size <= (PAGE_SIZE << (PAGE_ALLOC_COSTLY_ORDER + 1))) {
++		unsigned int pad = NET_SKB_PAD +
++			(test_bit(EVENT_NO_IP_ALIGN, &dev->flags) ? 0 : NET_IP_ALIGN);
++		size_t alloc_size = SKB_DATA_ALIGN(size + pad) +
++			SKB_DATA_ALIGN(sizeof(struct skb_shared_info));
++		unsigned int order = get_order(alloc_size);
++
++		/* 32 KiB 5G RX URBs plus skb overhead exceed 32 KiB (order 4 on 4K pages). */
++		if (order <= PAGE_ALLOC_COSTLY_ORDER + 1) {
++			struct page *page = alloc_pages(flags | __GFP_COMP | __GFP_NOWARN, order);
++
++			if (page) {
++				skb = build_skb(page_address(page), PAGE_SIZE << order);
++				if (likely(skb)) {
++					skb_reserve(skb, pad);
++					skb->dev = dev->net;
++				} else {
++					__free_pages(page, order);
++				}
++			}
++		}
++	}
++
++	if (!skb) {
++		if (test_bit(EVENT_NO_IP_ALIGN, &dev->flags))
++			skb = __netdev_alloc_skb(dev->net, size, flags);
++		else
++			skb = __netdev_alloc_skb_ip_align(dev->net, size, flags);
++	}
+ 	if (!skb) {
+ 		netif_dbg(dev, rx_err, dev->net, "no rx skb\n");
+ 		usbnet_defer_kevent (dev, EVENT_RX_MEMORY);
+@@ -1172,6 +1199,8 @@ static void __handle_set_rx_mode(struct usbnet *dev)
+  * NOTE:  with 2.5 we could do more of this using completion callbacks,
+  * especially now that control transfers can be queued.
+  */
++static void usbnet_bh_tasklet(struct tasklet_struct *t);
++
+ static void
+ usbnet_deferred_kevent (struct work_struct *work)
+ {
+@@ -1196,8 +1225,13 @@ fail_pipe:
+ 					   status);
+ 		} else {
+ 			clear_bit (EVENT_TX_HALT, &dev->flags);
+-			if (status != -ESHUTDOWN)
++			if (status != -ESHUTDOWN) {
+ 				netif_wake_queue (dev->net);
++				if (!usbnet_going_away(dev) &&
++				    (!dev->bh.use_callback ||
++				     dev->bh.callback != usbnet_bh_tasklet))
++					tasklet_schedule(&dev->bh);
++			}
+ 		}
+ 	}
+ 	if (test_bit (EVENT_RX_HALT, &dev->flags)) {
+@@ -1336,6 +1370,48 @@ static void tx_complete (struct urb *urb)
+ 	}
+ 
+ 	usb_autopm_put_interface_async(dev->intf);
++	if (likely(urb->status == 0) &&
++	    dev->udev && dev->udev->bus &&
++	    hcd_giveback_urb_in_bh(bus_to_hcd(dev->udev->bus)) &&
++	    dev->bh.use_callback &&
++	    dev->bh.callback == usbnet_bh_tasklet &&
++	    READ_ONCE(dev->rxq.qlen) > 0 &&
++	    !test_bit(EVENT_RX_KILL, &dev->flags)) {
++		unsigned long flags;
++		enum skb_state old_state;
++		struct scatterlist *sg;
++
++		spin_lock_irqsave(&dev->txq.lock, flags);
++		old_state = entry->state;
++		entry->state = tx_done;
++		__skb_unlink(skb, &dev->txq);
++		sg = urb->sg;
++		urb->sg = NULL;
++
++		if (waitqueue_active(&dev->wait)) {
++			if (old_state == unlink_start ||
++			    dev->txq.qlen + dev->rxq.qlen + dev->done.qlen == 0)
++				wake_up_all(&dev->wait);
++		} else if (old_state != unlink_start &&
++			   dev->txq.qlen < TX_QLEN(dev) &&
++			   netif_running(dev->net) &&
++			   netif_device_present(dev->net) &&
++			   netif_carrier_ok(dev->net) &&
++			   test_bit(EVENT_DEV_OPEN, &dev->flags) &&
++			   !usbnet_going_away(dev) &&
++			   !timer_pending(&dev->delay) &&
++			   !test_bit(EVENT_TX_HALT, &dev->flags) &&
++			   !test_bit(EVENT_DEV_ASLEEP, &dev->flags)) {
++			netif_wake_queue(dev->net);
++		}
++		spin_unlock_irqrestore(&dev->txq.lock, flags);
++
++		kfree(sg);
++		usb_free_urb(urb);
++		dev_kfree_skb_any(skb);
++		return;
++	}
++
+ 	(void) defer_bh(dev, skb, &dev->txq, tx_done);
+ }
+ 
+@@ -1358,34 +1434,92 @@ EXPORT_SYMBOL_GPL(usbnet_tx_timeout);
+ 
+ /*-------------------------------------------------------------------------*/
+ 
++#define USBNET_MAX_TX_SGS 64
++
++static int usbnet_count_cur_skb_sgs(const struct sk_buff *skb)
++{
++	unsigned int count = skb_headlen(skb) ? 1 : 0;
++	int i;
++
++	for (i = 0; i < skb_shinfo(skb)->nr_frags; i++) {
++		if (skb_frag_size(&skb_shinfo(skb)->frags[i]))
++			count++;
++	}
++
++	return count;
++}
++
++static int usbnet_count_skb_sgs(const struct sk_buff *skb)
++{
++	struct sk_buff *iter;
++	int num_sgs;
++
++	num_sgs = usbnet_count_cur_skb_sgs(skb);
++	if (num_sgs > USBNET_MAX_TX_SGS)
++		return -E2BIG;
++
++	skb_walk_frags(skb, iter) {
++		if (skb_has_frag_list(iter))
++			return -E2BIG;
++		num_sgs += usbnet_count_cur_skb_sgs(iter);
++		if (num_sgs > USBNET_MAX_TX_SGS)
++			return -E2BIG;
++	}
++
++	return num_sgs;
++}
++
++static void usbnet_fill_cur_skb_sgs(const struct sk_buff *skb,
++				    struct scatterlist *sg, int *idx,
++				    unsigned int *total_len)
++{
++	unsigned int headlen = skb_headlen(skb);
++	int i;
++
++	if (headlen) {
++		sg_set_buf(&sg[(*idx)++], skb->data, headlen);
++		*total_len += headlen;
++	}
++
++	for (i = 0; i < skb_shinfo(skb)->nr_frags; i++) {
++		const skb_frag_t *f = &skb_shinfo(skb)->frags[i];
++		unsigned int fsize = skb_frag_size(f);
++
++		if (!fsize)
++			continue;
++
++		sg_set_page(&sg[(*idx)++], skb_frag_page(f), fsize,
++			    skb_frag_off(f));
++		*total_len += fsize;
++	}
++}
++
+ static int build_dma_sg(const struct sk_buff *skb, struct urb *urb)
+ {
+-	unsigned num_sgs, total_len = 0;
+-	int i, s = 0;
++	struct sk_buff *iter;
++	unsigned int total_len = 0;
++	int num_sgs, s = 0;
+ 
+-	num_sgs = skb_shinfo(skb)->nr_frags + 1;
+-	if (num_sgs == 1)
++	if (!skb_is_nonlinear(skb))
+ 		return 0;
+ 
++	num_sgs = usbnet_count_skb_sgs(skb);
++	if (num_sgs <= 0)
++		return num_sgs;
++
+ 	/* reserve one for zero packet */
+ 	urb->sg = kmalloc_array(num_sgs + 1, sizeof(struct scatterlist),
+ 				GFP_ATOMIC);
+ 	if (!urb->sg)
+ 		return -ENOMEM;
+ 
+-	urb->num_sgs = num_sgs;
+-	sg_init_table(urb->sg, urb->num_sgs + 1);
++	sg_init_table(urb->sg, num_sgs + 1);
+ 
+-	sg_set_buf(&urb->sg[s++], skb->data, skb_headlen(skb));
+-	total_len += skb_headlen(skb);
++	usbnet_fill_cur_skb_sgs(skb, urb->sg, &s, &total_len);
++	skb_walk_frags(skb, iter)
++		usbnet_fill_cur_skb_sgs(iter, urb->sg, &s, &total_len);
+ 
+-	for (i = 0; i < skb_shinfo(skb)->nr_frags; i++) {
+-		skb_frag_t *f = &skb_shinfo(skb)->frags[i];
+-
+-		total_len += skb_frag_size(f);
+-		sg_set_page(&urb->sg[i + s], skb_frag_page(f), skb_frag_size(f),
+-			    skb_frag_off(f));
+-	}
++	urb->num_sgs = s;
+ 	urb->transfer_buffer_length = total_len;
+ 
+ 	return 1;
+@@ -1430,8 +1564,15 @@ netdev_tx_t usbnet_start_xmit (struct sk_buff *skb,
+ 	usb_fill_bulk_urb (urb, dev->udev, dev->out,
+ 			skb->data, skb->len, tx_complete, skb);
+ 	if (dev->can_dma_sg) {
+-		if (build_dma_sg(skb, urb) < 0)
++		retval = build_dma_sg(skb, urb);
++		if (retval == -E2BIG) {
++			if (skb_linearize(skb))
++				goto drop;
++			urb->transfer_buffer = skb->data;
++			urb->transfer_buffer_length = skb->len;
++		} else if (retval < 0) {
+ 			goto drop;
++		}
+ 	}
+ 	length = urb->transfer_buffer_length;
+ 
+@@ -1636,6 +1777,16 @@ static void usbnet_bh_tasklet(struct tasklet_struct *t)
+ 	usbnet_bh(&dev->delay);
+ }
+ 
++static void usbnet_delay_bh(struct timer_list *t)
++{
++	struct usbnet *dev = from_timer(dev, t, delay);
++
++	if (!dev->bh.use_callback || dev->bh.callback != usbnet_bh_tasklet)
++		tasklet_schedule(&dev->bh);
++	else
++		usbnet_bh(t);
++}
++
+ 
+ /*-------------------------------------------------------------------------
+  *
+@@ -1774,7 +1925,7 @@ usbnet_probe (struct usb_interface *udev, const struct usb_device_id *prod)
+ 	tasklet_setup(&dev->bh, usbnet_bh_tasklet);
+ 	INIT_WORK (&dev->kevent, usbnet_deferred_kevent);
+ 	init_usb_anchor(&dev->deferred);
+-	timer_setup(&dev->delay, usbnet_bh, 0);
++	timer_setup(&dev->delay, usbnet_delay_bh, 0);
+ 	mutex_init (&dev->phy_mutex);
+ 	mutex_init(&dev->interrupt_mutex);
+ 	dev->interrupt_count = 0;
