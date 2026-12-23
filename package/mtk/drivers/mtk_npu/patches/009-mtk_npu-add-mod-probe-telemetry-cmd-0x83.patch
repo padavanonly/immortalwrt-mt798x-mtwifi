@@ -1,0 +1,41 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 16:00:00 +0800
+Subject: [PATCH] mtk_npu: add mod probe telemetry cmd 0x83
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+diff -ruN a/inc/npu/misc.h b/inc/npu/misc.h
+--- a/inc/npu/misc.h
++++ b/inc/npu/misc.h
+@@ -18,6 +18,7 @@
+ #define MISC_CMD_TYPE_MOD_PING		0x80
+ #define MISC_CMD_TYPE_MOD_READ32	0x81
+ #define MISC_CMD_TYPE_MOD_STAT_ECHO	0x82
++#define MISC_CMD_TYPE_MOD_TELEMETRY	0x83
+ 
+ enum misc_cmd_type {
+ 	MISC_CMD_TYPE_NULL,
+diff -ruN a/misc.c b/misc.c
+--- a/misc.c
++++ b/misc.c
+@@ -171,7 +171,7 @@
+ 	if (!resp)
+ 		return -EINVAL;
+ 
+-	if (cmd < MISC_CMD_TYPE_MOD_PING || cmd > MISC_CMD_TYPE_MOD_STAT_ECHO)
++	if (cmd < MISC_CMD_TYPE_MOD_PING || cmd > MISC_CMD_TYPE_MOD_TELEMETRY)
+ 		return -EINVAL;
+ 
+ 	if (core >= CORE_MAX)
+diff -ruN a/sysfs.c b/sysfs.c
+--- a/sysfs.c
++++ b/sysfs.c
+@@ -217,7 +217,7 @@
+ 
+ 	if (!st.valid)
+ 		return scnprintf(buf, PAGE_SIZE,
+-				 "usage: echo \"<mgmt|0..3> <0x80|0x81|0x82> [arg1] [arg2]\" > mod_probe\n");
++				 "usage: echo \"<mgmt|0..3> <0x80|0x81|0x82|0x83> [arg1] [arg2]\" > mod_probe\n");
+ 
+ 	return scnprintf(buf, PAGE_SIZE,
+ 			 "core=%s cmd=0x%02x arg1=0x%08x arg2=0x%08x rc=%d msg1=0x%08x msg2=0x%08x msg3=0x%08x msg4=0x%08x\n",

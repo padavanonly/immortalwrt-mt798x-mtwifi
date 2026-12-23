@@ -1,0 +1,38 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 16:30:00 +0800
+Subject: [PATCH] mtk_npu: reject multicast source addresses in mcast parameter checks
+
+Validate that IPv4 and IPv6 multicast source addresses are not themselves
+multicast addresses in mtk_npu_mcast_ip_params_is_valid() and
+mtk_npu_mcast_ipv6_params_is_valid().
+
+Co-authored-by: MediaTek <developer@mediatek.com>
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+diff --git a/npu-mcast/mcast.c b/npu-mcast/mcast.c
+--- a/npu-mcast/mcast.c
++++ b/npu-mcast/mcast.c
+@@ -204,6 +204,11 @@ static inline bool mtk_npu_mcast_ip_params_is_valid(struct npu_mcast_addr *src,
+ 		return false;
+ 	}
+ 
++	if (ipv4_is_multicast(src->ip_addr)) {
++		NPU_NOTICE("source ip should not be multicast\n");
++		return false;
++	}
++
+ 	if (!mtk_npu_mcast_ip_cmp(src, dst)) {
+ 		NPU_NOTICE("source and destination ip address should not be the same\n");
+ 		return false;
+@@ -253,6 +258,11 @@ static inline bool mtk_npu_mcast_ipv6_params_is_valid(struct npu_mcast_addr *src
+ 		return false;
+ 	}
+ 
++	if (ipv6_addr_is_multicast(&src->ipv6_addr)) {
++		NPU_NOTICE("source ip should not be multicast\n");
++		return false;
++	}
++
+ 	if (!mtk_npu_mcast_ipv6_cmp(src, dst)) {
+ 		NPU_NOTICE("source and destination ip address should not be the same\n");
+ 		return false;
