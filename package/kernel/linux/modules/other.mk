@@ -823,6 +823,7 @@ define KernelPackage/zram/config
   if PACKAGE_kmod-zram
     choice
       prompt "ZRAM Default compressor"
+      default ZRAM_DEF_COMP_ZSTD if TARGET_mediatek_filogic || TARGET_mediatek_filogic_mtwifi || TARGET_mediatek_filogic_hwifi || TARGET_mediatek_filogic_hwifi_a73
       default ZRAM_DEF_COMP_LZORLE
 
     config ZRAM_DEF_COMP_LZORLE
@@ -846,6 +847,26 @@ define KernelPackage/zram/config
             select PACKAGE_kmod-lib-zstd
 
     endchoice
+
+    config KERNEL_ZRAM_DEF_COMP_LZORLE
+            bool
+            default y if ZRAM_DEF_COMP_LZORLE
+
+    config KERNEL_ZRAM_DEF_COMP_LZO
+            bool
+            default y if ZRAM_DEF_COMP_LZO
+
+    config KERNEL_ZRAM_DEF_COMP_LZ4
+            bool
+            default y if ZRAM_DEF_COMP_LZ4
+
+    config KERNEL_ZRAM_DEF_COMP_LZ4HC
+            bool
+            default y if ZRAM_DEF_COMP_LZ4HC
+
+    config KERNEL_ZRAM_DEF_COMP_ZSTD
+            bool
+            default y if ZRAM_DEF_COMP_ZSTD
   endif
 endef
 
