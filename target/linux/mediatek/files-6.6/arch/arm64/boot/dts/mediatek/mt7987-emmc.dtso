@@ -34,6 +34,7 @@
 			bus-width = <8>;
 			max-frequency = <48000000>;
 			cap-mmc-highspeed;
+			mmc-ddr-3_3v;
 			vmmc-supply = <&reg_3p3v>;
 			non-removable;
 			status = "okay";
