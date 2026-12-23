@@ -39,8 +39,9 @@ menuconfig TARGET_OPTIONS
 
 
 	choice BPF_TOOLCHAIN
-		prompt "BPF toolchain" if DEVEL
+		prompt "BPF toolchain" if DEVEL || DAE_KERNEL_SUPPORT
 		default BPF_TOOLCHAIN_PREBUILT if HAS_PREBUILT_LLVM_TOOLCHAIN
+		default BPF_TOOLCHAIN_HOST if DAE_KERNEL_SUPPORT
 		default BPF_TOOLCHAIN_BUILD_LLVM
 
 		config BPF_TOOLCHAIN_NONE
@@ -67,7 +68,7 @@ menuconfig TARGET_OPTIONS
 	config BPF_TOOLCHAIN_HOST_PATH
 		string
 		depends on BPF_TOOLCHAIN_HOST
-		prompt "Host LLVM toolchain path (prefix)" if DEVEL
+		prompt "Host LLVM toolchain path (prefix)" if DEVEL || DAE_KERNEL_SUPPORT
 		default "/usr/local/opt/llvm" if HOST_OS_MACOS
 		default ""
 
@@ -332,11 +333,11 @@ config USE_LLVM_HOST
 	bool
 
 config USE_LLVM_PREBUILT
-	default y if !DEVEL && !BUILDBOT && HAS_PREBUILT_LLVM_TOOLCHAIN
+	default y if !DEVEL && !DAE_KERNEL_SUPPORT && !BUILDBOT && HAS_PREBUILT_LLVM_TOOLCHAIN
 	bool
 
 config USE_LLVM_BUILD
-	default y if !DEVEL && NEED_BPF_TOOLCHAIN && (BUILDBOT || !HAS_PREBUILT_LLVM_TOOLCHAIN)
+	default y if !DEVEL && !DAE_KERNEL_SUPPORT && NEED_BPF_TOOLCHAIN && (BUILDBOT || !HAS_PREBUILT_LLVM_TOOLCHAIN)
 	bool
 
 config USE_GLIBC
