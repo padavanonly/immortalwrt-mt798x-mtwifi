@@ -1,0 +1,4454 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 16:00:00 +0800
+Subject: [PATCH] mt_wifi: harden common core, MAT IPv6, token DMA, BA, and defrag
+
+Consolidate 6-seg SG TX, HW RXCSUM, token DMA and rate-limited warnings,
+FE/L1 SER handshake, IPv6 MAT/MLDv2, flash EEPROM API, and defrag/AMSDU bounds.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+diff --git a/mt_wifi/embedded/common/a4_conn.c b/mt_wifi/embedded/common/a4_conn.c
+--- a/mt_wifi/embedded/common/a4_conn.c
++++ b/mt_wifi/embedded/common/a4_conn.c
+@@ -476,7 +476,7 @@ PNDIS_PACKET a4_clone_packet(
+ 	struct sk_buff *skb = NULL;
+ 	PNDIS_PACKET pkt_clone = NULL;
+ 
+-	skb = skb_copy(RTPKT_TO_OSPKT(pkt), GFP_ATOMIC);
++	skb = skb_clone(RTPKT_TO_OSPKT(pkt), GFP_ATOMIC);
+ 
+ 	if (skb) {
+ 		skb->dev = if_dev;
+diff --git a/mt_wifi/embedded/common/action.c b/mt_wifi/embedded/common/action.c
+--- a/mt_wifi/embedded/common/action.c
++++ b/mt_wifi/embedded/common/action.c
+@@ -91,6 +91,7 @@ VOID ActionStateMachineInit(
+ #ifdef CONFIG_AP_SUPPORT
+ #ifdef DOT11R_FT_SUPPORT
+ 	StateMachineSetAction(S, ACT_IDLE, FT_CATEGORY_BSS_TRANSITION, (STATE_MACHINE_FUNC)FT_FtAction);
++	StateMachineSetAction(S, ACT_IDLE, MT2_MLME_FT_RRB_ACTION, (STATE_MACHINE_FUNC)FT_FtAction);
+ #endif /* DOT11R_FT_SUPPORT */
+ #endif /* CONFIG_AP_SUPPORT */
+ #ifdef DOT11W_PMF_SUPPORT
+@@ -452,15 +453,25 @@ VOID PeerQOSAction(RTMP_ADAPTER *pAd, MLME_QUEUE_ELEM *Elem)
+ #ifdef DOT11_N_SUPPORT
+ VOID PeerBAAction(RTMP_ADAPTER *pAd, MLME_QUEUE_ELEM *Elem)
+ {
+-	PFRAME_802_11 frame = (PFRAME_802_11)&Elem->Msg;
++	PFRAME_802_11 frame;
+ 	/* Bypass HTC len 4 bytes */
+-	UINT8 htc_len = (frame->Hdr.FC.Order) ? 4 : 0;
++	UINT8 htc_len;
+ 	UINT8 Action = 0;
+ 
++	if (!Elem || Elem->MsgLen < LENGTH_802_11 + 2)
++		return;
++
++	frame = (PFRAME_802_11)&Elem->Msg;
++	htc_len = (frame->Hdr.FC.Order) ? 4 : 0;
++
+ 	if (htc_len) {
+-		NdisMoveMemory((void *)(Elem->Msg+LENGTH_802_11),
+-			(void *)(Elem->Msg+LENGTH_802_11+htc_len),
+-			(Elem->MsgLen-htc_len));
++		if (Elem->MsgLen < LENGTH_802_11 + htc_len + 2)
++			return;
++
++		NdisMoveMemory((void *)(Elem->Msg + LENGTH_802_11),
++			(void *)(Elem->Msg + LENGTH_802_11 + htc_len),
++			(Elem->MsgLen - LENGTH_802_11 - htc_len));
++		Elem->MsgLen -= htc_len;
+ 	}
+ 
+ 	Action = Elem->Msg[LENGTH_802_11 + 1];
+@@ -487,12 +498,20 @@ extern UCHAR get_regulatory_class(IN PRTMP_ADAPTER pAd, UCHAR Channel, USHORT Ph
+ 
+ VOID ApPublicAction(RTMP_ADAPTER *pAd, MLME_QUEUE_ELEM *Elem)
+ {
+-	UCHAR	Action = Elem->Msg[LENGTH_802_11 + 1];
+-	BSS_2040_COEXIST_IE	 BssCoexist;
++	UCHAR Action;
++	BSS_2040_COEXIST_IE BssCoexist;
++
++	if (!Elem || Elem->MsgLen < LENGTH_802_11 + 2)
++		return;
++
++	Action = Elem->Msg[LENGTH_802_11 + 1];
+ 
+ 	/* Format as in IEEE 7.4.7.2*/
+-	if (Action == ACTION_BSS_2040_COEXIST)
++	if (Action == ACTION_BSS_2040_COEXIST) {
++		if (Elem->MsgLen < LENGTH_802_11 + 3)
++			return;
+ 		BssCoexist.word = Elem->Msg[LENGTH_802_11 + 2];
++	}
+ }
+ 
+ 
+@@ -901,7 +920,8 @@ VOID ChannelSwitchAction(
+ 
+ VOID PeerPublicAction(RTMP_ADAPTER *pAd, MLME_QUEUE_ELEM *Elem)
+ {
+-	UCHAR Action = Elem->Msg[LENGTH_802_11 + 1];
++	UCHAR Action;
++	BOOLEAN allow_unauth_public = FALSE;
+ #ifdef CONFIG_STA_SUPPORT
+ 	PSTA_ADMIN_CONFIG pStaCfg = GetStaCfgByWdev(pAd, Elem->wdev);
+ #endif
+@@ -910,21 +930,51 @@ VOID PeerPublicAction(RTMP_ADAPTER *pAd, MLME_QUEUE_ELEM *Elem)
+ 	struct _RTMP_CHIP_CAP *cap = hc_get_chip_cap(pAd->hdev_ctrl);
+ #endif /* RACTRL_FW_OFFLOAD_SUPPORT */
+ #endif /* CONFIG_AP_SUPPORT */
++
++	if (Elem->MsgLen < LENGTH_802_11 + 2)
++		return;
++
++	Action = Elem->Msg[LENGTH_802_11 + 1];
++
++	if (!VALID_UCAST_ENTRY_WCID(pAd, Elem->Wcid)) {
++		switch (Action) {
+ #if defined(WAPP_SUPPORT) && defined(CONFIG_AP_SUPPORT)
++		case ACTION_GAS_INIT_REQ:
++		case ACTION_GAS_INIT_RSP:
++		case ACTION_GAS_CB_REQ:
++		case ACTION_GAS_CB_RSP:
++			if (GasEnable(pAd, Elem)
+ #ifdef DPP_SUPPORT
+-	if (!pAd->bDppEnable)
++			    || pAd->bDppEnable
+ #endif /* DPP_SUPPORT */
+-		if (!GasEnable(pAd, Elem))
++			   )
++				allow_unauth_public = TRUE;
++			break;
+ #endif
++		case ACTION_WIFI_DIRECT:
++#ifdef DPP_SUPPORT
++			if (pAd->bDppEnable &&
++			    Elem->MsgLen >= LENGTH_802_11 + 6 &&
++			    NdisEqualMemory(&(Elem->Msg[LENGTH_802_11 + 2]), DPP_OUI, OUI_LEN) &&
++			    Elem->Msg[LENGTH_802_11 + 5] == WFA_DPP_SUBTYPE)
++				allow_unauth_public = TRUE;
++#endif /* DPP_SUPPORT */
+ #ifdef P2P_SUPPORT
+-		if (!P2P_INF_ON(pAd))
++			if (P2P_INF_ON(pAd))
++				allow_unauth_public = TRUE;
+ #endif /* P2P_SUPPORT */
+-			if ((!VALID_UCAST_ENTRY_WCID(pAd, Elem->Wcid))
++			break;
+ #ifdef DOT11Z_TDLS_SUPPORT
+-				&& (Action != ACTION_TDLS_DISCOVERY_RSP)
++		case ACTION_TDLS_DISCOVERY_RSP:
++			allow_unauth_public = TRUE;
++			break;
+ #endif /* DOT11Z_TDLS_SUPPORT // */
+-			   )
+-				return;
++		default:
++			break;
++		}
++		if (!allow_unauth_public)
++			return;
++	}
+ 
+ 	switch (Action) {
+ #ifdef DOT11_N_SUPPORT
+@@ -1188,7 +1238,8 @@ VOID PeerPublicAction(RTMP_ADAPTER *pAd, MLME_QUEUE_ELEM *Elem)
+ 
+ 	case ACTION_WIFI_DIRECT:
+ #ifdef DPP_SUPPORT
+-		if (NdisEqualMemory(&(Elem->Msg[LENGTH_802_11 + 2]), DPP_OUI, OUI_LEN) &&
++		if (Elem->MsgLen >= LENGTH_802_11 + 6 &&
++		    NdisEqualMemory(&(Elem->Msg[LENGTH_802_11 + 2]), DPP_OUI, OUI_LEN) &&
+ 			Elem->Msg[LENGTH_802_11 + 5] == WFA_DPP_SUBTYPE) {
+ 			if (pAd->bDppEnable) {
+ 				wext_send_dpp_action_frame(pAd, Elem->wdev, &Elem->Msg[10], Elem->Channel,
+@@ -1321,9 +1372,14 @@ static VOID ReservedAction(RTMP_ADAPTER *pAd, MLME_QUEUE_ELEM *Elem)
+ VOID PeerRMAction(RTMP_ADAPTER *pAd, MLME_QUEUE_ELEM *Elem)
+ {
+ #ifdef DOT11K_RRM_SUPPORT
+-	UCHAR Action = Elem->Msg[LENGTH_802_11 + 1];
++	UCHAR Action;
+ 	MAC_TABLE_ENTRY *pEntry = NULL;
+ 
++	if (!Elem || Elem->MsgLen < LENGTH_802_11 + 2)
++		return;
++
++	Action = Elem->Msg[LENGTH_802_11 + 1];
++
+ 	if (VALID_UCAST_ENTRY_WCID(pAd, Elem->Wcid))
+ 		pEntry = &pAd->MacTab.Content[Elem->Wcid];
+ 	else
+@@ -1402,11 +1458,15 @@ VOID SendNotifyBWActionFrame(RTMP_ADAPTER *pAd, UINT16 Wcid, UCHAR apidx)
+ 
+ VOID PeerHTAction(RTMP_ADAPTER *pAd, MLME_QUEUE_ELEM *Elem)
+ {
+-	UCHAR Action = Elem->Msg[LENGTH_802_11 + 1];
++	UCHAR Action;
+ 	MAC_TABLE_ENTRY *pEntry;
+ 	UCHAR oldMmpsMode;
+ 	struct _RTMP_CHIP_CAP *cap = hc_get_chip_cap(pAd->hdev_ctrl);
+ 
++	if (!Elem || Elem->MsgLen < LENGTH_802_11 + 2)
++		return;
++
++	Action = Elem->Msg[LENGTH_802_11 + 1];
+ 	if (!VALID_UCAST_ENTRY_WCID(pAd, Elem->Wcid))
+ 		return;
+ 
+@@ -1414,6 +1474,8 @@ VOID PeerHTAction(RTMP_ADAPTER *pAd, MLME_QUEUE_ELEM *Elem)
+ 
+ 	switch (Action) {
+ 	case NOTIFY_BW_ACTION:
++		if (Elem->MsgLen < LENGTH_802_11 + 3)
++			return;
+ 		MTWF_DBG(pAd, DBG_CAT_PROTO, DBG_SUBCAT_ALL, DBG_LVL_DEBUG, "ACTION - HT Notify Channel bandwidth action---->\n");
+ #ifdef CONFIG_STA_SUPPORT
+ 		IF_DEV_CONFIG_OPMODE_ON_STA(pAd) {
+@@ -1440,6 +1502,8 @@ VOID PeerHTAction(RTMP_ADAPTER *pAd, MLME_QUEUE_ELEM *Elem)
+ 		break;
+ 
+ 	case SMPS_ACTION:
++		if (Elem->MsgLen < LENGTH_802_11 + 3)
++			return;
+ 		/* 7.3.1.25*/
+ 		MTWF_DBG(pAd, DBG_CAT_PROTO, DBG_SUBCAT_ALL, DBG_LVL_INFO, "ACTION - SMPS action---->\n");
+ 		oldMmpsMode = pEntry->MmpsMode;
+@@ -1504,22 +1568,32 @@ VOID PeerHTAction(RTMP_ADAPTER *pAd, MLME_QUEUE_ELEM *Elem)
+ #ifdef DOT11_VHT_AC
+ VOID PeerVHTAction(RTMP_ADAPTER *pAd, MLME_QUEUE_ELEM *Elem)
+ {
+-	UCHAR Action = Elem->Msg[LENGTH_802_11 + 1];
++	UCHAR Action;
+ #ifdef ZERO_LOSS_CSA_SUPPORT
+ 	UINT i = 0;
+ 	INT ZeroLossStaIndex = -1;
+ 	struct DOT11_H *pDot11h = NULL;
+ #endif /*ZERO_LOSS_CSA_SUPPORT*/
+ 
++	if (!Elem || Elem->MsgLen < LENGTH_802_11 + 2)
++		return;
++
++	Action = Elem->Msg[LENGTH_802_11 + 1];
+ 	if (!VALID_UCAST_ENTRY_WCID(pAd, Elem->Wcid))
+ 		return;
+ 
+ 	switch (Action) {
+ 	case ACT_VHT_OPMODE_NOTIFY: {
+-		OPERATING_MODE *op_mode = (OPERATING_MODE *)&Elem->Msg[LENGTH_802_11 + 2];
+-		MAC_TABLE_ENTRY *pEntry = &pAd->MacTab.Content[Elem->Wcid];
++		OPERATING_MODE *op_mode;
++		MAC_TABLE_ENTRY *pEntry;
+ 		CMD_STAREC_AUTO_RATE_UPDATE_T rRaParam;
+ 
++		if (Elem->MsgLen < LENGTH_802_11 + 3)
++			return;
++
++		op_mode = (OPERATING_MODE *)&Elem->Msg[LENGTH_802_11 + 2];
++		pEntry = &pAd->MacTab.Content[Elem->Wcid];
++
+ 		MTWF_DBG(pAd, DBG_CAT_PROTO, DBG_SUBCAT_ALL, DBG_LVL_INFO, "ACTION - Operating Mode Notification action---->\n");
+ 		hex_dump("OperatingModeNotify", &Elem->Msg[0], Elem->MsgLen);
+ 		MTWF_DBG(pAd, DBG_CAT_PROTO, DBG_SUBCAT_ALL, DBG_LVL_INFO, "\t RxNssType=%d, RxNss=%d, ChBW=%d\n",
+diff --git a/mt_wifi/embedded/common/ba_action.c b/mt_wifi/embedded/common/ba_action.c
+--- a/mt_wifi/embedded/common/ba_action.c
++++ b/mt_wifi/embedded/common/ba_action.c
+@@ -188,14 +188,11 @@ static void ba_mpdu_blk_free(struct ba_control *ba_ctl, struct reordering_mpdu *
+ }
+ 
+ 
+-static void ba_refresh_reordering_mpdus(RTMP_ADAPTER *pAd, struct ba_control *ba_ctl, BA_REC_ENTRY *pBAEntry)
++static void ba_indicate_local_list(RTMP_ADAPTER *pAd, struct ba_control *ba_ctl, struct reordering_list *local_list)
+ {
+ 	struct reordering_mpdu *mpdu_blk, *msdu_blk;
+ 
+-	NdisAcquireSpinLock(&pBAEntry->RxReRingLock);
+-
+-	/* dequeue in-order frame from reodering list */
+-	while ((mpdu_blk = ba_reordering_mpdu_dequeue(&pBAEntry->list))) {
++	while ((mpdu_blk = ba_reordering_mpdu_dequeue(local_list))) {
+ 		announce_ba_reorder_pkt(pAd, mpdu_blk);
+ 
+ 		while ((msdu_blk = ba_reordering_mpdu_dequeue(&mpdu_blk->AmsduList))) {
+@@ -203,14 +200,29 @@ static void ba_refresh_reordering_mpdus(RTMP_ADAPTER *pAd, struct ba_control *ba
+ 			ba_mpdu_blk_free(ba_ctl, msdu_blk);
+ 		}
+ 
+-		pBAEntry->LastIndSeq = mpdu_blk->Sequence;
+ 		ba_mpdu_blk_free(ba_ctl, mpdu_blk);
+-		/* update last indicated sequence */
+ 	}
++}
+ 
++static void ba_refresh_reordering_mpdus(RTMP_ADAPTER *pAd, struct ba_control *ba_ctl, BA_REC_ENTRY *pBAEntry)
++{
++	struct reordering_list local_list;
++	struct reordering_mpdu *mpdu_blk;
++
++	local_list.next = NULL;
++	local_list.tail = NULL;
++	local_list.qlen = 0;
++
++	NdisAcquireSpinLock(&pBAEntry->RxReRingLock);
++	while ((mpdu_blk = ba_reordering_mpdu_dequeue(&pBAEntry->list))) {
++		pBAEntry->LastIndSeq = mpdu_blk->Sequence;
++		ba_enqueue_tail(&local_list, mpdu_blk);
++	}
+ 	ASSERT(pBAEntry->list.qlen == 0);
+ 	pBAEntry->CurMpdu = NULL;
+ 	NdisReleaseSpinLock(&pBAEntry->RxReRingLock);
++
++	ba_indicate_local_list(pAd, ba_ctl, &local_list);
+ }
+ 
+ static VOID ba_ori_session_setup_timeout(
+@@ -710,35 +722,27 @@ static USHORT ba_indicate_reordering_mpdus_in_order(PRTMP_ADAPTER pAd,
+ 		PBA_REC_ENTRY pBAEntry,
+ 		USHORT StartSeq)
+ {
+-	struct reordering_mpdu *mpdu_blk, *msdu_blk;
+-	USHORT  LastIndSeq = INVALID_RCV_SEQ;
++	struct reordering_list local_list;
++	struct reordering_mpdu *mpdu_blk;
++	USHORT LastIndSeq = INVALID_RCV_SEQ;
+ 
+-	NdisAcquireSpinLock(&pBAEntry->RxReRingLock);
++	local_list.next = NULL;
++	local_list.tail = NULL;
++	local_list.qlen = 0;
+ 
++	NdisAcquireSpinLock(&pBAEntry->RxReRingLock);
+ 	while ((mpdu_blk = ba_reordering_mpdu_probe(&pBAEntry->list))) {
+-		/* find in-order frame */
+ 		if (!SEQ_STEPONE(mpdu_blk->Sequence, StartSeq, MAXSEQ))
+ 			break;
+ 
+-		/* dequeue in-order frame from reodering list */
+ 		mpdu_blk = ba_reordering_mpdu_dequeue(&pBAEntry->list);
+-		/* pass this frame up */
+-		announce_ba_reorder_pkt(pAd, mpdu_blk);
+-		/* move to next sequence */
+ 		StartSeq = mpdu_blk->Sequence;
+ 		LastIndSeq = StartSeq;
+-
+-		while ((msdu_blk = ba_reordering_mpdu_dequeue(&mpdu_blk->AmsduList))) {
+-			announce_ba_reorder_pkt(pAd, msdu_blk);
+-			ba_mpdu_blk_free(ba_ctl, msdu_blk);
+-		}
+-
+-		/* free mpdu_blk */
+-		ba_mpdu_blk_free(ba_ctl, mpdu_blk);
++		ba_enqueue_tail(&local_list, mpdu_blk);
+ 	}
+-
+ 	NdisReleaseSpinLock(&pBAEntry->RxReRingLock);
+-	/* update last indicated sequence */
++
++	ba_indicate_local_list(pAd, ba_ctl, &local_list);
+ 	return LastIndSeq;
+ }
+ 
+@@ -747,30 +751,24 @@ static void ba_indicate_reordering_mpdus_le_seq(PRTMP_ADAPTER pAd,
+ 		PBA_REC_ENTRY pBAEntry,
+ 		USHORT Sequence)
+ {
+-	struct reordering_mpdu *mpdu_blk, *msdu_blk = NULL;
++	struct reordering_list local_list;
++	struct reordering_mpdu *mpdu_blk;
+ 
+-	NdisAcquireSpinLock(&pBAEntry->RxReRingLock);
++	local_list.next = NULL;
++	local_list.tail = NULL;
++	local_list.qlen = 0;
+ 
++	NdisAcquireSpinLock(&pBAEntry->RxReRingLock);
+ 	while ((mpdu_blk = ba_reordering_mpdu_probe(&pBAEntry->list))) {
+-		/* find in-order frame */
+ 		if ((mpdu_blk->Sequence == Sequence) || SEQ_SMALLER(mpdu_blk->Sequence, Sequence, MAXSEQ)) {
+-			/* dequeue in-order frame from reodering list */
+ 			mpdu_blk = ba_reordering_mpdu_dequeue(&pBAEntry->list);
+-			/* pass this frame up */
+-			announce_ba_reorder_pkt(pAd, mpdu_blk);
+-
+-			while ((msdu_blk = ba_reordering_mpdu_dequeue(&mpdu_blk->AmsduList))) {
+-				announce_ba_reorder_pkt(pAd, msdu_blk);
+-				ba_mpdu_blk_free(ba_ctl, msdu_blk);
+-			}
+-
+-			/* free mpdu_blk */
+-			ba_mpdu_blk_free(ba_ctl, mpdu_blk);
++			ba_enqueue_tail(&local_list, mpdu_blk);
+ 		} else
+ 			break;
+ 	}
+-
+ 	NdisReleaseSpinLock(&pBAEntry->RxReRingLock);
++
++	ba_indicate_local_list(pAd, ba_ctl, &local_list);
+ }
+ 
+ #ifdef RX_RPS_SUPPORT
+@@ -786,23 +784,18 @@ void ba_timeout_flush_by_cpu(PRTMP_ADAPTER pAd)
+ 
+ 	NdisGetSystemUpTime(&now);
+ 
+-	for (idx0 = 0; idx0 < BA_TIMEOUT_BITMAP_LEN; idx0++) {
+-		idx1 = 0;
+-		while ((ba_ctl->ba_timeout_bitmap_per_cpu[cpu][idx0] != 0) && (idx1 < 32)) {
+-			if (ba_ctl->ba_timeout_bitmap_per_cpu[cpu][idx0] & 0x1) {
+-				pBAEntry = &ba_ctl->BARecEntry[(idx0 << 5) + idx1];
+-				the_cpu = cap->RxSwRpsCpuMap[((pBAEntry->Wcid-1) % cap->RxSwRpsNum)];
+-
+-				if (cpu == the_cpu)
+-					ba_flush_reordering_timeout_mpdus(pAd, ba_ctl, pBAEntry, now);
+-			}
++	WRITE_ONCE(ba_ctl->ba_timeout_check_per_cpu[cpu], FALSE);
++	smp_mb();
+ 
+-			ba_ctl->ba_timeout_bitmap_per_cpu[cpu][idx0] >>= 1;
+-			idx1++;
++	for_each_set_bit(idx0, ba_ctl->ba_timeout_bitmap_per_cpu[cpu], MAX_LEN_OF_BA_REC_TABLE) {
++		if (test_and_clear_bit(idx0, ba_ctl->ba_timeout_bitmap_per_cpu[cpu])) {
++			pBAEntry = &ba_ctl->BARecEntry[idx0];
++			the_cpu = cap->RxSwRpsCpuMap[((pBAEntry->Wcid - 1) % cap->RxSwRpsNum)];
++			if (cpu == the_cpu)
++				ba_flush_reordering_timeout_mpdus(pAd, ba_ctl, pBAEntry, now);
+ 		}
+ 	}
+-
+-	ba_ctl->ba_timeout_check_per_cpu[cpu] = FALSE;
++	(void)idx1;
+ }
+ 
+ void ba_timeout_monitor_per_cpu(PRTMP_ADAPTER pAd)
+@@ -830,16 +823,17 @@ void ba_timeout_monitor_per_cpu(PRTMP_ADAPTER pAd)
+ #endif
+ 				{
+ 					need_check[cpu] = TRUE;
+-					ba_ctl->ba_timeout_bitmap_per_cpu[cpu][(idx >> 5)] |= (1 << (idx % 32));
++					set_bit(idx, ba_ctl->ba_timeout_bitmap_per_cpu[cpu]);
+ 				}
+ 
+ 			}
+ 		}
+ 	}
+ 
++	smp_wmb();
+ 	for (cpu = 0; cpu < NR_CPUS; cpu++) {
+ 		if (need_check[cpu])
+-			ba_ctl->ba_timeout_check_per_cpu[cpu] = need_check[cpu];
++			WRITE_ONCE(ba_ctl->ba_timeout_check_per_cpu[cpu], TRUE);
+ 
+ 	}
+ }
+@@ -860,21 +854,16 @@ void ba_timeout_flush(PRTMP_ADAPTER pAd)
+ 		return ba_timeout_flush_by_cpu(pAd);
+ #endif
+ 	NdisGetSystemUpTime(&now);
++	WRITE_ONCE(ba_ctl->ba_timeout_check, FALSE);
++	smp_mb();
+ 
+-	for (idx0 = 0; idx0 < BA_TIMEOUT_BITMAP_LEN; idx0++) {
+-		idx1 = 0;
+-		while ((ba_ctl->ba_timeout_bitmap[idx0] != 0) && (idx1 < 32)) {
+-			if (ba_ctl->ba_timeout_bitmap[idx0] & 0x1) {
+-				pBAEntry = &ba_ctl->BARecEntry[(idx0 << 5) + idx1];
+-				ba_flush_reordering_timeout_mpdus(pAd, ba_ctl, pBAEntry, now);
+-			}
+-
+-			ba_ctl->ba_timeout_bitmap[idx0] >>= 1;
+-			idx1++;
++	for_each_set_bit(idx0, ba_ctl->ba_timeout_bitmap, MAX_LEN_OF_BA_REC_TABLE) {
++		if (test_and_clear_bit(idx0, ba_ctl->ba_timeout_bitmap)) {
++			pBAEntry = &ba_ctl->BARecEntry[idx0];
++			ba_flush_reordering_timeout_mpdus(pAd, ba_ctl, pBAEntry, now);
+ 		}
+ 	}
+-
+-	ba_ctl->ba_timeout_check = FALSE;
++	(void)idx1;
+ }
+ 
+ void ba_timeout_monitor(PRTMP_ADAPTER pAd)
+@@ -891,7 +880,7 @@ void ba_timeout_monitor(PRTMP_ADAPTER pAd)
+ 	if (cap->rx_qm_en)
+ 		return ba_timeout_monitor_per_cpu(pAd);
+ #endif
+-	if (!ba_ctl->ba_timeout_check) {
++	if (!READ_ONCE(ba_ctl->ba_timeout_check)) {
+ 		NdisGetSystemUpTime(&now);
+ 		for (idx = 0; idx < MAX_LEN_OF_BA_REC_TABLE; idx++) {
+ 			pBAEntry = &ba_ctl->BARecEntry[idx];
+@@ -906,13 +895,16 @@ void ba_timeout_monitor(PRTMP_ADAPTER pAd)
+ #endif
+ 				{
+ 					need_check = TRUE;
+-					ba_ctl->ba_timeout_bitmap[(idx >> 5)] |= (1 << (idx % 32));
++					set_bit(idx, ba_ctl->ba_timeout_bitmap);
+ 				}
+ 
+ 			}
+ 		}
+ 
+ 		if (need_check) {
++			smp_wmb();
++			WRITE_ONCE(ba_ctl->ba_timeout_check, need_check);
++			smp_wmb();
+ #ifdef RTMP_MAC_PCI
+ 			if (IS_PCI_INF(pAd) || IS_RBUS_INF(pAd)) {
+ 				struct hdev_ctrl *hdev_ctrl = pAd->hdev_ctrl;
+@@ -926,7 +918,6 @@ void ba_timeout_monitor(PRTMP_ADAPTER pAd)
+ 					sched_ops->schedule_rx_data_done(&hif_chip->task_group);
+ 			}
+ #endif
+-			ba_ctl->ba_timeout_check = need_check;
+ 		}
+ 	}
+ }
+@@ -1595,9 +1586,9 @@ VOID peer_addba_req_action(RTMP_ADAPTER *pAd, MLME_QUEUE_ELEM *Elem)
+ 	MAC_TABLE_ENTRY *pMacEntry;
+ 	MLME_QUEUE_ELEM *addba_resp_elem;
+ 	UINT8 ba_decline = 0;
+-#ifdef DOT11W_PMF_SUPPORT
+-	STA_TR_ENTRY *tr_entry;
++	STA_TR_ENTRY *tr_entry = NULL;
+ 	struct tx_rx_ctl *tr_ctl = &pAd->tr_ctl;
++#ifdef DOT11W_PMF_SUPPORT
+ 	PFRAME_802_11 pFrame = NULL;
+ #endif /* DOT11W_PMF_SUPPORT */
+ 	struct ppdu_caps *ppdu = NULL;
+@@ -1615,6 +1606,9 @@ VOID peer_addba_req_action(RTMP_ADAPTER *pAd, MLME_QUEUE_ELEM *Elem)
+ 
+ 	pMacEntry = &pAd->MacTab.Content[Elem->Wcid];
+ 
++	if (!pMacEntry || !pMacEntry->wdev)
++		return;
++
+ 	if (pMacEntry) {
+ 		if (IS_ENTRY_CLIENT(pMacEntry)) {
+ 			if (pMacEntry->Sst != SST_ASSOC) {
+@@ -1622,16 +1616,16 @@ VOID peer_addba_req_action(RTMP_ADAPTER *pAd, MLME_QUEUE_ELEM *Elem)
+ 				return;
+ 			}
+ 
+-#ifdef DOT11W_PMF_SUPPORT
+ 			tr_entry = &tr_ctl->tr_entry[Elem->Wcid];
+-
+-			if ((pMacEntry->SecConfig.PmfCfg.UsePMFConnect == TRUE) &&
+-				(tr_entry->PortSecured != WPA_802_1X_PORT_SECURED)) {
+-				MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_BA, DBG_LVL_ERROR,
+-					"%s: PMF Connection IGNORE THIS PKT DUE TO NOT IN PORTSECURED\n", __func__);
++			if (READ_ONCE(tr_entry->PortSecured) != WPA_802_1X_PORT_SECURED) {
++				MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_BA, DBG_LVL_WARN,
++					"%s: IGNORE ADDBA REQ DUE TO NOT IN PORTSECURED (wcid=%u)\n",
++					__func__, Elem->Wcid);
+ 				return;
+ 			}
+ 
++#ifdef DOT11W_PMF_SUPPORT
++
+ 			pFrame = (PFRAME_802_11)Elem->Msg;
+ 
+ 			if ((pMacEntry->SecConfig.PmfCfg.UsePMFConnect == TRUE) &&
+@@ -1671,7 +1665,7 @@ VOID peer_addba_req_action(RTMP_ADAPTER *pAd, MLME_QUEUE_ELEM *Elem)
+ 		cfg_rx_ba_wsize = BA_WIN_SZ_64;
+ 	rec_ba_wsize = cal_rec_ba_wsize(pMacEntry, cfg_rx_ba_wsize, pAddreqFrame->BaParm.BufSize);
+ 	ppdu = wlan_config_get_ppdu_caps(pMacEntry->wdev);
+-	amsdu_supprot = (ppdu->rx_amsdu_in_ampdu_support) ? pAddreqFrame->BaParm.AMSDUSupported : 0;
++	amsdu_supprot = (ppdu && ppdu->rx_amsdu_in_ampdu_support) ? pAddreqFrame->BaParm.AMSDUSupported : 0;
+ 
+ 	/* resource management */
+ 	if (ba_resrc_rec_add(pAd, pMacEntry->wcid, pAddreqFrame->BaParm.TID, pAddreqFrame->TimeOutValue, rec_ba_wsize))
+@@ -2369,9 +2363,9 @@ VOID ba_ctl_init(RTMP_ADAPTER *pAd, struct ba_control *ba_ctl)
+ 	NdisAllocateSpinLock(pAd, &ba_ctl->BATabLock);
+ 	ba_ctl->ba_timeout_check = FALSE;
+ 	ba_ctl->dbg_flag |= SN_HISTORY;
+-	os_zero_mem((UCHAR *)&ba_ctl->ba_timeout_bitmap[0], sizeof(UINT32) * BA_TIMEOUT_BITMAP_LEN);
++	bitmap_zero(ba_ctl->ba_timeout_bitmap, MAX_LEN_OF_BA_REC_TABLE);
+ #ifdef RX_RPS_SUPPORT
+-	os_zero_mem((UCHAR *)&ba_ctl->ba_timeout_bitmap_per_cpu[0][0], sizeof(UINT32) * BA_TIMEOUT_BITMAP_LEN * NR_CPUS);
++	os_zero_mem((UCHAR *)&ba_ctl->ba_timeout_bitmap_per_cpu[0][0], sizeof(ba_ctl->ba_timeout_bitmap_per_cpu));
+ #endif
+ 	for (i = 0; i < MAX_LEN_OF_BA_REC_TABLE; i++) {
+ 		ba_ctl->BARecEntry[i].REC_BA_Status = Recipient_NONE;
+diff --git a/mt_wifi/embedded/common/bgnd_scan.c b/mt_wifi/embedded/common/bgnd_scan.c
+--- a/mt_wifi/embedded/common/bgnd_scan.c
++++ b/mt_wifi/embedded/common/bgnd_scan.c
+@@ -1243,6 +1243,12 @@ NDIS_STATUS set_ipi_scan_hist_proc(IN PRTMP_ADAPTER pAd, IN RTMP_STRING * arg)
+ 
+ 		/* clear histogram CR */
+ 		cmd_rdd_ipi_scan.u1mode = 1;
++		cmd_rdd_ipi_scan.u1Band = band_idx;
++#ifdef IPI_SCAN_WITH_PD_OFF
++		cmd_rdd_ipi_scan.u1pdSetting = 0;
++#else
++		cmd_rdd_ipi_scan.u1pdSetting = 1;
++#endif
+ 		status = mt_cmd_set_rdd_ipi_scan(pAd, &cmd_rdd_ipi_scan);
+ 
+ 		if (status == NDIS_STATUS_SUCCESS) {
+@@ -1299,9 +1305,14 @@ VOID dedicated_rx_hist_scan_timeout_action(
+ 	if (IS_MT7986(pAd) || IS_MT7981(pAd)) {
+ 		UINT8 start_idx = 0;
+ 		UINT8 i, antena_count = 1;
++		EXT_CMD_RDD_IPI_SCAN_T cmd_rdd_ipi_scan;
+ 		EXT_EVENT_RDD_IPI_SCAN rdd_ipi_scan_hist;
++		os_zero_mem(&cmd_rdd_ipi_scan, sizeof(EXT_CMD_RDD_IPI_SCAN_T));
+ 		os_zero_mem(&rdd_ipi_scan_hist, sizeof(EXT_EVENT_RDD_IPI_SCAN));
+-		mt_cmd_get_rdd_ipi_scan(pAd, &rdd_ipi_scan_hist);
++		cmd_rdd_ipi_scan.u1mode = 0;
++		cmd_rdd_ipi_scan.u1Band = pAd->BgndScanCtrl.band_idx;
++		cmd_rdd_ipi_scan.u1pdSetting = 1;
++		mt_cmd_get_rdd_ipi_scan(pAd, &cmd_rdd_ipi_scan, &rdd_ipi_scan_hist);
+ 		if (pAd->BgndScanCtrl.band_idx == 1)
+ 			start_idx = 4;
+ 
+diff --git a/mt_wifi/embedded/common/cmm_cfg.c b/mt_wifi/embedded/common/cmm_cfg.c
+--- a/mt_wifi/embedded/common/cmm_cfg.c
++++ b/mt_wifi/embedded/common/cmm_cfg.c
+@@ -1835,6 +1835,13 @@ INT RTMP_COM_IoctlHandle(
+ 	case (CMD_RTPRIV_IOCTL_COMMON)CMD_RTPRIV_IOCTL_ATE: {
+ 		struct hqa_frame *hqa_frame;
+ 		struct hqa_frame_ctrl local_hqa;
++		UINT out_len;
++
++		if (!wrq->u.data.pointer || wrq->u.data.length == 0 ||
++		    wrq->u.data.length > sizeof(*hqa_frame)) {
++			Status = -EINVAL;
++			break;
++		}
+ 
+ 		os_alloc_mem_suspend(pAd, (UCHAR **)&hqa_frame, sizeof(*hqa_frame));
+ 
+@@ -1861,9 +1868,14 @@ INT RTMP_COM_IoctlHandle(
+ 			Status = -EFAULT;
+ 			goto IOCTL_TEST_ERROR;
+ 		}
+-		wrq->u.data.length = sizeof((hqa_frame)->magic_no) + sizeof((hqa_frame)->type)
++		out_len = sizeof((hqa_frame)->magic_no) + sizeof((hqa_frame)->type)
+ 					+ sizeof((hqa_frame)->id) + sizeof((hqa_frame)->length)
+ 					+ sizeof((hqa_frame)->sequence) + OS_NTOHS((hqa_frame)->length);
++		if (out_len > sizeof(*hqa_frame)) {
++			Status = -EFAULT;
++			goto IOCTL_TEST_ERROR;
++		}
++		wrq->u.data.length = out_len;
+ 		MTWF_DBG(NULL, DBG_CAT_TEST, DBG_SUBCAT_ALL, DBG_LVL_DEBUG,
+ 			"wrq->u.data.length=%d, usr_addr=%p, hqa_addr=%p\n",
+ 			wrq->u.data.length, wrq->u.data.pointer, hqa_frame);
+@@ -1873,7 +1885,7 @@ INT RTMP_COM_IoctlHandle(
+ 			MTWF_DBG(pAd, DBG_CAT_TEST, DBG_SUBCAT_ALL, DBG_LVL_ERROR,
+ 				"copy_to_user() fail\n");
+ 			Status = -EFAULT;
+-			break;
++			goto IOCTL_TEST_ERROR;
+ 		}
+ 
+ 		/* TODO: Check sanity */
+@@ -1885,6 +1897,12 @@ IOCTL_TEST_ERROR:
+ 	case (CMD_RTPRIV_IOCTL_COMMON)CMD_RTPRIV_IOCTL_ATE: {
+ 		struct _HQA_CMD_FRAME *HqaCmdFrame;
+ 
++		if (!wrq->u.data.pointer || wrq->u.data.length == 0 ||
++		    wrq->u.data.length > sizeof(*HqaCmdFrame)) {
++			Status = -EINVAL;
++			break;
++		}
++
+ 		os_alloc_mem_suspend(pAd, (UCHAR **)&HqaCmdFrame, sizeof(*HqaCmdFrame));
+ 
+ 		if (!HqaCmdFrame) {
+@@ -10800,6 +10818,10 @@ INT Set_PBC_Proc(RTMP_ADAPTER *pAd, RTMP_STRING *arg)
+ #ifdef PS_STA_FLUSH_SUPPORT
+ INT Set_PS_Flush_Proc(RTMP_ADAPTER *pAd, RTMP_STRING *arg)
+ {
++	unsigned int flush_enable = 0;
++	unsigned int flush_total = 0;
++	unsigned int flush_per_sta = 0;
++
+ 	if (arg == NULL || strlen(arg) == 0)
+ 		goto error;
+ 
+@@ -10808,10 +10830,12 @@ INT Set_PS_Flush_Proc(RTMP_ADAPTER *pAd, RTMP_STRING *arg)
+ 		MTWF_PRINT("fPsSTAFlushManualMode=%s\n", pAd->MacTab.fPsSTAFlushManualMode ? "manual" : "dynamic");
+ 
+ 		return TRUE;
+-	} else if (sscanf(arg, "%d-%d-%d",
+-				&pAd->MacTab.fPsSTAFlushEnable,
+-				&pAd->MacTab.PsFlushThldTotalMsduNum,
+-				&pAd->MacTab.PsFlushPerStaMaxMsduNum) == 3) {
++	} else if (sscanf(arg, "%u-%u-%u",
++			  &flush_enable, &flush_total, &flush_per_sta) == 3 &&
++		   flush_total <= 0xFFFFU && flush_per_sta <= 0xFFFFU) {
++		pAd->MacTab.fPsSTAFlushEnable = flush_enable ? TRUE : FALSE;
++		pAd->MacTab.PsFlushThldTotalMsduNum = (UINT16)flush_total;
++		pAd->MacTab.PsFlushPerStaMaxMsduNum = (UINT16)flush_per_sta;
+ 		pAd->MacTab.fPsSTAFlushManualMode = TRUE;
+ 		MtCmdPsStaFlushCtrl(pAd);
+ 		MTWF_PRINT("fPsSTAFlushEnable=%d, PsFlushThldTotalMsduNum=%d, PsFlushPerStaMaxMsduNum=%d\n",
+diff --git a/mt_wifi/embedded/common/cmm_data.c b/mt_wifi/embedded/common/cmm_data.c
+--- a/mt_wifi/embedded/common/cmm_data.c
++++ b/mt_wifi/embedded/common/cmm_data.c
+@@ -273,7 +273,22 @@ PNDIS_PACKET RtmpVlanPktCopy(PRTMP_ADAPTER pAd, struct wifi_dev *wdev, PNDIS_PAC
+ {
+ 	struct sk_buff *skb = NULL;
+ 	PNDIS_PACKET pkt_copy = NULL;
+-	struct net_device *net_dev = wdev->if_dev;
++	struct net_device *net_dev;
++
++	if (!wdev || !pkt)
++		return NULL;
++
++	net_dev = wdev->if_dev;
++	skb = RTPKT_TO_OSPKT(pkt);
++
++	if (skb && !skb_shared(skb) &&
++	    !skb_cow_head(skb, LENGTH_802_1Q) &&
++	    !skb_ensure_writable(skb, min_t(unsigned int, skb->len, LENGTH_802_3 + LENGTH_802_1Q))) {
++		skb->dev = net_dev;
++		RTMP_SET_PACKET_WDEV(pkt, wdev->wdev_idx);
++		RTMP_SET_PACKET_WCID(pkt, MAX_LEN_OF_MAC_TABLE);
++		return pkt;
++	}
+ 
+ 	/*why change skb_unshare to skb_copy:*/
+ 	/*if skb_copy allocate skb buffer fail, skb_unshare still kfree_skb(old_pkt) and return NULL.*/
+@@ -342,6 +357,7 @@ static int ap_fp_tx_pkt_vlan_tag_handle(RTMP_ADAPTER *pAd, struct wifi_dev *wdev
+ 		UINT16 tci = (wdev->VLAN_Priority<<(CFI_LEN + VID_LEN)) | wdev->VLAN_VID; /*CFI = 0*/
+ 
+ 		pkt = RtmpOsVLANInsertTag(pkt, tci);
++		*pPkt = pkt;
+ 		if (pkt == NULL) {
+ 			MTWF_DBG(pAd, DBG_CAT_TX, DBG_SUBCAT_ALL, DBG_LVL_ERROR,
+ 				"%s():vlan insert tag fail!!\n", __func__);
+@@ -1543,7 +1559,8 @@ INT send_data_pkt(RTMP_ADAPTER *pAd, struct wifi_dev *wdev, PNDIS_PACKET pkt)
+ 	if (pAd->CommonCfg.bEnableVlan && IS_ASIC_CAP(pAd, fASIC_CAP_MCU_OFFLOAD)) {
+ 		allowed = ap_fp_tx_pkt_vlan_tag_handle(pAd, wdev, &pkt);
+ 		if (!allowed) {
+-			RELEASE_NDIS_PACKET(pAd, pkt, NDIS_STATUS_FAILURE);
++			if (pkt)
++				RELEASE_NDIS_PACKET(pAd, pkt, NDIS_STATUS_FAILURE);
+ 			ret = NDIS_STATUS_FAILURE;
+ 			return ret;
+ 		}
+@@ -3342,6 +3359,12 @@ UINT deaggregate_amsdu_announce(
+ 	}
+ 
+ 	wdev = pAd->wdev_list[wdev_idx];
++	if (!wdev) {
++		MTWF_DBG(pAd, DBG_CAT_RX, DBG_SUBCAT_ALL, DBG_LVL_ERROR, "%s():NULL wdev(%d)\n", __func__, wdev_idx);
++		tr_cnt->rx_invalid_wdev++;
++		RELEASE_NDIS_PACKET(pAd, pPacket, NDIS_STATUS_FAILURE);
++		return 0;
++	}
+ 	/* only MBssid support VLAN.*/
+ 	VLAN_Size = (wdev->VLAN_VID != 0) ? LENGTH_802_1Q : 0;
+ 	nMSDU = 0;
+@@ -3354,7 +3377,7 @@ UINT deaggregate_amsdu_announce(
+ 		PayloadSize = pAMSDUsubheader->Octet[1] + (pAMSDUsubheader->Octet[0] << 8);
+ 		SubFrameSize = PayloadSize + LENGTH_802_3;
+ 
+-		if ((DataSize < SubFrameSize) || (PayloadSize > 1518))
++		if ((DataSize < SubFrameSize) || (PayloadSize == 0) || (PayloadSize > 1518))
+ 			break;
+ 
+ 		pPayload = pData + LENGTH_802_3;
+@@ -3368,9 +3391,16 @@ UINT deaggregate_amsdu_announce(
+ 		   ) {
+ 			MLME_QUEUE_ELEM *Elem;
+ 
++			if (PayloadSize > (MAX_LEN_OF_MLME_BUFFER - (LENGTH_802_11 + LENGTH_802_1_H)))
++				break;
++
+ 			os_alloc_mem(pAd, (UCHAR **)&Elem, sizeof(MLME_QUEUE_ELEM));
+ 
+-			if (Elem != NULL) {
++			if (!Elem)
++				break;
++
++			NdisZeroMemory(Elem, sizeof(MLME_QUEUE_ELEM));
++			{
+ 				struct wifi_dev_ops *ops = wdev->wdev_ops;
+ 				MAC_TABLE_ENTRY *pEntry;
+ 
+@@ -3395,13 +3425,16 @@ UINT deaggregate_amsdu_announce(
+ #ifdef CONFIG_AP_SUPPORT
+ 		IF_DEV_CONFIG_OPMODE_ON_AP(pAd)
+ 		{
+-			if (pRemovedLLCSNAP) {
+-				pPayload -= (LENGTH_802_3 + VLAN_Size);
+-				PayloadSize += (LENGTH_802_3 + VLAN_Size);
+-			} else {
+-				pPayload -= VLAN_Size;
+-				PayloadSize += VLAN_Size;
++			ULONG rewind_len = LENGTH_802_3 + VLAN_Size;
++
++			if (!GET_OS_PKT_HEAD(pPacket) || (pPayload < GET_OS_PKT_HEAD(pPacket)) ||
++				((ULONG)(pPayload - GET_OS_PKT_HEAD(pPacket)) < rewind_len)) {
++				MTWF_DBG(pAd, DBG_CAT_RX, DBG_SUBCAT_ALL, DBG_LVL_ERROR,
++					"%s(): insufficient AP AMSDU headroom\n", __func__);
++				break;
+ 			}
++			pPayload -= rewind_len;
++			PayloadSize += rewind_len;
+ 
+ 			WDEV_VLAN_INFO_GET(pAd, VLAN_VID, VLAN_Priority, wdev);
+ 			RT_VLAN_8023_HEADER_COPY(pAd, VLAN_VID, VLAN_Priority,
+@@ -3412,11 +3445,15 @@ UINT deaggregate_amsdu_announce(
+ 
+ #ifdef CONFIG_STA_SUPPORT
+ 		IF_DEV_CONFIG_OPMODE_ON_STA(pAd) {
+-			if (pRemovedLLCSNAP) {
+-				pPayload -= LENGTH_802_3;
+-				PayloadSize += LENGTH_802_3;
+-				NdisMoveMemory(pPayload, &Header802_3[0], LENGTH_802_3);
++			if (!GET_OS_PKT_HEAD(pPacket) || (pPayload < GET_OS_PKT_HEAD(pPacket)) ||
++				((ULONG)(pPayload - GET_OS_PKT_HEAD(pPacket)) < LENGTH_802_3)) {
++				MTWF_DBG(pAd, DBG_CAT_RX, DBG_SUBCAT_ALL, DBG_LVL_ERROR,
++					"%s(): insufficient STA AMSDU headroom\n", __func__);
++				break;
+ 			}
++			pPayload -= LENGTH_802_3;
++			PayloadSize += LENGTH_802_3;
++			NdisMoveMemory(pPayload, &Header802_3[0], LENGTH_802_3);
+ 		}
+ #endif /* CONFIG_STA_SUPPORT */
+ 
+@@ -3431,7 +3468,7 @@ UINT deaggregate_amsdu_announce(
+ 		/* align SubFrameSize up to multiple of 4*/
+ 		SubFrameSize = (SubFrameSize + 3) & (~0x3);
+ 
+-		if (SubFrameSize > 1528 || SubFrameSize < 32)
++		if (SubFrameSize > ((1518 + LENGTH_802_3 + 3) & (~0x3)) || SubFrameSize < LENGTH_802_3)
+ 			break;
+ 
+ 		if (DataSize > SubFrameSize) {
+@@ -3467,7 +3504,12 @@ VOID indicate_amsdu_pkt(RTMP_ADAPTER *pAd, RX_BLK *pRxBlk, UCHAR wdev_idx)
+ #if defined(MT_DMAC)
+ 	if (IS_MT7663(pAd) || IS_MT7626(pAd) || IS_MT7615(pAd)  || IS_MT7622(pAd)) {
+ 	/* this is for mt_dmac define , and mtf_trans_rxd_into_rxblk() of mt_fmac already skip the HO (Header Offset) */
+-		if ((rx_base->RxD1.HdrOffset == 1) && (rx_base->RxD1.PayloadFmt != 0) && (rx_base->RxD1.HdrTranslation == 0)) {
++		if (rx_base && (rx_base->RxD1.HdrOffset == 1) && (rx_base->RxD1.PayloadFmt != 0) && (rx_base->RxD1.HdrTranslation == 0)) {
++			if (pRxBlk->DataSize < 2) {
++				tr_cnt->rx_invalid_pkt_len++;
++				RELEASE_NDIS_PACKET(pAd, pRxBlk->pRxPacket, NDIS_STATUS_FAILURE);
++				return;
++			}
+ 			pRxBlk->pData += 2;
+ 			pRxBlk->DataSize -= 2;
+ 		}
+@@ -4009,6 +4051,37 @@ VOID indicate_ampdu_pkt(RTMP_ADAPTER *pAd, RX_BLK *rx_blk, UCHAR wdev_idx)
+ 		ba_reorder(pAd, rx_blk, wdev_idx);
+ }
+ 
++static BOOLEAN frag_buffer_has_room(PNDIS_PACKET packet, ULONG offset, ULONG len)
++{
++	UCHAR *data;
++	UCHAR *end;
++	ULONG capacity;
++
++	if (!packet)
++		return FALSE;
++
++	data = GET_OS_PKT_DATAPTR(packet);
++	end = skb_end_pointer(RTPKT_TO_OSPKT(packet));
++	if (!data || !end || end < data)
++		return FALSE;
++
++	capacity = (ULONG)(end - data);
++	if (offset > capacity)
++		return FALSE;
++
++	return len <= (capacity - offset);
++}
++
++static BOOLEAN frag_sec_mode_encrypted(UINT8 sec_mode)
++{
++	return (sec_mode == WTBL_CIPHER_TKIP_MIC) ||
++		(sec_mode == WTBL_CIPHER_TKIP_NO_MIC) ||
++		(sec_mode == WTBL_CIPHER_CCMP_128_PMF) ||
++		(sec_mode == WTBL_CIPHER_CCMP_256) ||
++		(sec_mode == WTBL_CIPHER_GCMP_128) ||
++		(sec_mode == WTBL_CIPHER_GCMP_256);
++}
++
+ VOID de_fragment_data_pkt(RTMP_ADAPTER *pAd, RX_BLK *pRxBlk)
+ {
+ 	FRAME_CONTROL *FC = (FRAME_CONTROL *)pRxBlk->FC;
+@@ -4017,10 +4090,11 @@ VOID de_fragment_data_pkt(RTMP_ADAPTER *pAd, RX_BLK *pRxBlk)
+ 	PNDIS_PACKET pRetPacket = NULL;
+ 	UCHAR *pFragBuffer = NULL;
+ 	BOOLEAN bReassDone = FALSE;
+-	UCHAR HeaderRoom = 0;
++	ULONG HeaderRoom = 0;
+ 	RXWI_STRUC *pRxWI = pRxBlk->pRxWI;
+ 	struct _RTMP_CHIP_CAP *cap = hc_get_chip_cap(pAd->hdev_ctrl);
+ 	UINT8 RXWISize = cap->RXWISize;
++	struct tr_counter *tr_cnt = &pAd->tr_ctl.tr_cnt;
+ 	/* TODO: shiang-MT7603, fix me for this function work in MT series chips */
+ #ifdef MT_MAC
+ 
+@@ -4028,7 +4102,13 @@ VOID de_fragment_data_pkt(RTMP_ADAPTER *pAd, RX_BLK *pRxBlk)
+ 		RXWISize = 0;
+ 
+ #endif /* MT_MAC */
+-	HeaderRoom = pData - pRxBlk->FC;
++	if (!pData || !FC) {
++		MTWF_DBG(pAd, DBG_CAT_RX, DBG_SUBCAT_ALL, DBG_LVL_ERROR,
++			"Invalid fragment data pointers\n");
++		tr_cnt->rx_invalid_pkt_len++;
++		RESET_FRAGFRAME(pAd->FragFrame);
++		goto done;
++	}
+ 
+ 	MTWF_DBG(pAd, DBG_CAT_RX, DBG_SUBCAT_ALL, DBG_LVL_INFO, "de_fragment_data_pkt: SN:%d,"
+ 		"FN:%d,PN:%llu, sec_mode: %d, cm:%d \n",
+@@ -4040,34 +4120,77 @@ VOID de_fragment_data_pkt(RTMP_ADAPTER *pAd, RX_BLK *pRxBlk)
+ 		/* Frag. Number is 0 : First frag or only one pkt*/
+ 		/* the first pkt of fragment, record it.*/
+ 		if (FC->MoreFrag && pAd->FragFrame.pFragPacket) {
++			RESET_FRAGFRAME(pAd->FragFrame);
+ 			pFragBuffer = GET_OS_PKT_DATAPTR(pAd->FragFrame.pFragPacket);
+ #ifdef HDR_TRANS_RX_SUPPORT
+ 			if (RX_BLK_TEST_FLAG(pRxBlk, fRX_HDR_TRANS)) {
+-				pAd->FragFrame.RxSize = DataSize + RXWISize;
+-				NdisMoveMemory(pFragBuffer, pRxWI, RXWISize);
+-				NdisMoveMemory(pFragBuffer + RXWISize, pData, pAd->FragFrame.RxSize);
++				if ((DataSize < LENGTH_802_3) || ((ULONG)DataSize > MAX_FRAME_SIZE)) {
++					MTWF_DBG(pAd, DBG_CAT_RX, DBG_SUBCAT_ALL, DBG_LVL_ERROR,
++						"First fragment HDR_TRANS invalid length (%u)\n", DataSize);
++					tr_cnt->rx_invalid_pkt_len++;
++					RESET_FRAGFRAME(pAd->FragFrame);
++					goto done;
++				}
++				pAd->FragFrame.RxSize = (ULONG)DataSize + RXWISize;
++				if (!frag_buffer_has_room(pAd->FragFrame.pFragPacket, 0,
++						pAd->FragFrame.RxSize) || (RXWISize && !pRxWI)) {
++					MTWF_DBG(pAd, DBG_CAT_RX, DBG_SUBCAT_ALL, DBG_LVL_ERROR,
++						"First fragment exceeds reassembly buffer\n");
++					tr_cnt->rx_invalid_pkt_len++;
++					RESET_FRAGFRAME(pAd->FragFrame);
++					goto done;
++				}
++				if (RXWISize)
++					NdisMoveMemory(pFragBuffer, pRxWI, RXWISize);
++				if (DataSize)
++					NdisMoveMemory(pFragBuffer + RXWISize, pData, DataSize);
+ 				pAd->FragFrame.Header_802_3 = TRUE;
++				pAd->FragFrame.HeaderRoom = 0;
+ 			} else
+ #endif /* HDR_TRANS_RX_SUPPORT */
+ 			{
+-				pAd->FragFrame.RxSize = DataSize + HeaderRoom + RXWISize;
+-				NdisMoveMemory(pFragBuffer, pRxWI, RXWISize);
+-				NdisMoveMemory(pFragBuffer + RXWISize, FC, pAd->FragFrame.RxSize - RXWISize);
++				ULONG copy_len;
++
++				if ((pData < pRxBlk->FC) ||
++					((ULONG)(pData - pRxBlk->FC) < LENGTH_802_11) ||
++					((ULONG)DataSize > MAX_FRAME_SIZE) ||
++					((ULONG)(pData - pRxBlk->FC) > (ULONG)MAX_FRAME_SIZE - DataSize)) {
++					MTWF_DBG(pAd, DBG_CAT_RX, DBG_SUBCAT_ALL, DBG_LVL_ERROR,
++						"First fragment exceeds maximum frame size or invalid header\n");
++					tr_cnt->rx_invalid_pkt_len++;
++					RESET_FRAGFRAME(pAd->FragFrame);
++					goto done;
++				}
++				HeaderRoom = (ULONG)(pData - pRxBlk->FC);
++				copy_len = HeaderRoom + DataSize;
++				pAd->FragFrame.RxSize = copy_len + RXWISize;
++				if (!frag_buffer_has_room(pAd->FragFrame.pFragPacket, 0,
++						pAd->FragFrame.RxSize) || (RXWISize && !pRxWI)) {
++					MTWF_DBG(pAd, DBG_CAT_RX, DBG_SUBCAT_ALL, DBG_LVL_ERROR,
++						"First fragment exceeds reassembly buffer\n");
++					tr_cnt->rx_invalid_pkt_len++;
++					RESET_FRAGFRAME(pAd->FragFrame);
++					goto done;
++				}
++				if (RXWISize)
++					NdisMoveMemory(pFragBuffer, pRxWI, RXWISize);
++				if (copy_len)
++					NdisMoveMemory(pFragBuffer + RXWISize, FC, copy_len);
+ 				pAd->FragFrame.Header_802_3 = FALSE;
++				pAd->FragFrame.HeaderRoom = HeaderRoom;
+ 			}
+ 
+ 			pAd->FragFrame.Sequence = pRxBlk->SN;
+ 			pAd->FragFrame.LastFrag = pRxBlk->FN;	   /* Should be 0*/
+ 			pAd->FragFrame.wcid = pRxBlk->wcid;	   /* to tell from the fragment Buffer from which STA */
+-			if ((pRxBlk->sec_mode == WTBL_CIPHER_TKIP_MIC) ||
+-				(pRxBlk->sec_mode == WTBL_CIPHER_TKIP_NO_MIC) ||
+-				(pRxBlk->sec_mode == WTBL_CIPHER_CCMP_128_PMF) ||
+-				(pRxBlk->sec_mode == WTBL_CIPHER_CCMP_256) ||
+-				(pRxBlk->sec_mode == WTBL_CIPHER_GCMP_128) ||
+-				(pRxBlk->sec_mode == WTBL_CIPHER_GCMP_256)) {
++			if (frag_sec_mode_encrypted(pRxBlk->sec_mode)) {
+ 				pAd->FragFrame.sec_on = TRUE;
+ 				pAd->FragFrame.sec_mode = pRxBlk->sec_mode;
+ 				pAd->FragFrame.LastPN = pRxBlk->CCMP_PN;
++			} else {
++				pAd->FragFrame.sec_on = FALSE;
++				pAd->FragFrame.sec_mode = pRxBlk->sec_mode;
++				pAd->FragFrame.LastPN = 0;
+ 			}
+ #ifdef FRAG_ATTACK_SUPPORT
+ 			if (IS_WCID_VALID(pAd, pRxBlk->wcid)) {
+@@ -4086,6 +4209,8 @@ VOID de_fragment_data_pkt(RTMP_ADAPTER *pAd, RX_BLK *pRxBlk)
+ 		} else if (!pAd->FragFrame.pFragPacket)
+ 			MTWF_DBG(pAd, DBG_CAT_RX, DBG_SUBCAT_ALL, DBG_LVL_DEBUG, "ERR: pAd->FragFrame.pFragPacket is NULL.\n");
+ 		} else {
++		BOOLEAN is_enc = frag_sec_mode_encrypted(pRxBlk->sec_mode);
++		ULONG fragment_limit = (ULONG)MAX_FRAME_SIZE + RXWISize;
+ #ifdef FRAG_ATTACK_SUPPORT
+ 			MAC_TABLE_ENTRY *pEntry = NULL;
+ 			UCHAR *frag_key = NULL;
+@@ -4097,12 +4222,19 @@ VOID de_fragment_data_pkt(RTMP_ADAPTER *pAd, RX_BLK *pRxBlk)
+ 			}
+ #endif
+ 		/*Middle & End of fragment*/
+-		if ((pRxBlk->SN != pAd->FragFrame.Sequence) ||
++		if ((pAd->FragFrame.RxSize == 0) ||
++			(pRxBlk->wcid != pAd->FragFrame.wcid) ||
++			(pRxBlk->SN != pAd->FragFrame.Sequence) ||
+ 			(pRxBlk->FN != (pAd->FragFrame.LastFrag + 1)) ||
+-			((pAd->FragFrame.sec_on) && (pAd->FragFrame.sec_mode == pRxBlk->sec_mode) &&
+-			((pRxBlk->CCMP_PN != (pAd->FragFrame.LastPN + 1))
++			(pAd->FragFrame.sec_on != is_enc) ||
++			(pAd->FragFrame.sec_mode != pRxBlk->sec_mode) ||
++			(!RX_BLK_TEST_FLAG(pRxBlk, fRX_HDR_TRANS) &&
++			 ((pAd->FragFrame.sec_on || pAd->FragFrame.sec_mode != WTBL_CIPHER_NONE) ?
++			  !FC->Wep : FC->Wep)) ||
++			((pAd->FragFrame.sec_on) &&
++			 ((pRxBlk->CCMP_PN != (pAd->FragFrame.LastPN + 1))
+ #ifdef FRAG_ATTACK_SUPPORT
+-			|| (pEntry && NdisCmpMemory(pAd->FragFrame.key, frag_key, 4))
++			|| (!pEntry || NdisCmpMemory(pAd->FragFrame.key, frag_key, 4))
+ #endif
+ 			))) {
+ 			/* Fragment is not the same sequence or out of fragment number order*/
+@@ -4119,31 +4251,42 @@ VOID de_fragment_data_pkt(RTMP_ADAPTER *pAd, RX_BLK *pRxBlk)
+ 					 frag_key[0], frag_key[1], frag_key[2], frag_key[3]);
+ 			}
+ #endif
++			tr_cnt->rx_invalid_pkt_len++;
+ 			RESET_FRAGFRAME(pAd->FragFrame);
+ 
+ 			goto done;
+ 		}
+-		/* Fix MT5396 crash issue when Rx fragmentation frame for Wi-Fi TGn 5.2.4 & 5.2.13 test items. */
+-		/* else if ((pAd->FragFrame.RxSize + DataSize) > MAX_FRAME_SIZE) */
+-		else if ((pAd->FragFrame.RxSize + DataSize) > MAX_FRAME_SIZE + RXWISize) {
++		if (!pAd->FragFrame.pFragPacket ||
++			pAd->FragFrame.RxSize > fragment_limit ||
++			(ULONG)DataSize > fragment_limit - pAd->FragFrame.RxSize ||
++			!frag_buffer_has_room(pAd->FragFrame.pFragPacket,
++				pAd->FragFrame.RxSize, DataSize)) {
+ 			/* Fragment frame is too large, it exeeds the maximum frame size.*/
+ 			/* Reset Fragment control blk*/
+ 			RESET_FRAGFRAME(pAd->FragFrame);
+-			MTWF_DBG(pAd, DBG_CAT_RX, DBG_SUBCAT_ALL, DBG_LVL_ERROR, "Fragment frame is too large, it exeeds the maximum frame size.\n");
++			MTWF_DBG(pAd, DBG_CAT_RX, DBG_SUBCAT_ALL, DBG_LVL_ERROR,
++				"Fragment frame exceeds reassembly buffer or maximum frame size.\n");
++			tr_cnt->rx_invalid_pkt_len++;
+ 			goto done;
+ 		}
+ 
+ 		/* Broadcom AP(BCM94704AGR) will send out LLC in fragment's packet, LLC only can accpet at first fragment.*/
+ 		/* In this case, we will drop it.*/
+-		if (NdisEqualMemory(pData, SNAP_802_1H, sizeof(SNAP_802_1H))) {
+-			MTWF_DBG(pAd, DBG_CAT_RX, DBG_SUBCAT_ALL, DBG_LVL_ERROR, "Find another LLC at Middle or End fragment(SN=%d, Frag=%d)\n", pRxBlk->SN, pRxBlk->FN);
++		if (DataSize >= sizeof(SNAP_802_1H) &&
++			NdisEqualMemory(pData, SNAP_802_1H, sizeof(SNAP_802_1H))) {
++			MTWF_DBG(pAd, DBG_CAT_RX, DBG_SUBCAT_ALL, DBG_LVL_ERROR,
++				"Find another LLC at Middle or End fragment(SN=%d, Frag=%d)\n",
++				pRxBlk->SN, pRxBlk->FN);
++			tr_cnt->rx_invalid_pkt_len++;
++			RESET_FRAGFRAME(pAd->FragFrame);
+ 			goto done;
+ 		}
+ 
+ 		pFragBuffer = GET_OS_PKT_DATAPTR(pAd->FragFrame.pFragPacket);
+ 		/* concatenate this fragment into the re-assembly buffer*/
+-		NdisMoveMemory((pFragBuffer + pAd->FragFrame.RxSize), pData, DataSize);
+-		pAd->FragFrame.RxSize  += DataSize;
++		if (DataSize)
++			NdisMoveMemory((pFragBuffer + pAd->FragFrame.RxSize), pData, DataSize);
++		pAd->FragFrame.RxSize += DataSize;
+ 		pAd->FragFrame.LastFrag = pRxBlk->FN;	   /* Update fragment number*/
+ 		pAd->FragFrame.LastPN = pRxBlk->CCMP_PN;
+ 
+@@ -4160,46 +4303,87 @@ done:
+ 	/* return defragmented packet if packet is reassembled completely*/
+ 	/* otherwise return NULL*/
+ 	if (bReassDone) {
+-		PNDIS_PACKET pNewFragPacket;
++		PNDIS_PACKET pNewFragPacket = NULL;
++		ULONG reassembled_len = pAd->FragFrame.RxSize;
++		ULONG payload_len = 0;
++
++		HeaderRoom = pAd->FragFrame.HeaderRoom;
++		if (!pAd->FragFrame.pFragPacket ||
++			reassembled_len < RXWISize ||
++			!frag_buffer_has_room(pAd->FragFrame.pFragPacket, 0, reassembled_len)) {
++			RESET_FRAGFRAME(pAd->FragFrame);
++			tr_cnt->rx_invalid_pkt_len++;
++			return;
++		}
++#ifdef HDR_TRANS_RX_SUPPORT
++		if (pAd->FragFrame.Header_802_3) {
++			payload_len = reassembled_len - RXWISize;
++			if ((payload_len < LENGTH_802_3) || (payload_len > MAX_FRAME_SIZE)) {
++				RESET_FRAGFRAME(pAd->FragFrame);
++				tr_cnt->rx_invalid_pkt_len++;
++				return;
++			}
++		} else
++#endif /* HDR_TRANS_RX_SUPPORT */
++		{
++			if ((HeaderRoom < LENGTH_802_11) ||
++				(reassembled_len < (ULONG)RXWISize + HeaderRoom)) {
++				RESET_FRAGFRAME(pAd->FragFrame);
++				tr_cnt->rx_invalid_pkt_len++;
++				return;
++			}
++			payload_len = reassembled_len - RXWISize - HeaderRoom;
++			if (payload_len > MAX_FRAME_SIZE) {
++				RESET_FRAGFRAME(pAd->FragFrame);
++				tr_cnt->rx_invalid_pkt_len++;
++				return;
++			}
++		}
++
+ 		/* allocate a new packet buffer for fragment*/
+ 		pNewFragPacket = RTMP_AllocateFragPacketBuffer(pAd, RX_BUFFER_NORMSIZE);
+ 
+ 		if (pNewFragPacket) {
++			UCHAR *pkt_base;
++
+ 			/* update RxBlk*/
+ 			pRetPacket = pAd->FragFrame.pFragPacket;
+-			/* Fix MT5396 crash issue when Rx fragmentation frame for Wi-Fi TGn 5.2.4 & 5.2.13 test items. */
+-			/* pRxBlk->pHeader = (PHEADER_802_11) GET_OS_PKT_DATAPTR(pRetPacket); */
+-			/* pRxBlk->pData = (UCHAR *)pRxBlk->pHeader + HeaderRoom; */
+-			/* pRxBlk->DataSize = pAd->FragFrame.RxSize - HeaderRoom; */
+-			/* pRxBlk->pRxPacket = pRetPacket; */
+-			pRxBlk->pRxWI = (RXWI_STRUC *) GET_OS_PKT_DATAPTR(pRetPacket);
++			pkt_base = GET_OS_PKT_DATAPTR(pRetPacket);
++			pRxBlk->pRxWI = (RXWI_STRUC *)pkt_base;
+ #ifdef HDR_TRANS_RX_SUPPORT
+-
+ 			if (pAd->FragFrame.Header_802_3) {
+-				pRxBlk->pData =	GET_OS_PKT_DATAPTR(pRetPacket) + RXWISize;
+-				pRxBlk->DataSize = pAd->FragFrame.RxSize - RXWISize;
++				pRxBlk->pData = pkt_base + RXWISize;
++				pRxBlk->DataSize = (USHORT)payload_len;
++				pRxBlk->FC = NULL;
++				SET_OS_PKT_DATAPTR(pRetPacket, pRxBlk->pData);
++				SET_OS_PKT_DATATAIL(pRetPacket, pRxBlk->DataSize);
++				SET_OS_PKT_LEN(pRetPacket, pRxBlk->DataSize);
++				RX_BLK_SET_FLAG(pRxBlk, fRX_HDR_TRANS);
+ 			} else
+ #endif /* HDR_TRANS_RX_SUPPORT */
+ 			{
+-				pRxBlk->pData =	GET_OS_PKT_DATAPTR(pRetPacket) + HeaderRoom + RXWISize;
+-				pRxBlk->DataSize = pAd->FragFrame.RxSize - HeaderRoom - RXWISize;
++				FRAME_CONTROL *reass_fc;
++
++				pRxBlk->FC = pkt_base + RXWISize;
++				pRxBlk->pData = pRxBlk->FC + HeaderRoom;
++				pRxBlk->DataSize = (USHORT)payload_len;
++				reass_fc = (FRAME_CONTROL *)pRxBlk->FC;
++				pRxBlk->Addr1 = pRxBlk->FC + 4;
++				pRxBlk->Addr2 = pRxBlk->FC + 10;
++				pRxBlk->Addr3 = pRxBlk->FC + 16;
++				if (reass_fc->ToDs && reass_fc->FrDs &&
++					(HeaderRoom >= LENGTH_802_11_WITH_ADDR4))
++					pRxBlk->Addr4 = pRxBlk->FC + 24;
++				else
++					pRxBlk->Addr4 = NULL;
++				RX_BLK_CLEAR_FLAG(pRxBlk, fRX_HDR_TRANS);
+ 			}
+ 
++			pRxBlk->rmac_info = NULL;
++			RX_BLK_CLEAR_FLAG(pRxBlk, fRX_AMSDU);
+ 			pRxBlk->pRxPacket = pRetPacket;
+-#ifdef HDR_TRANS_RX_SUPPORT
+-
+-			if (pAd->FragFrame.Header_802_3) {
+-				struct sk_buff *pOSPkt;
+-
+-				pOSPkt = RTPKT_TO_OSPKT(pRxBlk->pRxPacket);
+-				pOSPkt->data = pRxBlk->pData;
+-				pOSPkt->len = pRxBlk->DataSize;
+-				RX_BLK_SET_FLAG(pRxBlk, fRX_HDR_TRANS);
+-				pAd->FragFrame.Header_802_3 = FALSE;
+-			}
+-
+-#endif /* HDR_TRANS_RX_SUPPORT */
+ 			pAd->FragFrame.pFragPacket = pNewFragPacket;
++			RESET_FRAGFRAME(pAd->FragFrame);
+ 		} else
+ 			RESET_FRAGFRAME(pAd->FragFrame);
+ 	}
+@@ -6106,7 +6290,7 @@ VOID rx_data_frm_announce(
+ 	/* non-EAP frame */
+ 	if (pEntry) {
+ 		if (!RTMPCheckWPAframe(pAd, pEntry, pData, data_len, wdev_idx, eth_frame)) {
+-			if (RX_BLK_TEST_FLAG(pRxBlk, fRX_CM) && FC && (FC->Type == FC_TYPE_DATA) && (pRxBlk->DataSize) && (FC->Wep)) {
++			if (RX_BLK_TEST_FLAG(pRxBlk, fRX_CM) && FC && (FC->Type == FC_TYPE_DATA) && (pRxBlk->DataSize)) {
+ 				MTWF_DBG(pAd, DBG_CAT_RX, DBG_SUBCAT_ALL, DBG_LVL_INFO, "%s: CM, wcid=%d\n",
+ 							__func__, pRxBlk->wcid);
+ 				MTWF_DBG(pAd, DBG_CAT_RX, DBG_SUBCAT_ALL, DBG_LVL_INFO, "Addr1="MACSTR"\t",
+@@ -6178,24 +6362,43 @@ VOID rx_data_frm_announce(
+ #endif /* CONFIG_STA_SUPPORT */
+ 
+ #ifdef CONFIG_AP_SUPPORT
+-
+-			/* drop all non-EAP DATA frame before peer's Port-Access-Control is secured */
+ 			if ((pEntry->wdev->wdev_type == WDEV_TYPE_AP || pEntry->wdev->wdev_type == WDEV_TYPE_GO) &&
+-					IS_ENTRY_CLIENT(pEntry) && (pEntry->PrivacyFilter == Ndis802_11PrivFilter8021xWEP)) {
+-				/*
+-				   If	1) no any EAP frame is received within 5 sec and
+-				   2) an encrypted non-EAP frame from peer associated STA is received,
+-				   AP would send de-authentication to this STA.
+-				 */
+-				if (FC != NULL && FC->Wep &&
+-						pEntry->StaConnectTime > 5 && pEntry->SecConfig.Handshake.WpaState < AS_AUTHENTICATION2) {
+-					MTWF_DBG(pAd, DBG_CAT_RX, DBG_SUBCAT_ALL, DBG_LVL_WARN, "==> De-Auth this STA("MACSTR")\n",
+-								MAC2STR(pEntry->Addr));
+-					MlmeDeAuthAction(pAd, pEntry, REASON_NO_LONGER_VALID, FALSE);
++					IS_ENTRY_CLIENT(pEntry)) {
++				STA_TR_ENTRY *tr_entry = IS_TR_WCID_VALID(pAd, pEntry->tr_tb_idx) ?
++					&pAd->tr_ctl.tr_entry[pEntry->tr_tb_idx] : NULL;
++
++				/* drop all non-EAP DATA frame before peer's Port-Access-Control is secured */
++				if ((pEntry->PrivacyFilter == Ndis802_11PrivFilter8021xWEP) ||
++				    !tr_entry ||
++				    (READ_ONCE(tr_entry->PortSecured) != WPA_802_1X_PORT_SECURED)) {
++					/*
++					   If	1) no any EAP frame is received within 5 sec and
++					   2) an encrypted non-EAP frame from peer associated STA is received,
++					   AP would send de-authentication to this STA.
++					 */
++					if (pEntry->PrivacyFilter == Ndis802_11PrivFilter8021xWEP &&
++					    FC != NULL && FC->Wep &&
++					    pEntry->StaConnectTime > 5 &&
++					    pEntry->SecConfig.Handshake.WpaState < AS_AUTHENTICATION2) {
++						MTWF_DBG(pAd, DBG_CAT_RX, DBG_SUBCAT_ALL, DBG_LVL_WARN, "==> De-Auth this STA("MACSTR")\n",
++									MAC2STR(pEntry->Addr));
++						MlmeDeAuthAction(pAd, pEntry, REASON_NO_LONGER_VALID, FALSE);
++					}
++
++					RELEASE_NDIS_PACKET(pAd, pRxBlk->pRxPacket, NDIS_STATUS_FAILURE);
++					return;
+ 				}
+ 
+-				RELEASE_NDIS_PACKET(pAd, pRxBlk->pRxPacket, NDIS_STATUS_FAILURE);
+-				return;
++				if (pEntry->SecConfig.PairwiseCipher != 0 &&
++				    !IS_CIPHER_NONE(pEntry->SecConfig.PairwiseCipher) &&
++#ifdef SW_CONNECT_SUPPORT
++				    !tr_entry->bSw &&
++#endif
++				    !RX_BLK_TEST_FLAG(pRxBlk, fRX_HDR_TRANS) &&
++				    FC && !FC->Wep) {
++					RELEASE_NDIS_PACKET(pAd, pRxBlk->pRxPacket, NDIS_STATUS_FAILURE);
++					return;
++				}
+ 			}
+ 
+ #endif /* CONFIG_AP_SUPPORT */
+@@ -6258,7 +6461,6 @@ VOID rx_data_frm_announce(
+ 					pAd->WlanCounters[bandIdx].bcPktsRx.QuadPart++;
+ #endif
+ 				} else {
+-					pMbss->mcPktsRx++;
+ #ifdef TR181_SUPPORT
+ 					pAd->WlanCounters[bandIdx].mcPktsRx.QuadPart++;
+ #endif
+@@ -6591,6 +6793,21 @@ VOID rx_802_3_data_frm_announce(RTMP_ADAPTER *pAd, MAC_TABLE_ENTRY *pEntry, RX_B
+ 		RELEASE_NDIS_PACKET(pAd, pRxBlk->pRxPacket, NDIS_STATUS_FAILURE);
+ 		return;
+ 	}
++#ifdef CONFIG_AP_SUPPORT
++	if (pEntry && pEntry->wdev &&
++	    (pEntry->wdev->wdev_type == WDEV_TYPE_AP || pEntry->wdev->wdev_type == WDEV_TYPE_GO) &&
++	    IS_ENTRY_CLIENT(pEntry)) {
++		STA_TR_ENTRY *tr_entry = IS_TR_WCID_VALID(pAd, pEntry->tr_tb_idx) ?
++			&pAd->tr_ctl.tr_entry[pEntry->tr_tb_idx] : NULL;
++
++		if ((pEntry->PrivacyFilter == Ndis802_11PrivFilter8021xWEP) ||
++		    !tr_entry ||
++		    (READ_ONCE(tr_entry->PortSecured) != WPA_802_1X_PORT_SECURED)) {
++			RELEASE_NDIS_PACKET(pAd, pRxBlk->pRxPacket, NDIS_STATUS_FAILURE);
++			return;
++		}
++	}
++#endif /* CONFIG_AP_SUPPORT */
+ #if defined(CONFIG_HOTSPOT) || defined(CONFIG_PROXY_ARP)
+ 	if (IS_ENTRY_CLIENT(pEntry) && (pEntry->pMbss) && ((pEntry->pMbss->HotSpotCtrl.HotSpotEnable) || (pEntry->pMbss->WNMCtrl.ProxyARPEnable))) {
+ #ifdef CONFIG_HOTSPOT_R3
+diff --git a/mt_wifi/embedded/common/cmm_info.c b/mt_wifi/embedded/common/cmm_info.c
+--- a/mt_wifi/embedded/common/cmm_info.c
++++ b/mt_wifi/embedded/common/cmm_info.c
+@@ -36,7 +36,9 @@
+ #endif
+ 
+ #define MCAST_WCID_TO_REMOVE 0 /* Pat: TODO */
++#ifndef MIN
+ #define MIN(a, b)					((a) < (b) ? (a) : (b))
++#endif
+ INT UNII4BandSupportRegions[] = {25, 26};
+ INT MCSMappingRateTable[] = {
+ 	2,  4, 11, 22, 12,  18,  24,  36, 48,  72,  96, 108, 109, 110, 111, 112,/* CCK and OFDM */
+@@ -6402,10 +6404,9 @@ VOID RTMPCommSiteSurveyData(
+ 		return;
+ 	}
+ 	/*Security*/
+-	RTMPZeroMemory(SecurityStr, 32);
+-	LeftBufSize = MsgLen - strlen(msg);
+-	ret = snprintf(SecurityStr, LeftBufSize, "%s/%s", GetAuthModeStr(pBss->AKMMap), GetEncryModeStr(pBss->PairwiseCipher));
+-	if (os_snprintf_error(LeftBufSize, ret)) {
++	RTMPZeroMemory(SecurityStr, sizeof(SecurityStr));
++	ret = snprintf(SecurityStr, sizeof(SecurityStr), "%s/%s", GetAuthModeStr(pBss->AKMMap), GetEncryModeStr(pBss->PairwiseCipher));
++	if (os_snprintf_error(sizeof(SecurityStr), ret)) {
+ 		MTWF_DBG(NULL, DBG_CAT_AP, DBG_SUBCAT_ALL, DBG_LVL_ERROR, "Snprintf failed!\n");
+ 		return;
+ 	}
+@@ -6649,6 +6650,8 @@ VOID RTMPIoctlGetSiteSurvey(
+ 			"wdev is null! IfIdx: %d.\n", IfIdx);
+ 		return;
+ 	}
++	if (!wrq || !wrq->u.data.pointer || wrq->u.data.length > 4096)
++		return;
+ 
+ #ifdef CONFIG_STA_SUPPORT
+ #ifdef WSC_STA_SUPPORT
+@@ -6762,34 +6765,42 @@ VOID RTMPIoctlGetSiteSurvey(
+ 	}
+ #endif
+ #ifdef WSC_INCLUDED
+-	LeftBufSize = TotalLen - strlen(msg);
+-	Status = snprintf(msg + strlen(msg) - 1, LeftBufSize, "%-4s%-5s\n", " WPS", " DPID");
+-	if (os_snprintf_error(LeftBufSize, Status)) {
+-		MTWF_DBG(pAdapter, DBG_CAT_CFG, DBG_SUBCAT_ALL, DBG_LVL_ERROR, "Snprintf failed!\n");
+-		goto ERROR;
++	if (strlen(msg) > 0) {
++		LeftBufSize = TotalLen - strlen(msg) + 1;
++		Status = snprintf(msg + strlen(msg) - 1, LeftBufSize, "%-4s%-5s\n", " WPS", " DPID");
++		if (os_snprintf_error(LeftBufSize, Status)) {
++			MTWF_DBG(pAdapter, DBG_CAT_CFG, DBG_SUBCAT_ALL, DBG_LVL_ERROR, "Snprintf failed!\n");
++			goto ERROR;
++		}
+ 	}
+ #endif /* WSC_INCLUDED */
+-	LeftBufSize = TotalLen - strlen(msg);
+-	Status = snprintf(msg + strlen(msg) - 1, LeftBufSize, "%-10s\n", " BcnRept");
+-	if (os_snprintf_error(LeftBufSize, Status)) {
+-		MTWF_DBG(pAdapter, DBG_CAT_CFG, DBG_SUBCAT_ALL, DBG_LVL_ERROR, "Snprintf failed!\n");
+-		goto ERROR;
++	if (strlen(msg) > 0) {
++		LeftBufSize = TotalLen - strlen(msg) + 1;
++		Status = snprintf(msg + strlen(msg) - 1, LeftBufSize, "%-10s\n", " BcnRept");
++		if (os_snprintf_error(LeftBufSize, Status)) {
++			MTWF_DBG(pAdapter, DBG_CAT_CFG, DBG_SUBCAT_ALL, DBG_LVL_ERROR, "Snprintf failed!\n");
++			goto ERROR;
++		}
+ 	}
+ #ifdef MWDS
+-	LeftBufSize = TotalLen - strlen(msg);
+-	Status = snprintf(msg + strlen(msg) - 1, LeftBufSize, "%-8s\n", " MWDSCap");
+-	if (os_snprintf_error(LeftBufSize, Status)) {
+-		MTWF_DBG(pAdapter, DBG_CAT_CFG, DBG_SUBCAT_ALL, DBG_LVL_ERROR, "Snprintf failed!\n");
+-		goto ERROR;
++	if (strlen(msg) > 0) {
++		LeftBufSize = TotalLen - strlen(msg) + 1;
++		Status = snprintf(msg + strlen(msg) - 1, LeftBufSize, "%-8s\n", " MWDSCap");
++		if (os_snprintf_error(LeftBufSize, Status)) {
++			MTWF_DBG(pAdapter, DBG_CAT_CFG, DBG_SUBCAT_ALL, DBG_LVL_ERROR, "Snprintf failed!\n");
++			goto ERROR;
++		}
+ 	}
+ #endif /* MWDS */
+ #ifdef CONFIG_STA_SUPPORT
+ #ifdef DOT11R_FT_SUPPORT
+-	LeftBufSize = TotalLen - strlen(msg);
+-	Status = snprintf(msg + strlen(msg) - 1, LeftBufSize, "%-5s%-9s%-10s\n", " MDId", " FToverDS", " RsrReqCap");
+-	if (os_snprintf_error(LeftBufSize, Status)) {
+-		MTWF_DBG(pAdapter, DBG_CAT_CFG, DBG_SUBCAT_ALL, DBG_LVL_ERROR, "Snprintf failed!\n");
+-		goto ERROR;
++	if (strlen(msg) > 0) {
++		LeftBufSize = TotalLen - strlen(msg) + 1;
++		Status = snprintf(msg + strlen(msg) - 1, LeftBufSize, "%-5s%-9s%-10s\n", " MDId", " FToverDS", " RsrReqCap");
++		if (os_snprintf_error(LeftBufSize, Status)) {
++			MTWF_DBG(pAdapter, DBG_CAT_CFG, DBG_SUBCAT_ALL, DBG_LVL_ERROR, "Snprintf failed!\n");
++			goto ERROR;
++		}
+ 	}
+ #endif /* DOT11R_FT_SUPPORT */
+ #endif /* CONFIG_STA_SUPPORT */
+@@ -6816,20 +6827,22 @@ VOID RTMPIoctlGetSiteSurvey(
+ 	BssTableSortByRssi(ScanTab,FALSE);
+ 
+ 	for (i = bss_start_idx; i < ScanTab->BssNr; i++) {
++		size_t row_start = strlen(msg);
++
+ 		pBss = &ScanTab->BssEntry[i];
+ 
+ 		if (pBss->Channel == 0)
+ 			break;
+ 
+-		if ((strlen(msg) + max_len) >= BufLen)
++		if ((row_start + max_len) >= BufLen)
+ 			break;
+ 
+ 		/*No*/
+ 		LeftBufSize = TotalLen - strlen(msg);
+ 		Status = snprintf(msg + strlen(msg), LeftBufSize, "%-4d", i);
+ 		if (os_snprintf_error(LeftBufSize, Status)) {
+-			MTWF_DBG(pAdapter, DBG_CAT_CFG, DBG_SUBCAT_ALL, DBG_LVL_ERROR, "Snprintf failed!\n");
+-			goto ERROR;
++			msg[row_start] = '\0';
++			break;
+ 		}
+ 
+ 		if (wrq->u.data.flags & GET_MAC_TABLE_STRUCT_FLAG_RAW_SSID)
+@@ -6840,19 +6853,13 @@ VOID RTMPIoctlGetSiteSurvey(
+ #ifdef WSC_INCLUDED
+ 
+ 		/*WPS*/
+-		if (pBss->WpsAP & 0x01) {
+-			LeftBufSize = TotalLen - strlen(msg);
+-			Status = snprintf(msg + strlen(msg) - 1, LeftBufSize, "%-4s", " YES");
++		if (strlen(msg) > 0) {
++			LeftBufSize = TotalLen - strlen(msg) + 1;
++			Status = snprintf(msg + strlen(msg) - 1, LeftBufSize, "%-4s",
++					  (pBss->WpsAP & 0x01) ? " YES" : "  NO");
+ 			if (os_snprintf_error(LeftBufSize, Status)) {
+-				MTWF_DBG(pAdapter, DBG_CAT_CFG, DBG_SUBCAT_ALL, DBG_LVL_ERROR, "Snprintf failed!\n");
+-				goto ERROR;
+-			}
+-		} else {
+-			LeftBufSize = TotalLen - strlen(msg);
+-			Status = snprintf(msg + strlen(msg) - 1, LeftBufSize, "%-4s", "  NO");
+-			if (os_snprintf_error(LeftBufSize, Status)) {
+-				MTWF_DBG(pAdapter, DBG_CAT_CFG, DBG_SUBCAT_ALL, DBG_LVL_ERROR, "Snprintf failed!\n");
+-				goto ERROR;
++				msg[row_start] = '\0';
++				break;
+ 			}
+ 		}
+ 
+@@ -6860,22 +6867,22 @@ VOID RTMPIoctlGetSiteSurvey(
+ 			LeftBufSize = TotalLen - strlen(msg);
+ 			Status = snprintf(msg + strlen(msg), LeftBufSize, "%-5s", " PIN");
+ 			if (os_snprintf_error(LeftBufSize, Status)) {
+-				MTWF_DBG(pAdapter, DBG_CAT_CFG, DBG_SUBCAT_ALL, DBG_LVL_ERROR, "Snprintf failed!\n");
+-				goto ERROR;
++				msg[row_start] = '\0';
++				break;
+ 			}
+ 		} else if (pBss->WscDPIDFromWpsAP == DEV_PASS_ID_PBC) {
+ 			LeftBufSize = TotalLen - strlen(msg);
+ 			Status = snprintf(msg + strlen(msg), LeftBufSize, "%-5s", " PBC");
+ 			if (os_snprintf_error(LeftBufSize, Status)) {
+-				MTWF_DBG(pAdapter, DBG_CAT_CFG, DBG_SUBCAT_ALL, DBG_LVL_ERROR, "Snprintf failed!\n");
+-				goto ERROR;
++				msg[row_start] = '\0';
++				break;
+ 			}
+ 		} else {
+ 			LeftBufSize = TotalLen - strlen(msg);
+ 			Status = snprintf(msg + strlen(msg), LeftBufSize, "%-5s", " ");
+ 			if (os_snprintf_error(LeftBufSize, Status)) {
+-				MTWF_DBG(pAdapter, DBG_CAT_CFG, DBG_SUBCAT_ALL, DBG_LVL_ERROR, "Snprintf failed!\n");
+-				goto ERROR;
++				msg[row_start] = '\0';
++				break;
+ 			}
+ 		}
+ 
+@@ -6884,30 +6891,30 @@ VOID RTMPIoctlGetSiteSurvey(
+ 		LeftBufSize = TotalLen - strlen(msg);
+ 		Status = snprintf(msg + strlen(msg), LeftBufSize, "%-7s\n", pBss->FromBcnReport ? " YES" : " NO");
+ 		if (os_snprintf_error(LeftBufSize, Status)) {
+-			MTWF_DBG(pAdapter, DBG_CAT_CFG, DBG_SUBCAT_ALL, DBG_LVL_ERROR, "Snprintf failed!\n");
+-			goto ERROR;
++			msg[row_start] = '\0';
++			break;
+ 		}
+ #else
+ 		LeftBufSize = TotalLen - strlen(msg);
+ 		Status = snprintf(msg + strlen(msg), LeftBufSize, "%-7s", pBss->FromBcnReport ? " YES" : " NO");
+ 		if (os_snprintf_error(LeftBufSize, Status)) {
+-			MTWF_DBG(pAdapter, DBG_CAT_CFG, DBG_SUBCAT_ALL, DBG_LVL_ERROR, "Snprintf failed!\n");
+-			goto ERROR;
++			msg[row_start] = '\0';
++			break;
+ 		}
+ 
+ 		if (pBss->bSupportMWDS) {
+ 			LeftBufSize = TotalLen - strlen(msg);
+ 			Status = snprintf(msg + strlen(msg), LeftBufSize, "%-4s\n", " YES");
+ 			if (os_snprintf_error(LeftBufSize, Status)) {
+-				MTWF_DBG(pAdapter, DBG_CAT_CFG, DBG_SUBCAT_ALL, DBG_LVL_ERROR, "Snprintf failed!\n");
+-				goto ERROR;
++				msg[row_start] = '\0';
++				break;
+ 			}
+ 		} else {
+ 			LeftBufSize = TotalLen - strlen(msg);
+ 			Status = snprintf(msg + strlen(msg), LeftBufSize, "%-4s\n", " NO");
+ 			if (os_snprintf_error(LeftBufSize, Status)) {
+-				MTWF_DBG(pAdapter, DBG_CAT_CFG, DBG_SUBCAT_ALL, DBG_LVL_ERROR, "Snprintf failed!\n");
+-				goto ERROR;
++				msg[row_start] = '\0';
++				break;
+ 			}
+ 		}
+ 
+@@ -6916,26 +6923,28 @@ VOID RTMPIoctlGetSiteSurvey(
+ #ifdef DOT11R_FT_SUPPORT
+ 
+ 		if (pBss->bHasMDIE) {
+-			LeftBufSize = TotalLen - strlen(msg);
+-			Status = snprintf(msg + strlen(msg) - 1, LeftBufSize, " %02x%02x", pBss->FT_MDIE.MdId[0], pBss->FT_MDIE.MdId[1]);
+-			if (os_snprintf_error(LeftBufSize, Status)) {
+-				MTWF_DBG(pAdapter, DBG_CAT_CFG, DBG_SUBCAT_ALL, DBG_LVL_ERROR, "Snprintf failed!\n");
+-				goto ERROR;
++			if (strlen(msg) > 0) {
++				LeftBufSize = TotalLen - strlen(msg) + 1;
++				Status = snprintf(msg + strlen(msg) - 1, LeftBufSize, " %02x%02x", pBss->FT_MDIE.MdId[0], pBss->FT_MDIE.MdId[1]);
++				if (os_snprintf_error(LeftBufSize, Status)) {
++					msg[row_start] = '\0';
++					break;
++				}
+ 			}
+ 
+ 			if (pBss->FT_MDIE.FtCapPlc.field.FtOverDs) {
+ 				LeftBufSize = TotalLen - strlen(msg);
+ 				Status = snprintf(msg + strlen(msg), LeftBufSize, "%-9s", " TRUE");
+ 				if (os_snprintf_error(LeftBufSize, Status)) {
+-					MTWF_DBG(pAdapter, DBG_CAT_CFG, DBG_SUBCAT_ALL, DBG_LVL_ERROR, "Snprintf failed!\n");
+-					goto ERROR;
++					msg[row_start] = '\0';
++					break;
+ 				}
+ 			} else {
+ 				LeftBufSize = TotalLen - strlen(msg);
+ 				Status = snprintf(msg + strlen(msg), LeftBufSize, "%-9s", " FALSE");
+ 				if (os_snprintf_error(LeftBufSize, Status)) {
+-					MTWF_DBG(pAdapter, DBG_CAT_CFG, DBG_SUBCAT_ALL, DBG_LVL_ERROR, "Snprintf failed!\n");
+-					goto ERROR;
++					msg[row_start] = '\0';
++					break;
+ 				}
+ 			}
+ 
+@@ -6943,15 +6952,15 @@ VOID RTMPIoctlGetSiteSurvey(
+ 				LeftBufSize = TotalLen - strlen(msg);
+ 				Status = snprintf(msg + strlen(msg), LeftBufSize, "%-10s\n", " TRUE");
+ 				if (os_snprintf_error(LeftBufSize, Status)) {
+-					MTWF_DBG(pAdapter, DBG_CAT_CFG, DBG_SUBCAT_ALL, DBG_LVL_ERROR, "Snprintf failed!\n");
+-					goto ERROR;
++					msg[row_start] = '\0';
++					break;
+ 				}
+ 			} else {
+ 				LeftBufSize = TotalLen - strlen(msg);
+ 				Status = snprintf(msg + strlen(msg), LeftBufSize, "%-10s\n", " FALSE");
+ 				if (os_snprintf_error(LeftBufSize, Status)) {
+-					MTWF_DBG(pAdapter, DBG_CAT_CFG, DBG_SUBCAT_ALL, DBG_LVL_ERROR, "Snprintf failed!\n");
+-					goto ERROR;
++					msg[row_start] = '\0';
++					break;
+ 				}
+ 			}
+ 		}
+@@ -7016,30 +7025,36 @@ USHORT RTMPGetLastTxRate(PRTMP_ADAPTER pAd, MAC_TABLE_ENTRY *pEntry)
+ typedef union _HTTRANSMIT_SETTING_FIX {
+ #ifdef RT_BIG_ENDIAN
+ 	struct {
+-		USHORT MODE:4;	/* Use definition MODE_xxx. */
+-		USHORT iTxBF:1;
+-		USHORT eTxBF:1;
+-		USHORT STBC:1;	/* only support in HT/VHT mode with MCS0~7 */
+-		USHORT ShortGI:2;
+-		USHORT BW:2;	/* channel bandwidth 20MHz/40/80 MHz */
+-		USHORT ldpc:1;
+-		USHORT MCS:6;	/* MCS */
++		UINT32 padding:8;
++		UINT32 Nss:4;
++		UINT32 MODE:4;	/* Use definition MODE_xxx. */
++		UINT32 iTxBF:1;
++		UINT32 eTxBF:1;
++		UINT32 STBC:1;	/* only support in HT/VHT mode with MCS0~7 */
++		UINT32 ShortGI:2;
++		UINT32 BW:4;	/* channel bandwidth 20/40/80/160/320 MHz */
++		UINT32 ldpc:1;
++		UINT32 MCS:6;	/* MCS */
+ 	} field;
+ #else
+ 	struct {
+-		USHORT MCS:6;
+-		USHORT ldpc:1;
+-		USHORT BW:2;
+-		USHORT ShortGI:2;
+-		USHORT STBC:1;
+-		USHORT eTxBF:1;
+-		USHORT iTxBF:1;
+-		USHORT MODE:4;
++		UINT32 MCS:6;
++		UINT32 ldpc:1;
++		UINT32 BW:4;
++		UINT32 ShortGI:2;
++		UINT32 STBC:1;
++		UINT32 eTxBF:1;
++		UINT32 iTxBF:1;
++		UINT32 MODE:4;
++		UINT32 Nss:4;
++		UINT32 padding:8;
+ 	} field;
+ #endif
+ 	UINT32 word;
+ } HTTRANSMIT_SETTING_FIX, *PHTTRANSMIT_SETTING_FIX;
+ 
++#define MTK_IOCTL_MAX_NUMBER_OF_MAC 544
++
+ typedef struct _RT_802_11_MAC_ENTRY_FIX {
+ 	UCHAR ApIdx;
+ 	UCHAR Addr[MAC_ADDR_LEN];
+@@ -7050,20 +7065,31 @@ typedef struct _RT_802_11_MAC_ENTRY_FIX {
+ 	CHAR AvgRssi1;
+ 	CHAR AvgRssi2;
+ 	CHAR AvgRssi3;
++	UCHAR AvgSnr;
+ 	UINT32 ConnectedTime;
+ 	HTTRANSMIT_SETTING_FIX TxRate;
+ 	HTTRANSMIT_SETTING_FIX LastRxRate;
+ 	SHORT StreamSnr[3];				/* BF SNR from RXWI. Units=0.25 dB. 22 dB offset removed */
+ 	SHORT SoundingRespSnr[3];			/* SNR from Sounding Response. Units=0.25 dB. 22 dB offset removed */
++	UINT32					InactiveTime;
+ 	UINT32					EncryMode;
+ 	UINT32					AuthMode;
++	UINT32					TxPackets;
++	UINT32					RxPackets;
++	UINT64					TxBytes;
++	UINT64					RxBytes;
+ } RT_802_11_MAC_ENTRY_FIX, *PRT_802_11_MAC_ENTRY_FIX;
+ 
+ typedef struct _RT_802_11_MAC_TABLE_FIX {
+ 	ULONG Num;
+-	RT_802_11_MAC_ENTRY_FIX Entry[MAX_LEN_OF_MAC_TABLE];
++	RT_802_11_MAC_ENTRY_FIX Entry[MTK_IOCTL_MAX_NUMBER_OF_MAC];
+ } RT_802_11_MAC_TABLE_FIX, *PRT_802_11_MAC_TABLE_FIX;
+ 
++#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
++_Static_assert(sizeof(HTTRANSMIT_SETTING_FIX) == 4, "HTTRANSMIT_SETTING_FIX ABI size mismatch");
++_Static_assert(sizeof(RT_802_11_MAC_ENTRY_FIX) == 80, "RT_802_11_MAC_ENTRY_FIX ABI size mismatch");
++#endif
++
+ UINT32 RTMPGetLastTxRate_fix(PRTMP_ADAPTER pAd, MAC_TABLE_ENTRY *pEntry)
+ {
+ 	HTTRANSMIT_SETTING_FIX lastTxRate;
+@@ -7143,17 +7169,21 @@ VOID RTMPIoctlGetMacTableStaInfo(
+ 		return;
+ 	}
+ 
++	if (!wrq || !wrq->u.data.pointer) {
++		os_free_mem(pMacTab);
++		return;
++	}
++
+ 	NdisZeroMemory(pMacTab, sizeof(RT_802_11_MAC_TABLE_FIX));
+ 
+ 	for (i = 0; VALID_UCAST_ENTRY_WCID(pAd, i); i++) {
++		need_send = FALSE;
+ 		pEntry = &(pAd->MacTab.Content[i]);
+ 
+-		if (pEntry->wdev != NULL) {
++		if (pEntry->wdev != NULL && pEntry->wdev->if_dev != NULL) {
+ 			/* As per new GUI design ifname with index as ra0/ra1/rai0/rai1/... (may not work with older GUI)*/
+ 			if (!strcmp(wrq->ifr_ifrn.ifrn_name, pEntry->wdev->if_dev->name))
+ 				need_send = TRUE;
+-			else
+-				need_send = FALSE;
+ 		}
+ 		if ((IS_ENTRY_CLIENT(pEntry) || IS_ENTRY_PEER_AP(pEntry))
+ 			&& (pEntry->Sst == SST_ASSOC)
+@@ -7161,7 +7191,7 @@ VOID RTMPIoctlGetMacTableStaInfo(
+ 			pDst = &pMacTab->Entry[pMacTab->Num];
+ 			pDst->ApIdx = pEntry->func_tb_idx;
+ 			COPY_MAC_ADDR(pDst->Addr, &pEntry->Addr);
+-			pDst->Aid = (UCHAR)pEntry->Aid;
++			pDst->Aid = (UINT16)pEntry->Aid;
+ 			pDst->Psm = pEntry->PsMode;
+ #ifdef DOT11_N_SUPPORT
+ 			pDst->MimoPs = pEntry->MmpsMode;
+@@ -7172,15 +7202,24 @@ VOID RTMPIoctlGetMacTableStaInfo(
+ 			pDst->AvgRssi1 = rssi[1];
+ 			pDst->AvgRssi2 = rssi[2];
+ 			pDst->AvgRssi3 = rssi[3];
++			pDst->AvgSnr = (pEntry->RssiSample.AvgSnr[0] > 0) ?
++				(UCHAR)pEntry->RssiSample.AvgSnr[0] : 0;
+ 			/* the connected time per entry*/
+ 			pDst->ConnectedTime = pEntry->StaConnectTime;
+ 			pDst->TxRate.word = RTMPGetLastTxRate_fix(pAd, pEntry);
+ 			pDst->LastRxRate.word = RTMPGetLastRxRate(pAd, pEntry);
++			pDst->InactiveTime = (UINT32)pEntry->NoDataIdleCount;
+ 			pDst->EncryMode = pEntry->SecConfig.PairwiseCipher;
+ 			pDst->AuthMode = pEntry->SecConfig.AKMMap;
++#ifdef CONFIG_AP_SUPPORT
++			pDst->TxPackets = (UINT32)pEntry->TxPackets.QuadPart;
++			pDst->RxPackets = (UINT32)pEntry->RxPackets.QuadPart;
++			pDst->TxBytes = pEntry->TxBytes;
++			pDst->RxBytes = pEntry->RxBytes;
++#endif /* CONFIG_AP_SUPPORT */
+ 			pMacTab->Num += 1;
+ 			/* Add to avoid Array cross board */
+-			if (pMacTab->Num >= MAX_LEN_OF_MAC_TABLE)
++			if (pMacTab->Num >= MTK_IOCTL_MAX_NUMBER_OF_MAC)
+ 				break;
+ 
+ 		}
+@@ -12554,7 +12593,12 @@ INT show_mem_proc(RTMP_ADAPTER *pAd, RTMP_STRING *arg)
+ 	RTMP_CHIP_CAP *cap = hc_get_chip_cap(pAd->hdev_ctrl);
+ 	INT32 Ret = NDIS_STATUS_SUCCESS;
+ #endif /* WIFI_UNIFIED_COMMAND */
+-	UINT Addr = os_str_tol(arg, 0, 16);
++	UINT Addr;
++
++	if (!arg || !*arg)
++		return FALSE;
++
++	Addr = os_str_tol(arg, 0, 16);
+ 
+ #ifdef WIFI_UNIFIED_COMMAND
+ 	if (cap->uni_cmd_support) {
+diff --git a/mt_wifi/embedded/common/cmm_info_element.c b/mt_wifi/embedded/common/cmm_info_element.c
+--- a/mt_wifi/embedded/common/cmm_info_element.c
++++ b/mt_wifi/embedded/common/cmm_info_element.c
+@@ -1079,7 +1079,7 @@ INT parse_wapi_ie(EID_STRUCT *eid_ptr)
+ 
+ INT parse_ht_info_ie(EID_STRUCT *eid_ptr)
+ {
+-	return eid_ptr->Len >= SIZE_ADD_HT_INFO_IE;
++	return eid_ptr && (eid_ptr->Len == SIZE_ADD_HT_INFO_IE);
+ }
+ 
+ INT parse_sec_ch_offset_ie(EID_STRUCT *eid_ptr)
+@@ -1119,7 +1119,7 @@ INT parse_qos_cap_ie(EID_STRUCT *eid_ptr)
+ 
+ INT parse_ht_cap_ie(UCHAR Len)
+ {
+-	return Len >= SIZE_HT_CAP_IE;
++	return Len == SIZE_HT_CAP_IE;
+ }
+ 
+ INT parse_support_rate_ie(struct legacy_rate *rate, EID_STRUCT *eid_ptr)
+@@ -1227,7 +1227,6 @@ UINT parse_transmit_power_envelope_ie(UCHAR power_cnt, UCHAR eid_len)
+ 
+ UINT parse_channel_switch_wrapper_ie(PEID_STRUCT pEid, UCHAR eid_len)
+ {
+-
+ /*Channel Switch Wrapper element:
+ EID(1) + Length(1)
+ + New Country Subelement(variable {1(id) + 1(len) + 3(country)/3(country) + 3 * N})
+@@ -1236,77 +1235,77 @@ EID(1) + Length(1)
+ 	UCHAR Country_id = 7;
+ 	UCHAR Wide_bw_chl_sw_id = 194;
+ 	UCHAR tx_power_enve_id = 195;
+-	INT8 ch_sw_wrp_len = pEid->Len;
+-	UCHAR *subelement = &pEid->Octet[0];
+-	UCHAR sub_len = 0, total_len = 0, offset = 0, pwr_cnt = 0;
++	UINT ch_sw_wrp_len;
++	UCHAR *subelement;
++	UINT sub_len = 0, offset = 0, pwr_cnt = 0;
++
++	if (!pEid || pEid->Len != eid_len)
++		return FALSE;
++
++	ch_sw_wrp_len = pEid->Len;
++	subelement = &pEid->Octet[0];
+ 
+ 	/* parse the IE follow the sequence definitions in 802.11
+ 	9.4.2.162 Channel Switch Wrapper element*/
+ 	/*Step 1: check New Country subelement */
+-	if (*subelement == Country_id) {
+-		total_len += 2;/*Country ID + len*/
+-		offset += 1;
+-		sub_len = *(subelement + offset);
+-		if (sub_len % 2 != 0)/*shall evenly divisible by 2.*/
++	if (offset < ch_sw_wrp_len && subelement[offset] == Country_id) {
++		UINT sub_end;
++		UINT trip_off;
++
++		if (offset + 2 > ch_sw_wrp_len)
+ 			return FALSE;
+-		total_len += 3;/*country string 3 bytes*/
+-		sub_len -= 3;
+-		offset += 4;/*skip country string*/
+-		/*after country string, may be 3 bytes Operating Triplet*/
+-		/*Subband Triplet fields check start*/
+-		while (*(subelement + offset) >= 201) {/*Operating Triplet detected.*/
+-			if (sub_len <= 1)
+-				break;
+-			offset += 3;
+-			total_len += 3;
+-			sub_len -= 3;
+-		}
+-		if (sub_len != 0) {
+-			offset += 1;/*skip padding byte*/
+-			total_len += 1;/*padding byte*/
+-		}
+-		subelement += offset;
++		sub_len = subelement[offset + 1];
++		if ((sub_len < 3) || (sub_len % 2 != 0) || (offset + 2 + sub_len > ch_sw_wrp_len))
++			return FALSE;
++		sub_end = offset + 2 + sub_len;
++		trip_off = offset + 2 + 3; /* skip id, len, 3-byte country string */
++		while ((trip_off + 3 <= sub_end) && (subelement[trip_off] >= 201))
++			trip_off += 3;
++		if (trip_off + 1 < sub_end)
++			return FALSE;
++		offset = sub_end;
+ 	}
+ 	/*Step 2: check Wide Bandwidth Channel Switch subelement*/
+-	if (*subelement == Wide_bw_chl_sw_id) {
+-		sub_len = *(subelement + 1);
++	if (offset < ch_sw_wrp_len && subelement[offset] == Wide_bw_chl_sw_id) {
++		if (offset + 2 > ch_sw_wrp_len)
++			return FALSE;
++		sub_len = subelement[offset + 1];
+ 		if (parse_wide_bw_channel_switch_ie(sub_len) == FALSE)
+ 			return FALSE;
+-		total_len += 5;/*Country ID + len + 3Bytes.*/
+-		offset += 5;
+-		subelement += offset;
++		if (offset + 2 + sub_len > ch_sw_wrp_len)
++			return FALSE;
++		offset += 2 + sub_len;
+ 	}
+ 	/*Step 3: check New Transmit Power Envelope subelement*/
+-	if (*subelement == tx_power_enve_id) {
+-		total_len += 2;/*ID + len*/
+-		offset += 1;/*point to len*/
+-		sub_len = *(subelement + offset);
+-		offset += 1;/*point to Transmit Power Information*/
+-		pwr_cnt = *(subelement + offset);
+-		total_len += 1;
++	if (offset < ch_sw_wrp_len && subelement[offset] == tx_power_enve_id) {
++		UINT expected_data_len;
++
++		if (offset + 3 > ch_sw_wrp_len)
++			return FALSE;
++		sub_len = subelement[offset + 1];
++		pwr_cnt = subelement[offset + 2];
+ 		if (parse_transmit_power_envelope_ie(pwr_cnt, sub_len) == FALSE)
+ 			return FALSE;
+ 		switch (pwr_cnt) {
+ 		case 3:
+-			total_len += 4;
++			expected_data_len = 5;
+ 			break;
+ 		case 2:
+-			total_len += 3;
++			expected_data_len = 4;
+ 			break;
+ 		case 1:
+-			total_len += 2;
++			expected_data_len = 3;
+ 			break;
+ 		case 0:
+ 		default:
+-			total_len += 1;
++			expected_data_len = 2;
+ 			break;
+ 		}
+-
++		if (sub_len != expected_data_len || (offset + 2 + sub_len > ch_sw_wrp_len))
++			return FALSE;
++		offset += 2 + sub_len;
+ 	}
+-	if (total_len == ch_sw_wrp_len)
+-		return TRUE;
+-	else
+-		return FALSE;
++	return (offset == ch_sw_wrp_len) ? TRUE : FALSE;
+ }
+ UINT parse_operating_mode_notification_ie(UCHAR eid_len)
+ {
+@@ -1326,9 +1325,9 @@ UINT parse_reduced_neighbor_report_ie(PEID_STRUCT pEid)
+ 	+ TBTT Information Set(variable)*/
+ 	/*TBTT Information Set: COUNT decided by TBTT Information Count field*/
+ 	/*Neighbor AP TBTT Offset(1) + BSSID (optional,0/6) + Short SSID (optional,0/4)*/
+-	UCHAR rnr_len = 0, calculate_len = 0;
+-	UCHAR *prnr =  NULL;
+-	struct GNU_PACKED neighbor_ap_info * ptbtt_info_hdr = NULL;
++	UINT rnr_len = 0, entry_len = 0;
++	UCHAR *prnr = NULL;
++	struct GNU_PACKED neighbor_ap_info *ptbtt_info_hdr = NULL;
+ 	UCHAR tbtt_info_cnt = 0;
+ 	UCHAR tbtt_info_len = 0;
+ 
+@@ -1339,8 +1338,9 @@ UINT parse_reduced_neighbor_report_ie(PEID_STRUCT pEid)
+ 		return FALSE;
+ 	prnr = (UCHAR *)&pEid->Octet[0];
+ 	while (rnr_len > 0) {
++		if (rnr_len < 4)
++			return FALSE;
+ 		ptbtt_info_hdr = (struct GNU_PACKED neighbor_ap_info *)prnr;
+-		calculate_len += 4;
+ 		tbtt_info_cnt =
+ 			(ptbtt_info_hdr->tbtt_info_hdr & DOT11_RNR_TBTT_INFO_HDR_TBTTINFO_COUNT_MASK) >> DOT11_RNR_TBTT_INFO_HDR_TBTTINFO_COUNT_SHIFT;
+ 		tbtt_info_len =
+@@ -1348,26 +1348,19 @@ UINT parse_reduced_neighbor_report_ie(PEID_STRUCT pEid)
+ 		tbtt_info_cnt &= 0xF;
+ /*The TBTT Information Count subfield contains the number of TBTT Information fields*/
+ /*included in the TBTT Information Set field of the Neighbor AP Information field,minus one.*/
+-		if (tbtt_info_len == 1)
+-			calculate_len += 1*(tbtt_info_cnt - 1);
+-		else if (tbtt_info_len == 5)
+-			calculate_len += 5*(tbtt_info_cnt - 1);
+-		else if (tbtt_info_len == 7)
+-			calculate_len += 7*(tbtt_info_cnt - 1);
+-		else if (tbtt_info_len == 11)
+-			calculate_len += 11*(tbtt_info_cnt - 1);
+-		else {
++		if (tbtt_info_len != 1 && tbtt_info_len != 5 &&
++			tbtt_info_len != 7 && tbtt_info_len != 11) {
+ 			MTWF_DBG(NULL, DBG_CAT_ALL, DBG_SUBCAT_ALL, DBG_LVL_ERROR,
+-				"%s,Len valid\n", __func__);
+-			break;
++				"%s,Len invalid\n", __func__);
++			return FALSE;
+ 		}
+-		rnr_len -= calculate_len;
+-		ptbtt_info_hdr += calculate_len;/*shift the pointer*/
++		entry_len = 4 + (UINT)tbtt_info_len * ((UINT)tbtt_info_cnt + 1);
++		if (rnr_len < entry_len)
++			return FALSE;
++		rnr_len -= entry_len;
++		prnr += entry_len;
+ 	}
+-	if (rnr_len == 0)/*value of len field match the payload bytes count*/
+-		return TRUE;
+-	else
+-		return FALSE;
++	return TRUE;
+ }
+ 
+ UINT parse_fine_timing_measu_para_ie(UCHAR ftm_len)
+diff --git a/mt_wifi/embedded/common/cmm_mac_pci.c b/mt_wifi/embedded/common/cmm_mac_pci.c
+--- a/mt_wifi/embedded/common/cmm_mac_pci.c
++++ b/mt_wifi/embedded/common/cmm_mac_pci.c
+@@ -309,10 +309,26 @@ INT mt_ct_hw_tx(RTMP_ADAPTER *pAd, TX_BLK *tx_blk)
+ #endif /* #if defined(VOW_SUPPORT) && defined(VOW_DVT) */
+ 
+ 		if ((tx_blk->amsdu_state == TX_AMSDU_ID_NO) ||
+-			(tx_blk->amsdu_state == TX_AMSDU_ID_LAST))
+-			asic_write_tx_resource(pAd, tx_blk, TRUE, &free_cnt);
++			(tx_blk->amsdu_state == TX_AMSDU_ID_LAST)) {
++			if (asic_write_tx_resource(pAd, tx_blk, TRUE, &free_cnt) == 0xffff)
++				return NDIS_STATUS_FAILURE;
++		}
+ 	} else {
+ 		INT dot11_meta_hdr_len, tx_hw_hdr_len;
++
++		if (tx_blk->pPacket && skb_is_nonlinear(RTPKT_TO_OSPKT(tx_blk->pPacket))) {
++			struct sk_buff *skb = RTPKT_TO_OSPKT(tx_blk->pPacket);
++			UINT32 delta = (UINT32)(tx_blk->pSrcBufData - tx_blk->pSrcBufHeader);
++
++			if (skb_linearize(skb) != 0) {
++				if ((tx_blk->FragIdx == TX_FRAG_ID_NO) || (tx_blk->FragIdx == TX_FRAG_ID_LAST))
++					RELEASE_NDIS_PACKET(pAd, tx_blk->pPacket, NDIS_STATUS_FAILURE);
++				return NDIS_STATUS_FAILURE;
++			}
++			tx_blk->pSrcBufHeader = skb->data;
++			tx_blk->pSrcBufData = skb->data + delta;
++			tx_blk->SrcBufLen = (skb->len > delta) ? (skb->len - delta) : 0;
++		}
+ 		PNDIS_PACKET pkt;
+ 		NDIS_STATUS status;
+ 		UCHAR *dot11_hdr;
+@@ -734,6 +750,19 @@ USHORT mtd_pci_write_tx_resource(
+ #endif
+ 
+ 	dma_cb->DmaBuf.AllocPa = PCI_MAP_SINGLE(pAd, pDMAHeaderBufVA, dma_cb->DmaBuf.AllocSize, 0, RTMP_PCI_DMA_TODEVICE);
++	if (!dma_cb->DmaBuf.AllocPa) {
++		CR4_TXP_MSDU_INFO *cr4_txp = (CR4_TXP_MSDU_INFO *)&pTxBlk->HeaderBuf[cap->tx_hw_hdr_len];
++		PKT_TOKEN_CB *ct_cb = hc_get_ct_cb(pAd->hdev_ctrl);
++		struct token_tx_pkt_queue *que = token_tx_get_queue_by_band(ct_cb, HcGetBandByWdev(pTxBlk->wdev));
++		UCHAR Type;
++		PNDIS_PACKET pkt = token_tx_deq(pAd, que, le2cpu16(cr4_txp->msdu_token), &Type);
++
++		if (pkt)
++			RELEASE_NDIS_PACKET(pAd, pkt, NDIS_STATUS_FAILURE);
++		dma_cb->pNextNdisPacket = NULL;
++		dma_cb->PacketPa = 0;
++		return 0xffff;
++	}
+ 	pTxD->SDPtr0 = dma_cb->DmaBuf.AllocPa;
+ 	pTxD->SDLen0 = dma_cb->DmaBuf.AllocSize;
+ 	pTxD->SDPtr1 = dma_cb->PacketPa;
+@@ -763,7 +792,7 @@ USHORT mtd_pci_write_tx_resource(
+ 
+ 	/* flush dcache if no consistent memory is supported */
+ 	RTMP_DCACHE_FLUSH(dma_cb->DmaBuf.AllocPa, pTxD->SDLen0);
+-	RTMP_DCACHE_FLUSH(pTxBlk->pSrcBufData, pTxBlk->SrcBufLen);
++	RTMP_DCACHE_FLUSH(pTxBlk->pSrcBufData, pTxD->SDLen1);
+ 	RTMP_DCACHE_FLUSH(dma_cb->AllocPa, RXD_SIZE);
+ 
+ 	INC_RING_INDEX(TxIdx, tx_ring_size);
+diff --git a/mt_wifi/embedded/common/cmm_mat.c b/mt_wifi/embedded/common/cmm_mat.c
+--- a/mt_wifi/embedded/common/cmm_mat.c
++++ b/mt_wifi/embedded/common/cmm_mat.c
+@@ -263,6 +263,7 @@ PUCHAR MATEngineRxHandle(
+ 	UINT16		protoType;
+ 	INT			i = 0;
+ 	struct _MATProtoOps	*pHandle = NULL;
++	UCHAR		mcastMac[MAC_ADDR_LEN];
+ 
+ 	if (pAd->MatCfg.status != MAT_ENGINE_STAT_INITED)
+ 		return NULL;
+@@ -292,7 +293,7 @@ PUCHAR MATEngineRxHandle(
+ 
+ 			/*			RTMP_SEM_LOCK(&MATDBLock); */
+ 			if (pHandle->rx != NULL)
+-				pMacAddr = pHandle->rx((PVOID)&pAd->MatCfg, RTPKT_TO_OSPKT(pPkt), pLayerHdr, NULL);
++				pMacAddr = pHandle->rx((PVOID)&pAd->MatCfg, RTPKT_TO_OSPKT(pPkt), pLayerHdr, mcastMac);
+ 
+ 			/*			RTMP_SEM_UNLOCK(&MATDBLock); */
+ 			break;
+diff --git a/mt_wifi/embedded/common/cmm_mat_iparp.c b/mt_wifi/embedded/common/cmm_mat_iparp.c
+--- a/mt_wifi/embedded/common/cmm_mat_iparp.c
++++ b/mt_wifi/embedded/common/cmm_mat_iparp.c
+@@ -233,7 +233,8 @@ static NDIS_STATUS IPMacTableUpdate(
+ 
+ static PUCHAR IPMacTableLookUp(
+ 	IN MAT_STRUCT	*pMatCfg,
+-	IN UINT			ipAddr)
++	IN UINT			ipAddr,
++	IN PUCHAR		pMcastMac)
+ {
+ 	IPMacMappingTable *pIPMacTable;
+ 	UINT				hashIdx, ip;
+@@ -251,9 +252,9 @@ static PUCHAR IPMacTableLookUp(
+ 	ip = ntohl(ipAddr);
+ 
+ 	if (IS_MULTICAST_IP(ip)) {
+-		pGroupMacAddr = (PUCHAR)(&pIPMacTable->curMcastAddr);
++		pGroupMacAddr = pMcastMac ? pMcastMac : (PUCHAR)pIPMacTable->curMcastAddr;
+ 		ConvertMulticastIP2MAC((PUCHAR) &ipAddr, (UCHAR **)(&pGroupMacAddr), ETH_P_IP);
+-		return pIPMacTable->curMcastAddr;
++		return pGroupMacAddr;
+ 	}
+ 
+ 	/* Use hash to find out the location of that entry and get the Mac address. */
+@@ -380,7 +381,7 @@ static PUCHAR MATProto_ARP_Rx(
+ 	isGoodIP = (*(UINT *)tgtIP != 0);
+ 
+ 	if (isUcastMac && isGoodIP)
+-		pRealMac = IPMacTableLookUp(pMatCfg, *(UINT *)tgtIP);
++		pRealMac = IPMacTableLookUp(pMatCfg, *(UINT *)tgtIP, pMacAddr);
+ 
+ 	/*
+ 		For need replaced mac, we need to replace the targetMAC as correct one to make
+@@ -437,20 +438,28 @@ static PUCHAR MATProto_ARP_Tx(
+ 		the receiver can send to us.
+ 	*/
+ 	if (isUcastMac) {
++		ASSERT(pMacAddr);
++		if (pMacAddr == NULL)
++			return NULL;
++
+ 		if (OS_PKT_CLONED(pSkb)) {
+ 			OS_PKT_COPY(pSkb, newSkb);
+ 
+-			if (newSkb) {
+-				if (IS_VLAN_PACKET(GET_OS_PKT_DATAPTR(newSkb)))
+-					pSMac = (PUCHAR)(GET_OS_PKT_DATAPTR(newSkb) + MAT_VLAN_ETH_HDR_LEN + 8);
+-				else
+-					pSMac = (PUCHAR)(GET_OS_PKT_DATAPTR(newSkb) + MAT_ETHER_HDR_LEN + 8);
+-			}
++			if (!newSkb)
++				return NULL;
++			if (IS_VLAN_PACKET(GET_OS_PKT_DATAPTR(newSkb)))
++				pSMac = (PUCHAR)(GET_OS_PKT_DATAPTR(newSkb) + MAT_VLAN_ETH_HDR_LEN + 8);
++			else
++				pSMac = (PUCHAR)(GET_OS_PKT_DATAPTR(newSkb) + MAT_ETHER_HDR_LEN + 8);
++		} else {
++			if (skb_ensure_writable(RTPKT_TO_OSPKT(pSkb), RTPKT_TO_OSPKT(pSkb)->len) != 0)
++				return NULL;
++			if (IS_VLAN_PACKET(GET_OS_PKT_DATAPTR(pSkb)))
++				pSMac = (PUCHAR)(GET_OS_PKT_DATAPTR(pSkb) + MAT_VLAN_ETH_HDR_LEN + 8);
++			else
++				pSMac = (PUCHAR)(GET_OS_PKT_DATAPTR(pSkb) + MAT_ETHER_HDR_LEN + 8);
+ 		}
+ 
+-		ASSERT(pMacAddr);
+-		if (pMacAddr == NULL)
+-			return NULL;
+ 		NdisMoveMemory(pSMac, pMacAddr, MAC_ADDR_LEN);
+ 	}
+ 
+@@ -492,7 +501,7 @@ static PUCHAR MATProto_IP_Rx(
+ 	UINT  	dstIP = 0;
+ 	/* Fetch the IP addres from the packet header. */
+ 	getDstIPFromIpPkt(pLayerHdr, &dstIP);
+-	pMacAddr = IPMacTableLookUp(pMatCfg, dstIP);
++	pMacAddr = IPMacTableLookUp(pMatCfg, dstIP, pDevMacAdr);
+ #ifdef MAC_REPEATER_SUPPORT
+ 
+ 	if (pAd == NULL) {
+@@ -601,17 +610,29 @@ static PUCHAR MATProto_IP_Tx(
+ 			if (OS_PKT_CLONED(pSkb)) {
+ 				OS_PKT_COPY(pSkb, newSkb);
+ 
+-				if (newSkb) {
+-					/* reassign packet header pointer for new skb*/
+-					if (IS_VLAN_PACKET(GET_OS_PKT_DATAPTR(newSkb))) {
+-						pPktHdr = GET_OS_PKT_DATAPTR(newSkb);
+-						pLayerHdr = (pPktHdr + MAT_VLAN_ETH_HDR_LEN);
+-						udpHdr = pLayerHdr + 20;
+-					} else {
+-						pPktHdr = GET_OS_PKT_DATAPTR(newSkb);
+-						pLayerHdr = (pPktHdr + MAT_ETHER_HDR_LEN);
+-						udpHdr = pLayerHdr + 20;
+-					}
++				if (!newSkb)
++					return NULL;
++				/* reassign packet header pointer for new skb*/
++				if (IS_VLAN_PACKET(GET_OS_PKT_DATAPTR(newSkb))) {
++					pPktHdr = GET_OS_PKT_DATAPTR(newSkb);
++					pLayerHdr = (pPktHdr + MAT_VLAN_ETH_HDR_LEN);
++					udpHdr = pLayerHdr + 20;
++				} else {
++					pPktHdr = GET_OS_PKT_DATAPTR(newSkb);
++					pLayerHdr = (pPktHdr + MAT_ETHER_HDR_LEN);
++					udpHdr = pLayerHdr + 20;
++				}
++			} else {
++				if (skb_ensure_writable(RTPKT_TO_OSPKT(pSkb), RTPKT_TO_OSPKT(pSkb)->len) != 0)
++					return NULL;
++				if (IS_VLAN_PACKET(GET_OS_PKT_DATAPTR(pSkb))) {
++					pPktHdr = GET_OS_PKT_DATAPTR(pSkb);
++					pLayerHdr = (pPktHdr + MAT_VLAN_ETH_HDR_LEN);
++					udpHdr = pLayerHdr + 20;
++				} else {
++					pPktHdr = GET_OS_PKT_DATAPTR(pSkb);
++					pLayerHdr = (pPktHdr + MAT_ETHER_HDR_LEN);
++					udpHdr = pLayerHdr + 20;
+ 				}
+ 			}
+ 
+diff --git a/mt_wifi/embedded/common/cmm_mat_ipv6.c b/mt_wifi/embedded/common/cmm_mat_ipv6.c
+--- a/mt_wifi/embedded/common/cmm_mat_ipv6.c
++++ b/mt_wifi/embedded/common/cmm_mat_ipv6.c
+@@ -32,7 +32,7 @@
+ #include "ipv6.h"
+ 
+ /*#include <asm/checksum.h> */
+-/*#include <net/ip6_checksum.h> */
++#include <net/ip6_checksum.h>
+ 
+ const UCHAR IPV6_LOOPBACKADDR[] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+ 
+@@ -271,7 +271,8 @@ static NDIS_STATUS IPv6MacTableUpdate(
+ 
+ static PUCHAR IPv6MacTableLookUp(
+ 	IN	MAT_STRUCT		*pMatCfg,
+-	IN	PUCHAR			pIPv6Addr)
++	IN	PUCHAR			pIPv6Addr,
++	IN	PUCHAR			pMcastMac)
+ {
+ 	UINT				hashIdx;
+ 	IPv6MacMappingTable	*pIPv6MacTable;
+@@ -285,9 +286,9 @@ static PUCHAR IPv6MacTableLookUp(
+ 
+ 	/*if IPV6 multicast address, need converting multicast group address to ethernet address. */
+ 	if (IS_MULTICAST_IPV6_ADDR(*(RT_IPV6_ADDR *)pIPv6Addr)) {
+-		pGroupMacAddr = (PUCHAR)&pIPv6MacTable->curMcastAddr;
++		pGroupMacAddr = pMcastMac ? pMcastMac : (PUCHAR)pIPv6MacTable->curMcastAddr;
+ 		ConvertMulticastIP2MAC(pIPv6Addr, (UCHAR **)(&pGroupMacAddr), ETH_P_IPV6);
+-		return pIPv6MacTable->curMcastAddr;
++		return pGroupMacAddr;
+ 	}
+ 
+ 	/* Use hash to find out the location of that entry and get the Mac address. */
+@@ -319,48 +320,10 @@ static inline unsigned short int icmpv6_csum(
+ 	UCHAR		  proto,
+ 	UCHAR		 *pICMPMsg)
+ {
+-	int	carry;
+-	UINT32	ulen;
+-	UINT32	uproto;
+-	int i;
+-	unsigned int csum = 0;
+-	unsigned short int chksum;
+-
+-	if (len % 4)
+-		return 0;
+-
+-	for (i = 0; i < 4; i++) {
+-		csum += saddr->ipv6_addr32[i];
+-		carry = (csum < saddr->ipv6_addr32[i]);
+-		csum += carry;
+-	}
+-
+-	for (i = 0; i < 4; i++) {
+-		csum += daddr->ipv6_addr32[i];
+-		carry = (csum < daddr->ipv6_addr32[i]);
+-		csum += carry;
+-	}
+-
+-	ulen = OS_HTONL((UINT32)len);
+-	csum += ulen;
+-	carry = (csum < ulen);
+-	csum += carry;
+-	uproto = OS_HTONL((UINT32)proto);
+-	csum += uproto;
+-	carry = (csum < uproto);
+-	csum += carry;
+-
+-	for (i = 0; i < len; i += 4) {
+-		csum += get_unaligned32(((UINT32 *)&pICMPMsg[i]));
+-		carry = (csum < get_unaligned32(((UINT32 *)&pICMPMsg[i])));
+-		csum += carry;
+-	}
+-
+-	while (csum >> 16)
+-		csum = (csum & 0xffff) + (csum >> 16);
+-
+-	chksum = ~csum;
+-	return chksum;
++	return (__force unsigned short int)csum_ipv6_magic(
++		(const struct in6_addr *)saddr,
++		(const struct in6_addr *)daddr,
++		len, proto, csum_partial(pICMPMsg, len, 0));
+ }
+ 
+ 
+@@ -375,7 +338,7 @@ static PUCHAR MATProto_IPv6_Rx(
+ 	PUCHAR pDstIPv6Addr;
+ 	/* Fetch the IPv6 addres from the packet header. */
+ 	pDstIPv6Addr = (UCHAR *)(&((RT_IPV6_HDR *)pLayerHdr)->dstAddr);
+-	pMacAddr = IPv6MacTableLookUp(pMatCfg, pDstIPv6Addr);
++	pMacAddr = IPv6MacTableLookUp(pMatCfg, pDstIPv6Addr, pDevMacAdr);
+ 	return pMacAddr;
+ }
+ 
+@@ -390,44 +353,58 @@ static PNDIS_PACKET ICMPv6_Handle_Tx(
+ 	RT_ICMPV6_HDR			*pICMPv6Hdr;
+ 	RT_ICMPV6_OPTION_HDR	*pOptHdr;
+ 	USHORT payloadLen;
+-	UINT32 ICMPOffset = 0, ICMPMsgLen = 0;
++	UINT32 ICMPOffset = 0, ICMPMsgLen = 0, layerOff, maxLayerLen;
+ 	INT32 leftLen;
+ 	PNDIS_PACKET newSkb = NULL;
+ 	BOOLEAN needModify = FALSE;
+-	PUCHAR pSrcMac;
++	PUCHAR pSrcMac, pPktHdr;
++
++	pPktHdr = GET_OS_PKT_DATAPTR(pSkb);
++	if (!pPktHdr || pLayerHdr < pPktHdr)
++		return newSkb;
++	layerOff = (UINT32)(pLayerHdr - pPktHdr);
++	maxLayerLen = (GET_OS_PKT_LEN(pSkb) > layerOff) ? (GET_OS_PKT_LEN(pSkb) - layerOff) : 0;
++	if (maxLayerLen < IPV6_HDR_LEN)
++		return newSkb;
+ 
+ 	pIPv6Hdr = (RT_IPV6_HDR *)pLayerHdr;
+ 	payloadLen = OS_NTOHS(pIPv6Hdr->payload_len);
+-	if (payloadLen > (1500 - IPV6_HDR_LEN))
++	if (payloadLen > (1500 - IPV6_HDR_LEN) ||
++	    (UINT32)payloadLen + IPV6_HDR_LEN > maxLayerLen)
++		return newSkb;
++	if (offset < IPV6_HDR_LEN ||
++	    offset + sizeof(RT_ICMPV6_HDR) > (UINT32)payloadLen + IPV6_HDR_LEN)
+ 		return newSkb;
+ 	pICMPv6Hdr = (RT_ICMPV6_HDR *)(pLayerHdr + offset);
+ 	ICMPOffset = offset;
+-	if (ICMPOffset > IPV6_HDR_LEN)
+-		ICMPOffset = IPV6_HDR_LEN;
+-	ICMPMsgLen = payloadLen + IPV6_HDR_LEN - ICMPOffset;
+-	leftLen = ICMPMsgLen;
++	ICMPMsgLen = (UINT32)payloadLen + IPV6_HDR_LEN - ICMPOffset;
++	leftLen = (INT32)ICMPMsgLen;
+ 
+ 	switch (pICMPv6Hdr->type) {
+ 	case ICMPV6_MSG_TYPE_ROUTER_SOLICITATION:
++		if (ICMPMsgLen <= ROUTER_SOLICITATION_FIXED_LEN)
++			break;
+ 		offset += ROUTER_SOLICITATION_FIXED_LEN;
+ 		leftLen -= ROUTER_SOLICITATION_FIXED_LEN;
+ 		/* for unspecified source address, it should not include the option about link-layer address. */
+-		if (!(IS_UNSPECIFIED_IPV6_ADDR(pIPv6Hdr->srcAddr)) &&
+-			(ICMPMsgLen > ROUTER_SOLICITATION_FIXED_LEN)) {
+-			while (leftLen > sizeof(RT_ICMPV6_OPTION_HDR)) {
++		if (!(IS_UNSPECIFIED_IPV6_ADDR(pIPv6Hdr->srcAddr))) {
++			while (leftLen >= (INT32)sizeof(RT_ICMPV6_OPTION_HDR)) {
++				UINT32 optBytes;
++
+ 				pOptHdr = (RT_ICMPV6_OPTION_HDR *)(pLayerHdr + offset);
++				optBytes = (UINT32)pOptHdr->len * 8;
+ 
+-				if (pOptHdr->len == 0)
++				if (pOptHdr->len == 0 || optBytes > (UINT32)leftLen)
+ 					break;  /* discard it, because it's invalid. */
+ 
+-				if (pOptHdr->type == TYPE_SRC_LL_ADDR) {
++				if (pOptHdr->type == TYPE_SRC_LL_ADDR && optBytes >= 2 + MAC_ADDR_LEN) {
+ 					/*replace the src link-layer address as ours. */
+ 					needModify = TRUE;
+ 					offset += 2;	/* 2 = "type, len" fields. Here indicate to the place of src mac. */
+ 					break;
+ 				} else {
+-					offset += (pOptHdr->len * 8);  /* in unit of 8 octets. */
+-					leftLen -= (pOptHdr->len * 8);
++					offset += optBytes;  /* in unit of 8 octets. */
++					leftLen -= (INT32)optBytes;
+ 				}
+ 			}
+ 		}
+@@ -435,25 +412,29 @@ static PNDIS_PACKET ICMPv6_Handle_Tx(
+ 		break;
+ 
+ 	case ICMPV6_MSG_TYPE_ROUTER_ADVERTISEMENT:
++		if (ICMPMsgLen <= ROUTER_ADVERTISEMENT_FIXED_LEN)
++			break;
+ 		offset += ROUTER_ADVERTISEMENT_FIXED_LEN;
+ 		leftLen -= ROUTER_ADVERTISEMENT_FIXED_LEN;
+ 		/* for unspecified source address, it should not include the option about link-layer address. */
+-		if (!(IS_UNSPECIFIED_IPV6_ADDR(pIPv6Hdr->srcAddr)) &&
+-			(ICMPMsgLen > ROUTER_ADVERTISEMENT_FIXED_LEN)) {
+-			while (leftLen > sizeof(RT_ICMPV6_OPTION_HDR)) {
++		if (!(IS_UNSPECIFIED_IPV6_ADDR(pIPv6Hdr->srcAddr))) {
++			while (leftLen >= (INT32)sizeof(RT_ICMPV6_OPTION_HDR)) {
++				UINT32 optBytes;
++
+ 				pOptHdr = (RT_ICMPV6_OPTION_HDR *)(pLayerHdr + offset);
++				optBytes = (UINT32)pOptHdr->len * 8;
+ 
+-				if (pOptHdr->len == 0)
++				if (pOptHdr->len == 0 || optBytes > (UINT32)leftLen)
+ 					break;  /* discard it, because it's invalid. */
+ 
+-				if (pOptHdr->type == TYPE_SRC_LL_ADDR) {
++				if (pOptHdr->type == TYPE_SRC_LL_ADDR && optBytes >= 2 + MAC_ADDR_LEN) {
+ 					/*replace the src link-layer address as ours. */
+ 					needModify = TRUE;
+ 					offset += 2;	/* 2 = "type, len" fields. Here indicate to the place of src mac. */
+ 					break;
+ 				} else {
+-					offset += (pOptHdr->len * 8);  /* in unit of 8 octets. */
+-					leftLen -= (pOptHdr->len * 8);
++					offset += optBytes;  /* in unit of 8 octets. */
++					leftLen -= (INT32)optBytes;
+ 				}
+ 			}
+ 		}
+@@ -461,25 +442,29 @@ static PNDIS_PACKET ICMPv6_Handle_Tx(
+ 		break;
+ 
+ 	case ICMPV6_MSG_TYPE_NEIGHBOR_SOLICITATION:
++		if (ICMPMsgLen <= NEIGHBOR_SOLICITATION_FIXED_LEN)
++			break;
+ 		offset += NEIGHBOR_SOLICITATION_FIXED_LEN;
+ 		leftLen -= NEIGHBOR_SOLICITATION_FIXED_LEN;
+ 		/* for unspecified source address, it should not include the option about link-layer address. */
+-		if (!(IS_UNSPECIFIED_IPV6_ADDR(pIPv6Hdr->srcAddr)) &&
+-			(ICMPMsgLen > NEIGHBOR_SOLICITATION_FIXED_LEN)) {
+-			while (leftLen > sizeof(RT_ICMPV6_OPTION_HDR)) {
++		if (!(IS_UNSPECIFIED_IPV6_ADDR(pIPv6Hdr->srcAddr))) {
++			while (leftLen >= (INT32)sizeof(RT_ICMPV6_OPTION_HDR)) {
++				UINT32 optBytes;
++
+ 				pOptHdr = (RT_ICMPV6_OPTION_HDR *)(pLayerHdr + offset);
++				optBytes = (UINT32)pOptHdr->len * 8;
+ 
+-				if (pOptHdr->len == 0)
++				if (pOptHdr->len == 0 || optBytes > (UINT32)leftLen)
+ 					break;  /* discard it, because it's invalid. */
+ 
+-				if (pOptHdr->type == TYPE_SRC_LL_ADDR) {
++				if (pOptHdr->type == TYPE_SRC_LL_ADDR && optBytes >= 2 + MAC_ADDR_LEN) {
+ 					/*replace the src link-layer address as ours. */
+ 					needModify = TRUE;
+ 					offset += 2;	/* 2 = "type, len" fields. Here indicate to the place of src mac. */
+ 					break;
+ 				} else {
+-					offset += (pOptHdr->len * 8);  /* in unit of 8 octets. */
+-					leftLen -= (pOptHdr->len * 8);
++					offset += optBytes;  /* in unit of 8 octets. */
++					leftLen -= (INT32)optBytes;
+ 				}
+ 			}
+ 		}
+@@ -487,25 +472,29 @@ static PNDIS_PACKET ICMPv6_Handle_Tx(
+ 		break;
+ 
+ 	case ICMPV6_MSG_TYPE_NEIGHBOR_ADVERTISEMENT:
++		if (ICMPMsgLen <= NEIGHBOR_ADVERTISEMENT_FIXED_LEN)
++			break;
+ 		offset += NEIGHBOR_ADVERTISEMENT_FIXED_LEN;
+ 		leftLen -= NEIGHBOR_ADVERTISEMENT_FIXED_LEN;
+ 		/* for unspecified source address, it should not include the option about link-layer address. */
+-		if (!(IS_UNSPECIFIED_IPV6_ADDR(pIPv6Hdr->srcAddr)) &&
+-			(ICMPMsgLen > NEIGHBOR_ADVERTISEMENT_FIXED_LEN)) {
+-			while (leftLen > sizeof(RT_ICMPV6_OPTION_HDR)) {
++		if (!(IS_UNSPECIFIED_IPV6_ADDR(pIPv6Hdr->srcAddr))) {
++			while (leftLen >= (INT32)sizeof(RT_ICMPV6_OPTION_HDR)) {
++				UINT32 optBytes;
++
+ 				pOptHdr = (RT_ICMPV6_OPTION_HDR *)(pLayerHdr + offset);
++				optBytes = (UINT32)pOptHdr->len * 8;
+ 
+-				if (pOptHdr->len == 0)
++				if (pOptHdr->len == 0 || optBytes > (UINT32)leftLen)
+ 					break;  /* discard it, because it's invalid. */
+ 
+-				if (pOptHdr->type == TYPE_TGT_LL_ADDR) {
++				if (pOptHdr->type == TYPE_TGT_LL_ADDR && optBytes >= 2 + MAC_ADDR_LEN) {
+ 					/*replace the src link-layer address as ours. */
+ 					needModify = TRUE;
+ 					offset += 2;	/* 2 = "type, len" fields. */
+ 					break;
+ 				} else {
+-					offset += (pOptHdr->len * 8);  /* in unit of 8 octets. */
+-					leftLen -= (pOptHdr->len * 8);
++					offset += optBytes;  /* in unit of 8 octets. */
++					leftLen -= (INT32)optBytes;
+ 				}
+ 			}
+ 		}
+@@ -513,26 +502,30 @@ static PNDIS_PACKET ICMPv6_Handle_Tx(
+ 		break;
+ 
+ 	case ICMPV6_MSG_TYPE_REDIRECT:
++		if (ICMPMsgLen <= REDIRECT_FIXED_LEN)
++			break;
+ 		offset += REDIRECT_FIXED_LEN;
+ 		leftLen -= REDIRECT_FIXED_LEN;
+ 		/* for unspecified source address, it should not include the options about link-layer address. */
+-		if (!(IS_UNSPECIFIED_IPV6_ADDR(pIPv6Hdr->srcAddr))  &&
+-			(ICMPMsgLen > REDIRECT_FIXED_LEN)) {
+-			while (leftLen > sizeof(RT_ICMPV6_OPTION_HDR)) {
++		if (!(IS_UNSPECIFIED_IPV6_ADDR(pIPv6Hdr->srcAddr))) {
++			while (leftLen >= (INT32)sizeof(RT_ICMPV6_OPTION_HDR)) {
++				UINT32 optBytes;
++
+ 				pOptHdr = (RT_ICMPV6_OPTION_HDR *)(pLayerHdr + offset);
++				optBytes = (UINT32)pOptHdr->len * 8;
+ 
+-				if (pOptHdr->len == 0)
++				if (pOptHdr->len == 0 || optBytes > (UINT32)leftLen)
+ 					break;  /* discard it, because it's invalid. */
+ 
+-				if (pOptHdr->type == TYPE_TGT_LL_ADDR) {
++				if (pOptHdr->type == TYPE_TGT_LL_ADDR && optBytes >= 2 + MAC_ADDR_LEN) {
+ 					/* TODO: Need to check if the TGT_LL_ADDR is the inner MAC. */
+ 					/*replace the src link-layer address as ours. */
+ 					needModify = TRUE;
+ 					offset += 2;	/* 2 = "type, len" fields. */
+ 					break;
+ 				} else {
+-					offset += (pOptHdr->len * 8);  /* in unit of 8 octets. */
+-					leftLen -= (pOptHdr->len * 8);
++					offset += optBytes;  /* in unit of 8 octets. */
++					leftLen -= (INT32)optBytes;
+ 				}
+ 			}
+ 		}
+@@ -546,15 +539,19 @@ static PNDIS_PACKET ICMPv6_Handle_Tx(
+ 
+ 	/* We need to handle about the solicitation/Advertisement packets. */
+ 	if (needModify) {
++		if (offset + MAC_ADDR_LEN > (UINT32)payloadLen + IPV6_HDR_LEN)
++			return NULL;
++
+ 		if (OS_PKT_CLONED(pSkb)) {
+ 			OS_PKT_COPY(RTPKT_TO_OSPKT(pSkb), newSkb);
+ 
+-			if (newSkb) {
+-				if (IS_VLAN_PACKET(GET_OS_PKT_DATAPTR(newSkb)))
+-					pIPv6Hdr = (RT_IPV6_HDR *)(GET_OS_PKT_DATAPTR(newSkb) + MAT_VLAN_ETH_HDR_LEN);
+-				else
+-					pIPv6Hdr = (RT_IPV6_HDR *)(GET_OS_PKT_DATAPTR(newSkb) + MAT_ETHER_HDR_LEN);
+-			}
++			if (!newSkb)
++				return NULL;
++			pIPv6Hdr = (RT_IPV6_HDR *)(GET_OS_PKT_DATAPTR(newSkb) + layerOff);
++		} else {
++			if (skb_ensure_writable(RTPKT_TO_OSPKT(pSkb), RTPKT_TO_OSPKT(pSkb)->len) != 0)
++				return NULL;
++			pIPv6Hdr = (RT_IPV6_HDR *)(GET_OS_PKT_DATAPTR(pSkb) + layerOff);
+ 		}
+ 
+ 		pICMPv6Hdr = (RT_ICMPV6_HDR *)((PUCHAR)pIPv6Hdr + ICMPOffset);
+@@ -564,6 +561,7 @@ static PNDIS_PACKET ICMPv6_Handle_Tx(
+ 		pICMPv6Hdr->chksum = 0;
+ 		pICMPv6Hdr->chksum = icmpv6_csum(&pIPv6Hdr->srcAddr, &pIPv6Hdr->dstAddr, ICMPMsgLen,
+ 										 IPV6_NEXT_HEADER_ICMPV6, (PUCHAR)pICMPv6Hdr);
++		RTPKT_TO_OSPKT(newSkb ? newSkb : pSkb)->ip_summed = CHECKSUM_NONE;
+ 	}
+ 
+ 	return newSkb;
+@@ -576,16 +574,30 @@ static PUCHAR MATProto_IPv6_Tx(
+ 	IN PUCHAR			pLayerHdr,
+ 	IN PUCHAR			pDevMacAdr)
+ {
+-	PUCHAR pSrcMac, pSrcIP;
++	PUCHAR pSrcMac, pSrcIP, pPktHdr;
+ 	BOOLEAN needUpdate;
+ 	UCHAR nextProtocol;
+-	UINT32 offset;
++	UINT32 offset, layerOff, pktLen, maxLayerLen, extCnt = 0;
+ 	HEADER_802_3 *pEthHdr;
+ 	RT_IPV6_HDR *pIPv6Hdr;
+ 	PNDIS_PACKET newSkb = NULL;
+ 
++	pPktHdr = GET_OS_PKT_DATAPTR(pSkb);
++	if (!pPktHdr || pLayerHdr < pPktHdr)
++		return NULL;
++	layerOff = (UINT32)(pLayerHdr - pPktHdr);
++	if (skb_is_nonlinear(RTPKT_TO_OSPKT(pSkb))) {
++		if (skb_linearize(RTPKT_TO_OSPKT(pSkb)) != 0)
++			return NULL;
++		pPktHdr = GET_OS_PKT_DATAPTR(pSkb);
++		pLayerHdr = pPktHdr + layerOff;
++	}
++	pktLen = GET_OS_PKT_LEN(pSkb);
++	if (pktLen < layerOff + IPV6_HDR_LEN)
++		return NULL;
++
+ 	pIPv6Hdr = (RT_IPV6_HDR *)pLayerHdr;
+-	pEthHdr = (HEADER_802_3 *)(GET_OS_PKT_DATAPTR(pSkb));
++	pEthHdr = (HEADER_802_3 *)pPktHdr;
+ 	pSrcMac = (UCHAR *)&pEthHdr->SAAddr2;
+ 	pSrcIP = (UCHAR *)&pIPv6Hdr->srcAddr;
+ 	needUpdate = needUpdateIPv6MacTB(pSrcMac, (RT_IPV6_ADDR *)(&pIPv6Hdr->srcAddr));
+@@ -596,13 +608,21 @@ static PUCHAR MATProto_IPv6_Tx(
+ 	/* We need to traverse the whole IPv6 Header and extend headers to check about the ICMPv6 pacekt. */
+ 	nextProtocol = pIPv6Hdr->nextHdr;
+ 	offset = IPV6_HDR_LEN;
++	maxLayerLen = (UINT32)OS_NTOHS(pIPv6Hdr->payload_len) + IPV6_HDR_LEN;
++	if (maxLayerLen > pktLen - layerOff)
++		maxLayerLen = pktLen - layerOff;
+ 
+ 	/*MTWF_DBG(NULL, DBG_CAT_PROTO, CATPROTO_MAT, DBG_LVL_DEBUG, "NextProtocol=0x%x! payloadLen=%d! offset=%d!\n", nextProtocol, payloadLen, offset); */
+ 	while (nextProtocol != IPV6_NEXT_HEADER_ICMPV6 &&
+ 		   nextProtocol != IPV6_NEXT_HEADER_UDP &&
+ 		   nextProtocol != IPV6_NEXT_HEADER_TCP &&
+ 		   nextProtocol != IPV6_NEXT_HEADER_NONE) {
+-		if (IPv6ExtHdrHandle((RT_IPV6_EXT_HDR *)(pLayerHdr + offset), &nextProtocol, &offset) == FALSE) {
++		UINT32 prevOffset = offset;
++
++		if (extCnt++ >= 8 || offset + 8 > maxLayerLen)
++			break;
++		if (IPv6ExtHdrHandle((RT_IPV6_EXT_HDR *)(pLayerHdr + offset), &nextProtocol, &offset) == FALSE ||
++		    offset <= prevOffset || offset > maxLayerLen) {
+ 			MTWF_DBG(NULL, DBG_CAT_PROTO, CATPROTO_MAT, DBG_LVL_INFO, "IPv6ExtHdrHandle failed!\n");
+ 			break;
+ 		}
+diff --git a/mt_wifi/embedded/common/cmm_mat_pppoe.c b/mt_wifi/embedded/common/cmm_mat_pppoe.c
+--- a/mt_wifi/embedded/common/cmm_mat_pppoe.c
++++ b/mt_wifi/embedded/common/cmm_mat_pppoe.c
+@@ -744,7 +744,21 @@ static PUCHAR MATProto_PPPoEDis_Tx(
+ 	PUidMacMappingEntry pEntry = NULL;
+ 	PUCHAR pPktHdr;
+ 	PNDIS_PACKET pModSkb = NULL;
++	UINT32 layerOff, pktLen;
++
+ 	pPktHdr = GET_OS_PKT_DATAPTR(pSkb);
++	if (!pPktHdr || pLayerHdr < pPktHdr)
++		return NULL;
++	layerOff = (UINT32)(pLayerHdr - pPktHdr);
++	if (skb_is_nonlinear(RTPKT_TO_OSPKT(pSkb))) {
++		if (skb_linearize(RTPKT_TO_OSPKT(pSkb)) != 0)
++			return NULL;
++		pPktHdr = GET_OS_PKT_DATAPTR(pSkb);
++		pLayerHdr = pPktHdr + layerOff;
++	}
++	pktLen = GET_OS_PKT_LEN(pSkb);
++	if (pktLen < layerOff + 6)
++		return NULL;
+ 	pDstMac = pPktHdr;
+ 	pSrcMac = (pPktHdr + 6);
+ 	pData = pLayerHdr;
+@@ -800,15 +814,19 @@ static PUCHAR MATProto_PPPoEDis_Tx(
+ 	pData += 2;
+ 	/* Get the payload length, and  shift the payload length field(length = 2) to next field. */
+ 	payloadLen = OS_NTOHS(get_unaligned((PUINT16)(pData)));
++	if (payloadLen > pktLen - (layerOff + 6))
++		return NULL;
+ 	pPayloadLen = pData;
+-	offset = pPayloadLen - (PUCHAR)(GET_OS_PKT_DATAPTR(pSkb));
++	offset = (UINT16)(pPayloadLen - pPktHdr);
+ 	pData += 2;
+ 	/* First parsing the PPPoE paylod to find out the required tag(e.g., x0103 or 0x0104) */
+ 	leftLen = payloadLen;
+ 
+-	while (leftLen) {
++	while (leftLen >= 4) {
+ 		tagID = OS_NTOHS(get_unaligned((PUINT16)(pData)));
+ 		tagLen = OS_NTOHS(get_unaligned((PUINT16)(pData + 2)));
++		if ((UINT32)tagLen + 4 > leftLen)
++			break;
+ 
+ 		if (tagID == findTag && tagLen > 0) {
+ 			/* Move the pointer to the tag value field. 4 = 2(TAG ID) + 2(TAG_LEN) */
+@@ -827,7 +845,8 @@ static PUCHAR MATProto_PPPoEDis_Tx(
+ 	if (pEntry && (pTagContent == NULL)) {
+ 		PUCHAR tailHead;
+ 
+-		if ((skb_tailroom(RTPKT_TO_OSPKT(pSkb)) < (PPPOE_DIS_UID_LEN + 4)) || (OS_PKT_CLONED(pSkb))) {
++		if ((skb_tailroom(RTPKT_TO_OSPKT(pSkb)) < (PPPOE_DIS_UID_LEN + 4)) ||
++		    (OS_PKT_CLONED(pSkb)) || skb_is_nonlinear(RTPKT_TO_OSPKT(pSkb))) {
+ 			pModSkb = skb_copy_expand(pSkb, skb_headroom(pSkb), (skb_tailroom(pSkb) + PPPOE_DIS_UID_LEN + 4), GFP_ATOMIC);
+ 		} else
+ 			pModSkb = (PNDIS_PACKET)RTPKT_TO_OSPKT(pSkb);
+diff --git a/mt_wifi/embedded/common/cmm_profile.c b/mt_wifi/embedded/common/cmm_profile.c
+--- a/mt_wifi/embedded/common/cmm_profile.c
++++ b/mt_wifi/embedded/common/cmm_profile.c
+@@ -443,25 +443,30 @@ static VOID RTMPChannelCfg(RTMP_ADAPTER *pAd, RTMP_STRING *Buffer)
+ 	/* assign per-band bssid num */
+ #ifdef MULTI_PROFILE
+ 	if (is_multi_profile_enable(pAd)) {
+-		pAd->ApCfg.BssidNumPerBand[DBDC_BAND0] = multi_profile_get_pf1_num(pAd);
+-		pAd->ApCfg.BssidNumPerBand[DBDC_BAND1] = multi_profile_get_pf2_num(pAd);
++		if ((pAd->FlgMbssInit == FALSE) || pAd->CommonCfg.wifi_cert) {
++			pAd->ApCfg.BssidNumPerBand[DBDC_BAND0] = multi_profile_get_pf1_num(pAd);
++			pAd->ApCfg.BssidNumPerBand[DBDC_BAND1] = multi_profile_get_pf2_num(pAd);
++		}
+ 	} else
+ #endif /* MULTI_PROFILE */
+ 	{
+-		UINT8 PrevBssNumAll =
+-			pAd->ApCfg.BssidNumPerBand[DBDC_BAND0] + pAd->ApCfg.BssidNumPerBand[DBDC_BAND1];
++		if ((pAd->FlgMbssInit == FALSE) || pAd->CommonCfg.wifi_cert) {
++			UINT8 PrevBssNumAll =
++				pAd->ApCfg.BssidNumPerBand[DBDC_BAND0] + pAd->ApCfg.BssidNumPerBand[DBDC_BAND1];
+ 
+-		/* check by wdev's channel */
+-		for (i = PrevBssNumAll; i < pAd->ApCfg.BssidNum; i++) {
+-			wdev = &pAd->ApCfg.MBSSID[PF_TO_BSS_IDX(pAd, i)].wdev;
+-			if (wdev->channel == pAd->ApCfg.MBSSID[0].wdev.channel)
+-				pAd->ApCfg.BssidNumPerBand[DBDC_BAND0]++;
+-			else
+-				pAd->ApCfg.BssidNumPerBand[DBDC_BAND1]++;
++			/* check by wdev's channel */
++			for (i = PrevBssNumAll; i < pAd->ApCfg.BssidNum; i++) {
++				wdev = &pAd->ApCfg.MBSSID[PF_TO_BSS_IDX(pAd, i)].wdev;
++				if (wdev->channel == pAd->ApCfg.MBSSID[0].wdev.channel)
++					pAd->ApCfg.BssidNumPerBand[DBDC_BAND0]++;
++				else
++					pAd->ApCfg.BssidNumPerBand[DBDC_BAND1]++;
++			}
+ 		}
+ 	}
+ #else /* DBDC_MODE */
+-	pAd->ApCfg.BssidNumPerBand[DBDC_BAND0] = pAd->ApCfg.BssidNum;
++	if ((pAd->FlgMbssInit == FALSE) || pAd->CommonCfg.wifi_cert)
++		pAd->ApCfg.BssidNumPerBand[DBDC_BAND0] = pAd->ApCfg.BssidNum;
+ #endif /* DBDC_MODE */
+ 
+ #endif/*MBSS_SUPPORT*/
+@@ -5850,6 +5855,11 @@ NDIS_STATUS	RTMPSetProfileParameters(
+ 						if (pAd->ApCfg.Pf2MbssIdxMap[i] == 0)
+ 							pAd->ApCfg.Pf2MbssIdxMap[i] = (PrevBssNumAll++);
+ 					}
++				} else if ((PrevBssNumAll > 0) && (pAd->ApCfg.BssidNum > PrevBssNumAll)) {
++					MTWF_DBG(pAd, DBG_CAT_CFG, DBG_SUBCAT_ALL, DBG_LVL_ERROR,
++						 "BssidNum (%d) exceeds initialized MBSS (%d) with wifi_cert=0; clamping to %d until mt_wifi reload\n",
++						 pAd->ApCfg.BssidNum, PrevBssNumAll, PrevBssNumAll);
++					pAd->ApCfg.BssidNum = PrevBssNumAll;
+ 				}
+ 			}
+ 
+diff --git a/mt_wifi/embedded/common/cmm_rdm_mt.c b/mt_wifi/embedded/common/cmm_rdm_mt.c
+--- a/mt_wifi/embedded/common/cmm_rdm_mt.c
++++ b/mt_wifi/embedded/common/cmm_rdm_mt.c
+@@ -2592,6 +2592,9 @@ INT show_dfs_debug_proc(
+ 	INT16 value = 0;
+ 	UCHAR pls_idx = 0, rdd_idx = 0;
+ 
++	if (!arg || !*arg)
++		return FALSE;
++
+ 	value = (INT16)simple_strtol(arg, 0, 10);
+ 
+ 	if (value == 1) {
+diff --git a/mt_wifi/embedded/common/cmm_sanity.c b/mt_wifi/embedded/common/cmm_sanity.c
+--- a/mt_wifi/embedded/common/cmm_sanity.c
++++ b/mt_wifi/embedded/common/cmm_sanity.c
+@@ -427,6 +427,10 @@ void parse_rnr_subelement(
+ #endif
+ static inline void copy_to_vie(UCHAR *ptr, USHORT *len_vie, UCHAR *ptr_eid, EID_STRUCT *eid)
+ {
++	if (!ptr || !len_vie || !ptr_eid || !eid)
++		return;
++	if ((UINT)(*len_vie) + (UINT)eid->Len + 2 > MAX_VIE_LEN)
++		return;
+ 	NdisMoveMemory(ptr + *len_vie, ptr_eid, eid->Len + 2);
+ 	*len_vie += (eid->Len + 2);
+ }
+@@ -900,12 +904,12 @@ BOOLEAN PeerBeaconAndProbeRspSanity(
+ #endif /* CONFIG_STA_SUPPORT */
+ 
+ #ifdef CONFIG_OWE_SUPPORT
+-			if (NdisEqualMemory(pEid->Octet, OWE_TRANS_OUI, 4)) {
++			if ((pEid->Len >= 4) && NdisEqualMemory(pEid->Octet, OWE_TRANS_OUI, 4)) {
+ 				/* Copy to pVIE which will report to bssid list.*/
+ 				copy_to_vie((UCHAR *)pVIE, LengthVIE, ptr_eid, pEid);
+ 			} else
+ #endif /*CONFIG_OWE_SUPPORT*/
+-			if (NdisEqualMemory(pEid->Octet, WPA_OUI, 4)) {
++			if ((pEid->Len >= 4) && NdisEqualMemory(pEid->Octet, WPA_OUI, 4)) {
+ 				/* Copy to pVIE which will report to bssid list.*/
+ 				copy_to_vie((UCHAR *)pVIE, LengthVIE, ptr_eid, pEid);
+ 			} else if (NdisEqualMemory(pEid->Octet, WME_PARM_ELEM, 6) && (pEid->Len == 24)) {
+@@ -961,11 +965,11 @@ BOOLEAN PeerBeaconAndProbeRspSanity(
+ 				ie_list->EdcaParm.Cwmin[QID_AC_VO] = pAd->wmm_cw_min - 2;
+ 				ie_list->EdcaParm.Cwmax[QID_AC_VO] = pAd->wmm_cw_max - 1;
+ 				ie_list->EdcaParm.Txop[QID_AC_VO]  = 48;   /* AC_VO: 48*32us ~= 1.5ms*/
+-			} else if (NdisEqualMemory(pEid->Octet, WPS_OUI, 4)
++			} else if ((pEid->Len >= 4) && (NdisEqualMemory(pEid->Octet, WPS_OUI, 4)
+ #ifdef IWSC_SUPPORT
+ 					   || NdisEqualMemory(pEid->Octet, IWSC_OUI, 4)
+ #endif /* IWSC_SUPPORT // */
+-					  ) {
++					  )) {
+ 
+ 				/*
+ 					1. WSC 2.0 IE also has 0x104a000110. (WSC 1.0 version)
+@@ -1318,25 +1322,50 @@ BOOLEAN PeerBeaconAndProbeRspSanity(
+ 			break;
+ 
+ 		case IE_CH_SWITCH_WRAPPER: {
+-			INT8 ch_sw_wrp_len = pEid->Len;
+ 			UCHAR *subelement = &pEid->Octet[0];
+-			INT8		len_subelement = 0;
++			UINT ch_sw_wrp_len = pEid->Len;
+ 
+ 			while (ch_sw_wrp_len > 0) {
+-				len_subelement = *(subelement + 1);
++				UCHAR len_subelement;
++
++				if (ch_sw_wrp_len < 2) {
++					MTWF_DBG(pAd, DBG_CAT_MLME, DBG_SUBCAT_ALL, DBG_LVL_ERROR,
++						"%s:%d truncated channel switch subelement header\n",
++						__func__, __LINE__);
++					if (pPeerWscIe)
++						os_free_mem(pPeerWscIe);
++					return FALSE;
++				}
++
++				len_subelement = subelement[1];
++				if (len_subelement > ch_sw_wrp_len - 2) {
++					MTWF_DBG(pAd, DBG_CAT_MLME, DBG_SUBCAT_ALL, DBG_LVL_ERROR,
++						"%s:%d truncated channel switch subelement (%u)\n",
++						__func__, __LINE__, len_subelement);
++					if (pPeerWscIe)
++						os_free_mem(pPeerWscIe);
++					return FALSE;
++				}
+ 
+-				if (*subelement == IE_WIDE_BW_CH_SWITCH) {
+-					subelement += 2;
+-					NdisMoveMemory(&ie_list->cmm_ies.wb_info, subelement, len_subelement);
++				if (subelement[0] == IE_WIDE_BW_CH_SWITCH) {
++					if (len_subelement != sizeof(ie_list->cmm_ies.wb_info)) {
++						MTWF_DBG(pAd, DBG_CAT_MLME, DBG_SUBCAT_ALL, DBG_LVL_ERROR,
++							"%s:%d invalid subelement length:%u\n",
++							__func__, __LINE__, len_subelement);
++						if (pPeerWscIe)
++							os_free_mem(pPeerWscIe);
++						return FALSE;
++					}
++					NdisMoveMemory(&ie_list->cmm_ies.wb_info, subelement + 2, len_subelement);
+ 					MTWF_DBG(pAd, DBG_CAT_MLME, DBG_SUBCAT_ALL, DBG_LVL_DEBUG,
+ 						"%s:%d Rx IE_WIDE_BW_CH_SWITCH, width:%u, CCFS0:%u, CCFS1%u\n", __func__,
+ 						__LINE__, ie_list->cmm_ies.wb_info.new_ch_width, ie_list->cmm_ies.wb_info.center_freq_1,
+ 						ie_list->cmm_ies.wb_info.center_freq_2);
+ 					break;
+-				} else {
+-					subelement  += ch_sw_wrp_len;
+-					ch_sw_wrp_len -= ch_sw_wrp_len;
+ 				}
++
++				subelement += 2 + len_subelement;
++				ch_sw_wrp_len -= 2 + len_subelement;
+ 			}
+ 		}
+ 		break;
+@@ -1420,9 +1449,15 @@ BOOLEAN PeerBeaconAndProbeRspSanity(
+ 
+ 		Ptr = (PUCHAR) pVIE;
+ 		WscIe[1] = PeerWscIeLen + 4;
+-		NdisMoveMemory(Ptr + *LengthVIE, WscIe, 6);
+-		NdisMoveMemory(Ptr + *LengthVIE + 6, pPeerWscIe, PeerWscIeLen);
+-		*LengthVIE += (PeerWscIeLen + 6);
++		if ((UINT)(*LengthVIE) + (UINT)PeerWscIeLen + 6 <= MAX_VIE_LEN) {
++			NdisMoveMemory(Ptr + *LengthVIE, WscIe, 6);
++			NdisMoveMemory(Ptr + *LengthVIE + 6, pPeerWscIe, PeerWscIeLen);
++			*LengthVIE += (PeerWscIeLen + 6);
++		} else {
++			MTWF_DBG(pAd, DBG_CAT_MLME, DBG_SUBCAT_ALL, DBG_LVL_WARN,
++				"%s(): WSC VIE exceeds MAX_VIE_LEN (%u + %d)\n",
++				__func__, *LengthVIE, PeerWscIeLen + 6);
++		}
+ #ifdef IWSC_SUPPORT
+ 
+ 		if (pStaCfg &&
+@@ -2157,11 +2192,11 @@ BOOLEAN PeerProbeReqSanity(
+ 			}
+ #endif /* CUSTOMER_VENDOR_IE_SUPPORT */
+ 
+-			if (NdisEqualMemory(eid_data, WPS_OUI, 4)
++			if ((eid_len >= 4) && (NdisEqualMemory(eid_data, WPS_OUI, 4)
+ #ifdef IWSC_SUPPORT
+ 				|| NdisEqualMemory(eid_data, IWSC_OUI, 4)
+ #endif /* IWSC_SUPPORT // */
+-			   ) {
++			   )) {
+ #ifdef CONFIG_AP_SUPPORT
+ #endif /* CONFIG_AP_SUPPORT */
+ #ifdef WSC_INCLUDED
+@@ -2182,11 +2217,17 @@ BOOLEAN PeerProbeReqSanity(
+ 
+ #ifdef CONFIG_AP_SUPPORT
+ 
+-				if (pPeerWscIe) {
++				if (pPeerWscIe && (eid_len > 4)) {
+ 					/* Ignore old WPS IE fragments, if we get the version 0x10 */
+ 					if (*(eid_data + 4) == 0x10) { /* First WPS IE will have version 0x10 */
+-						NdisMoveMemory(pPeerWscIe, eid_data + 4, eid_len - 4);
+-						PeerWscIeLen = (eid_len - 4);
++						if ((eid_len - 4) <= 512) {
++							NdisMoveMemory(pPeerWscIe, eid_data + 4, eid_len - 4);
++							PeerWscIeLen = (eid_len - 4);
++						} else {
++							bWscCheck = FALSE;
++							MTWF_DBG(pAd, DBG_CAT_MLME, DBG_SUBCAT_ALL, DBG_LVL_ERROR,
++								"Error!Sum of All PeerWscIeLen = %d (> 512)\n", (eid_len - 4));
++						}
+ 					} else { /* reassembly remanning, other IE fragmentations will not have version 0x10 */
+ 						if ((PeerWscIeLen + (eid_len - 4)) <= 512) {
+ 							NdisMoveMemory(pPeerWscIe + PeerWscIeLen, eid_data + 4, eid_len - 4);
+@@ -2199,7 +2240,7 @@ BOOLEAN PeerProbeReqSanity(
+ 					}
+ 				} else {
+ 					bWscCheck = FALSE;
+-					MTWF_DBG(pAd, DBG_CAT_MLME, DBG_SUBCAT_ALL, DBG_LVL_ERROR, "Error!!! pPeerWscIe is empty!\n");
++					MTWF_DBG(pAd, DBG_CAT_MLME, DBG_SUBCAT_ALL, DBG_LVL_ERROR, "Error!!! pPeerWscIe is empty or invalid eid_len=%u!\n", eid_len);
+ 				}
+ 
+ #endif /* CONFIG_AP_SUPPORT */
+diff --git a/mt_wifi/embedded/common/ee_flash.c b/mt_wifi/embedded/common/ee_flash.c
+--- a/mt_wifi/embedded/common/ee_flash.c
++++ b/mt_wifi/embedded/common/ee_flash.c
+@@ -44,8 +44,10 @@ static void flash_bin_read(void *ctrl, UCHAR *p, ULONG a, ULONG b)
+ 	/*load from request firmware*/
+ 	os_load_code_from_bin(ad, &buffer, name, &len);
+ 
+-	if (len > 0 && buffer != NULL) {
+-		os_move_mem(p, buffer + a, b);
++	if (buffer != NULL && a < len && b > 0) {
++		ULONG copy_len = (b <= len - a) ? b : (len - a);
++
++		os_move_mem(p, buffer + a, copy_len);
+ 	}
+ 
+ 	if (buffer != NULL) {
+@@ -133,6 +135,41 @@ extern int ra_mtd_read_nm(char *name, loff_t from, size_t len, u_char *buf);
+ #endif /* CONFIG_RALINK_FLASH_API */
+ #endif /*CONFIG_PROPRIETERY_DRIVER*/
+ 
++#ifdef CONFIG_MTK_MT7986_NEW_FW
++int mt_mtd_write_nm_wifi(char *name, loff_t to, size_t len, const u_char *buf);
++int mt_mtd_read_nm_wifi(char *name, loff_t from, size_t len, u_char *buf);
++
++static void mt7986_new_fw_flash_read(void *ctrl, UCHAR *p, ULONG a, ULONG b)
++{
++	int ret;
++
++	ret = mt_mtd_read_nm_wifi("Factory", a, (size_t)b, p);
++	if (ret < 0)
++		ret = mt_mtd_read_nm_wifi("factory", a, (size_t)b, p);
++#ifdef CONFIG_PROPRIETARY_DRIVER
++	if (ret < 0)
++		flash_bin_read(ctrl, p, a, b);
++#endif
++}
++
++static void mt7986_new_fw_flash_write(void *ctrl, UCHAR *p, ULONG a, ULONG b)
++{
++	int ret;
++
++	ret = mt_mtd_write_nm_wifi("Factory", a, (size_t)b, p);
++	if (ret < 0)
++		ret = mt_mtd_write_nm_wifi("factory", a, (size_t)b, p);
++#ifdef CONFIG_PROPRIETARY_DRIVER
++	if (ret < 0)
++		flash_bin_write(ctrl, p, a, b);
++#endif
++}
++
++#undef flash_read
++#undef flash_write
++#define flash_read(_ctrl, _ptr, _offset, _len) mt7986_new_fw_flash_read(_ctrl, _ptr, _offset, _len)
++#define flash_write(_ctrl, _ptr, _offset, _len) mt7986_new_fw_flash_write(_ctrl, _ptr, _offset, _len)
++#endif /* CONFIG_MTK_MT7986_NEW_FW */
+ 
+ void RtmpFlashRead(
+ 	void *hdev_ctrl,
+diff --git a/mt_wifi/embedded/common/eeprom.c b/mt_wifi/embedded/common/eeprom.c
+--- a/mt_wifi/embedded/common/eeprom.c
++++ b/mt_wifi/embedded/common/eeprom.c
+@@ -710,13 +710,7 @@ INT NICReadEEPROMParameters(RTMP_ADAPTER *pAd, RTMP_STRING *mac_addr)
+ 	/* Therefore, we have to read TxAutoAgc control beforehand. */
+ 	/* Read Tx AGC control bit */
+ 	Antenna.word = pAd->EEPROMDefaultValue[EEPROM_NIC_CFG1_OFFSET];
+-
+-	/* TODO: shiang, why we only check oxff00?? */
+-	if (((Antenna.word & 0xFF00) == 0xFF00))
+-		/*	if (Antenna.word == 0xFFFF)*/
+-		RTMP_CHIP_ANTENNA_INFO_DEFAULT_RESET(pAd, &Antenna);
+-
+-		RTMP_CHIP_ANTENNA_INFO_DEFAULT_RESET(pAd, &Antenna);
++	RTMP_CHIP_ANTENNA_INFO_DEFAULT_RESET(pAd, &Antenna);
+ 
+ #ifdef WSC_INCLUDED
+ 
+@@ -2151,7 +2145,7 @@ INT show_e2pinfo_proc(RTMP_ADAPTER *pAd, RTMP_STRING *arg)
+ 
+ #endif /* CAL_FREE_IC_SUPPORT */
+ 
+-	if ((pE2pCtrl->e2pSource & E2P_SRC_FROM_BIN) && pE2pCtrl->BinSource)
++	if ((pE2pCtrl->e2pSource & E2P_SRC_FROM_BIN) && pE2pCtrl->BinSource[0] != '\0')
+ 		MTWF_PRINT("Bin file Source: %s\n", pE2pCtrl->BinSource);
+ 
+ 	return TRUE;
+diff --git a/mt_wifi/embedded/common/hif_pci.c b/mt_wifi/embedded/common/hif_pci.c
+--- a/mt_wifi/embedded/common/hif_pci.c
++++ b/mt_wifi/embedded/common/hif_pci.c
+@@ -1403,15 +1403,7 @@ static INT rx_scatter_gather_dynamic_slab(
+ 		/* update done bit of all rx scatter-gather cells to zero. */
+ 		MTWF_DBG(NULL, DBG_CAT_ALL, DBG_SUBCAT_ALL, DBG_LVL_DEBUG, "%s: pCurRxD->SDL0 = %d, \n", __func__, pCurRxD->SDL0);
+ 
+-#if (KERNEL_VERSION(4, 10, 0) <= LINUX_VERSION_CODE)
+-		MEM_DBG_PKT_FREE_INC(pCurRxCell->pNdisPacket);
+-		page_frag_free(pCurRxCell->pNdisPacket);
+-#elif (KERNEL_VERSION(4, 3, 0) < LINUX_VERSION_CODE)
+-		MEM_DBG_PKT_FREE_INC(pCurRxCell->pNdisPacket);
+-		__free_page_frag(pCurRxCell->pNdisPacket);
+-#else
+-		DEV_FREE_FRAG_BUF(pCurRxCell->pNdisPacket);
+-#endif
++		RELEASE_NDIS_PACKET_IRQ(pAd, pCurRxCell->pNdisPacket, NDIS_STATUS_FAILURE);
+ 
+ 
+ 		pCurRxCell->pNdisPacket = RTMP_AllocateRxPacketBuffer(rx_ring,
+@@ -1528,7 +1520,10 @@ static INT rx_scatter_gather_pre_slab(
+ static VOID build_rx_pkt_skb(PNDIS_PACKET *pkt, VOID *rx_data,
+ 								UINT32 build_skb_len, UINT32 gather_size)
+ {
+-	DEV_BUILD_SKB(*pkt, rx_data, build_skb_len);
++	if (this_cpu_read(mtwifi_active_rx_napi))
++		*pkt = (PNDIS_PACKET)napi_build_skb(rx_data, build_skb_len);
++	else
++		DEV_BUILD_SKB(*pkt, rx_data, build_skb_len);
+ 
+ 	if (*pkt) {
+ 		DEV_SKB_PTR_ADJUST(*pkt, gather_size, rx_data, 0);
+@@ -1562,6 +1557,8 @@ static BOOLEAN gen_tuple(struct _RTMP_ADAPTER *pAd, RXD_STRUC *pRxD, PNDIS_PACKE
+ 		info.ppe_entry = ((*dw3 & RXDMAD_PPE_ENTRY_MASK) >> RXDMAD_PPE_ENTRY_SHIFT);
+ 		info.csrn = ((*dw3 & RXDMAD_CSRN_MASK) >> RXDMAD_CSRN_SHIFT);
+ 		WLAN_HOOK_CALL(WLAN_HOOK_RX, pAd, &info);
++		if (info.csrn == 0x0f || info.csrn == 0x15)
++			PACKET_CB(skb_pkt, 26) |= MTWIFI_RXCB_SKIP_GRO;
+ 		RTMP_SET_PACKET_TYPE(skb_pkt, RX_PPE_VALID);
+ 	} else {
+ 		RtmpOsPktNatMagicTagInvalid(skb_pkt);
+@@ -1603,7 +1600,7 @@ static PNDIS_PACKET pci_get_pkt_dynamic_page_ddone_token(
+ 	UINT32 gather_size = 0;
+ 	UINT32 build_skb_len = 0;
+ 	PKT_TOKEN_CB *cb = hc_get_ct_cb(pAd->hdev_ctrl);
+-	static UINT8 ddone_check;
++
+ 	BOOLEAN drop_pkt = FALSE;
+ 	pRxCell = &rx_ring->Cell[rx_ring->RxSwReadIdx];
+ 
+@@ -1628,15 +1625,15 @@ static PNDIS_PACKET pci_get_pkt_dynamic_page_ddone_token(
+ 			if (rx_ring->RxDmaIdx == rx_ring->RxSwReadIdx) {
+ 				bReschedule = FALSE;
+ 			} else {
+-				ddone_check++;
++				rx_ring->ddone_check++;
+ 				bReschedule = TRUE;
+ 			}
+ 		}
+ 
+-		if (ddone_check < MAX_DDONE_CHECK_TIMES)
++		if (rx_ring->ddone_check < MAX_DDONE_CHECK_TIMES)
+ 			goto done;
+ 	} else {
+-		ddone_check = 0;
++		rx_ring->ddone_check = 0;
+ 	}
+ 
+ 	build_skb_len = SKB_DATA_ALIGN(SKB_BUF_HEADROOM_RSV + pRxCell->DmaBuf.AllocSize) +
+@@ -1682,21 +1679,22 @@ static PNDIS_PACKET pci_get_pkt_dynamic_page_ddone_token(
+ 									&cur_alloc_va, &cur_alloc_pa);
+ 		}
+ 
+-		PCI_UNMAP_SINGLE(pAd, cur_alloc_pa,
+-						 pRxCell->DmaBuf.AllocSize, RTMP_PCI_DMA_FROMDEVICE);
+-
+ 		RTMP_DCACHE_FLUSH(cur_alloc_pa, pRxCell->DmaBuf.AllocSize);
+ 
+ 		if (scatterCnt > 1) {
+ 			if (rx_scatter_gather_dynamic_page(pAd, resource_idx, pRxCell,
+ 				pRxD, scatterCnt,
+ 				gather_size, &build_skb_len) == FALSE)	{
+-				RELEASE_NDIS_PACKET_IRQ(pAd, pNewPacket, NDIS_STATUS_SUCCESS);
++				PCI_UNMAP_SINGLE(pAd, AllocPa, pRxCell->DmaBuf.AllocSize, RTMP_PCI_DMA_FROMDEVICE);
++				page_frag_free(pNewPacket);
+ 				bReschedule = TRUE;
+ 				goto done;
+ 			}
+ 		}
+ 
++		PCI_UNMAP_SINGLE(pAd, cur_alloc_pa,
++						 pRxCell->DmaBuf.AllocSize, RTMP_PCI_DMA_FROMDEVICE);
++
+ 		if (cur_pkt) {
+ 			build_rx_pkt_skb(&skb_pkt, (VOID *)cur_pkt,
+ 									build_skb_len, gather_size);
+@@ -1733,9 +1731,9 @@ static PNDIS_PACKET pci_get_pkt_dynamic_page_ddone_token(
+ 
+ 		/*avoid dummy packet received before System Ready*/
+ 		if (!RTMP_TEST_FLAG(pAd, fRTMP_ADAPTER_SYSEM_READY) ||
+-				ddone_check >= MAX_DDONE_CHECK_TIMES || drop_pkt) {
++				rx_ring->ddone_check >= MAX_DDONE_CHECK_TIMES || drop_pkt) {
+ 			MTWF_DBG(NULL, DBG_CAT_RX, DBG_SUBCAT_ALL, DBG_LVL_DEBUG, "%s(): drop rx pkt.\n", __func__);
+-			ddone_check = 0;
++			rx_ring->ddone_check = 0;
+ 
+ 			if (skb_pkt) {
+ 				RELEASE_NDIS_PACKET_IRQ(pAd, skb_pkt, NDIS_STATUS_SUCCESS);
+@@ -1774,7 +1772,8 @@ static INT rx_scatter_gather_copy(
+ 	RXD_STRUC *pRxD,
+ 	UINT scatterCnt,
+ 	PNDIS_PACKET cp_skb_pkt,
+-	BOOLEAN drop_scatter)
++	BOOLEAN *drop_scatter,
++	UINT32 max_buf_len)
+ {
+ 	UINT LoopCnt;
+ 	INT32 RxCellIdx;
+@@ -1853,11 +1852,18 @@ static INT rx_scatter_gather_copy(
+ 			MTWF_DBG(pAd, DBG_CAT_RX, DBG_SUBCAT_ALL, DBG_LVL_DEBUG, "%s: token id:%d\n", __func__, tkn_rx_id);
+ 			token_rx_dmad_lookup(&cb->rx_que, tkn_rx_id, &skb_pkt, &cur_alloc_va, &cur_alloc_pa);
+ #if defined(CONFIG_WIFI_PAGE_ALLOC_SKB)
+-			if (drop_scatter == FALSE) {
+-				dma_sync_single_for_cpu((struct device *)(((POS_COOKIE)(pAd->OS_Cookie))->pDev),
+-										(dma_addr_t)pCurRxD->SDP0, rx_ring->RxBufferSize, DMA_FROM_DEVICE);
+-				memcpy((cp_skb_pkt + buf_idx), cur_alloc_va, pCurRxD->SDL0);
+-				buf_idx += pCurRxD->SDL0;
++			if (!(*drop_scatter)) {
++				UINT32 copy_len = pCurRxD->SDL0;
++
++				if (copy_len > rx_ring->RxBufferSize || !cur_alloc_va ||
++				    (buf_idx + copy_len) > (SKB_BUF_HEADROOM_RSV + max_buf_len)) {
++					*drop_scatter = TRUE;
++				} else {
++					dma_sync_single_for_cpu((struct device *)(((POS_COOKIE)(pAd->OS_Cookie))->pDev),
++											(dma_addr_t)pCurRxD->SDP0, copy_len, DMA_FROM_DEVICE);
++					memcpy((cp_skb_pkt + buf_idx), cur_alloc_va, copy_len);
++					buf_idx += copy_len;
++				}
+ 			}
+ #else
+ 			memcpy(OS_PKT_TAIL_BUF_EXTEND(cp_skb_pkt, pCurRxD->SDL0), cur_alloc_va, pCurRxD->SDL0);
+@@ -1869,15 +1875,28 @@ static INT rx_scatter_gather_copy(
+ 				pAd->rxd_unkown_drop_cnt++;
+ 		}
+ 
+-		INC_RING_INDEX(pAd->rxd_log_idx, MAX_RECORD);
+-		NdisMoveMemory((UCHAR *)&(pAd->RxDHisLog[pAd->rxd_log_idx].RxD_dump), (UCHAR *)pCurRxD, RXD_SIZE);
++		if (DebugLevel >= DBG_LVL_INFO) {
++			INC_RING_INDEX(pAd->rxd_log_idx, MAX_RECORD);
++			NdisMoveMemory((UCHAR *)&(pAd->RxDHisLog[pAd->rxd_log_idx].RxD_dump), (UCHAR *)pCurRxD, RXD_SIZE);
++		}
+ #else /* RXD_WED_SCATTER_SUPPORT */
+ 		tkn_rx_id = ((pCurRxD->SDP1 & RX_TOKEN_ID_MASK) >> RX_TOKEN_ID_SHIFT);
+ 		MTWF_DBG(NULL, DBG_CAT_RX, DBG_SUBCAT_ALL, DBG_LVL_DEBUG, "%s: token id:%d\n", __func__, tkn_rx_id);
+ 		token_rx_dmad_lookup(&cb->rx_que, tkn_rx_id, &skb_pkt, &cur_alloc_va, &cur_alloc_pa);
+ #if defined(CONFIG_WIFI_PAGE_ALLOC_SKB)
+-		memcpy((cp_skb_pkt + buf_idx), cur_alloc_va, pCurRxD->SDL0);
+-		buf_idx += pCurRxD->SDL0;
++		if (!(*drop_scatter)) {
++			UINT32 copy_len = pCurRxD->SDL0;
++
++			if (copy_len > rx_ring->RxBufferSize || !cur_alloc_va ||
++			    (buf_idx + copy_len) > (SKB_BUF_HEADROOM_RSV + max_buf_len)) {
++				*drop_scatter = TRUE;
++			} else {
++				dma_sync_single_for_cpu((struct device *)(((POS_COOKIE)(pAd->OS_Cookie))->pDev),
++										(dma_addr_t)pCurRxD->SDP0, copy_len, DMA_FROM_DEVICE);
++				memcpy((cp_skb_pkt + buf_idx), cur_alloc_va, copy_len);
++				buf_idx += copy_len;
++			}
++		}
+ #else
+ 		memcpy(OS_PKT_TAIL_BUF_EXTEND(cp_skb_pkt, pCurRxD->SDL0), cur_alloc_va, pCurRxD->SDL0);
+ #endif
+@@ -1902,7 +1921,7 @@ static INT rx_scatter_gather_copy(
+ 	/* update pRxRing->RxSwReadIdx do last cell of rx scatter-gather. */
+ 	rx_ring->RxSwReadIdx = RxCellIdx;
+ 
+-	if (drop_scatter == TRUE)
++	if (*drop_scatter)
+ 		return FALSE;
+ 	else
+ 		return TRUE;
+@@ -1945,7 +1964,7 @@ struct tx_rx_ctl *tr_ctl = &pAd->tr_ctl;
+ 	UINT32 adjust_gather_size = 0;
+ 	UINT32 build_skb_len = 0;
+ 	PKT_TOKEN_CB *cb = hc_get_ct_cb(pAd->hdev_ctrl);
+-	static UINT8 ddone_check;
++
+ 	BOOLEAN drop_pkt = FALSE;
+ 	BOOLEAN drop_pkt_len_err = FALSE;
+ 	BOOLEAN drop_scatter = FALSE;
+@@ -1975,15 +1994,15 @@ struct tx_rx_ctl *tr_ctl = &pAd->tr_ctl;
+ 			if (rx_ring->RxDmaIdx == rx_ring->RxSwReadIdx) {
+ 				bReschedule = FALSE;
+ 			} else {
+-				ddone_check++;
++				rx_ring->ddone_check++;
+ 				bReschedule = TRUE;
+ 			}
+ 		}
+ 
+-		if (ddone_check < MAX_DDONE_CHECK_TIMES)
++		if (rx_ring->ddone_check < MAX_DDONE_CHECK_TIMES)
+ 			goto done;
+ 	} else {
+-		ddone_check = 0;
++		rx_ring->ddone_check = 0;
+ 	}
+ 
+ #ifdef RXD_WED_SCATTER_SUPPORT
+@@ -2024,7 +2043,10 @@ struct tx_rx_ctl *tr_ctl = &pAd->tr_ctl;
+ 		if (tkn_rx_id >= cb->rx_que.pkt_tkid_cnt) {
+ 			MTWF_DBG(pAd, DBG_CAT_RX, DBG_SUBCAT_ALL, DBG_LVL_ERROR,
+ 				" Invalid tkn_rx_id: %d.\n", tkn_rx_id);
+-			goto done;
++#ifdef RXD_WED_SCATTER_SUPPORT
++			pAd->rxd_total_drop_cnt++;
++#endif
++			goto skip_drop;
+ 		}
+ 
+ 		/* Due to SDP1's value will be overwritten as the last MSDU's DMAD content,
+@@ -2058,8 +2080,13 @@ struct tx_rx_ctl *tr_ctl = &pAd->tr_ctl;
+ 									&cur_alloc_va, &cur_alloc_pa);
+ 		}
+ 
+-		dma_sync_single_for_cpu((struct device *)(((POS_COOKIE)(pAd->OS_Cookie))->pDev),
+-								(dma_addr_t)pRxD->SDP0, rx_ring->RxBufferSize, DMA_FROM_DEVICE);
++		{
++			u32 sync_len = (pRxD->SDL0 > 0 && pRxD->SDL0 <= rx_ring->RxBufferSize) ?
++				       pRxD->SDL0 : rx_ring->RxBufferSize;
++
++			dma_sync_single_for_cpu((struct device *)(((POS_COOKIE)(pAd->OS_Cookie))->pDev),
++						(dma_addr_t)pRxD->SDP0, sync_len, DMA_FROM_DEVICE);
++		}
+ 
+ 		RTMP_DCACHE_FLUSH(cur_alloc_pa, pRxCell->DmaBuf.AllocSize);
+ 
+@@ -2081,8 +2108,11 @@ struct tx_rx_ctl *tr_ctl = &pAd->tr_ctl;
+ 			DEV_ALLOC_FRAG(cp_skb_pkt, build_skb_len);
+ #endif
+ 			if (cp_skb_pkt) {
+-				if (rx_ring->buf_flags & BUF_ZERO)
+-					NdisZeroMemory((unsigned char *)cp_skb_pkt + SKB_BUF_HEADROOM_RSV, build_skb_len);
++				if (rx_ring->buf_flags & BUF_ZERO) {
++					if (build_skb_len > SKB_BUF_HEADROOM_RSV)
++						NdisZeroMemory((unsigned char *)cp_skb_pkt + SKB_BUF_HEADROOM_RSV,
++									   build_skb_len - SKB_BUF_HEADROOM_RSV);
++				}
+ 
+ 				cpy_alloc_va = (unsigned char *)cp_skb_pkt + SKB_BUF_HEADROOM_RSV;
+ 			}
+@@ -2090,17 +2120,20 @@ struct tx_rx_ctl *tr_ctl = &pAd->tr_ctl;
+ 			DEV_ALLOC_SKB(cp_skb_pkt, build_skb_len);
+ #endif	/* End of CONFIG_WIFI_PAGE_ALLOC_SKB */
+ 		} else {
+-			bReschedule = TRUE;
++			MTWF_DBG(pAd, DBG_CAT_RX, DBG_SUBCAT_ALL, DBG_LVL_ERROR,
++				" NULL rx token pkt tkn_rx_id=%u\n", tkn_rx_id);
+ #ifdef RXD_WED_SCATTER_SUPPORT
+-			#endif /* RXD_WED_SCATTER_SUPPORT */
+-			goto done;
++			pAd->rxd_total_drop_cnt++;
++#endif
++			bReschedule = TRUE;
++			goto skip_drop;
+ 		}
+ 
+ 		if (cp_skb_pkt) {
+ #ifdef SINGLE_DMAD_FIX
+ copy:
+ #endif /* SINGLE_DMAD_FIX */
+-			NdisZeroMemory((unsigned char *)cp_skb_pkt, SKB_BUF_HEADROOM_RSV);
++			NdisZeroMemory((unsigned char *)cp_skb_pkt, min_t(size_t, SKB_BUF_HEADROOM_RSV, 64));
+ #if defined(CONFIG_WIFI_PAGE_ALLOC_SKB)
+ 			/* double check boundry for safe */
+ 			if (pRxD->SDL0 > adjust_gather_size)
+@@ -2118,8 +2151,10 @@ copy:
+ 			{
+ 				/* backup DMAD */
+ 				/* move on record idx */
+-				INC_RING_INDEX(pAd->rxd_log_idx, MAX_RECORD);
+-				NdisMoveMemory((UCHAR *)&(pAd->RxDHisLog[pAd->rxd_log_idx].RxD_dump), (UCHAR *)pRxD, RXD_SIZE);
++				if (DebugLevel >= DBG_LVL_INFO) {
++					INC_RING_INDEX(pAd->rxd_log_idx, MAX_RECORD);
++					NdisMoveMemory((UCHAR *)&(pAd->RxDHisLog[pAd->rxd_log_idx].RxD_dump), (UCHAR *)pRxD, RXD_SIZE);
++				}
+ 				/* NdisMoveMemory((UCHAR *)&(pAd->RxDHisLog[rxd_log_idx].buffer), (UCHAR *)cpy_alloc_va, 20); */
+ 				rx_pkt_type = mtf_get_packet_type(pAd, (VOID *)cpy_alloc_va);
+ 				rx_byte_cnt = mtf_get_packet_rxbytes(pAd, (VOID *)cpy_alloc_va);
+@@ -2150,6 +2185,8 @@ copy:
+ 						pAd->rxd_len_error_searh_pa_cnt++;
+ 												/* Correct non-scatter cases !! , actually should not happen here as kown issues */
+ 						pRxD->SDP1 = (tkn_rx_id_pa << RX_TOKEN_ID_SHIFT);
++						dma_sync_single_for_cpu((struct device *)(((POS_COOKIE)(pAd->OS_Cookie))->pDev),
++									(dma_addr_t)pRxD->SDP0, rx_ring->RxBufferSize, DMA_FROM_DEVICE);
+ 						goto copy;
+ 					} else
+ #endif /* SINGLE_DMAD_FIX */
+@@ -2176,7 +2213,7 @@ copy:
+ 						"@@ Scatter Log : scatterCnt=%u, gather_size =%u, rx_byte_cnt=%u, build_skb_len=%u\n", scatterCnt, gather_size, rx_byte_cnt, build_skb_len);
+ #endif /* RXD_WED_SCATTER_SUPPORT */
+ 				if (rx_scatter_gather_copy(pAd, resource_idx, pRxCell,
+-					pRxD, scatterCnt, cp_skb_pkt, drop_scatter) == FALSE) {
++					pRxD, scatterCnt, cp_skb_pkt, &drop_scatter, adjust_gather_size) == FALSE) {
+ #if defined(CONFIG_WIFI_PAGE_ALLOC_SKB)
+ #if (KERNEL_VERSION(4, 10, 0) <= LINUX_VERSION_CODE)
+ 					MEM_DBG_PKT_FREE_INC(cp_skb_pkt);
+@@ -2191,15 +2228,15 @@ copy:
+ 					RELEASE_NDIS_PACKET_IRQ(pAd, cp_skb_pkt, NDIS_STATUS_FAILURE);
+ #endif	/* End of CONFIG_WIFI_PAGE_ALLOC_SKB */
+ 					bReschedule = TRUE;
+-#ifdef RXD_WED_SCATTER_SUPPORT
+ 					if (drop_scatter == TRUE) {
++#ifdef RXD_WED_SCATTER_SUPPORT
+ 						pAd->rxd_scat_drop_cnt++;
+ 						MTWF_DBG(pAd, DBG_CAT_RX, DBG_SUBCAT_ALL, DBG_LVL_DEBUG,
+ 								"@@ Scatter drop : scatterCnt=%u, gather_size =%u, rx_byte_cnt=%u, build_skb_len=%u\n", scatterCnt, gather_size, rx_byte_cnt, build_skb_len);
+-						skb_pkt = NULL;
+-						goto skip;
+-					} else
+ #endif /* RXD_WED_SCATTER_SUPPORT */
++						skb_pkt = NULL;
++						goto skip_drop;
++					}
+ 					goto done;
+ 				}
+ 			}
+@@ -2209,6 +2246,13 @@ copy:
+ #else
+ 			skb_pkt = cp_skb_pkt;
+ #endif
++			if (skb_pkt && scatterCnt == 1) {
++				u32 rxdmad_dw3 = *(u32 *)((u8 *)pRxD + sizeof(RXD_STRUC));
++
++				if ((rxdmad_dw3 & 0xF0) != 0 &&
++				    !(rxdmad_dw3 & (0x0d | BIT(8) | BIT(9) | BIT(10))))
++					PACKET_CB(skb_pkt, 26) |= MTWIFI_RXCB_CSUM_OK;
++			}
+ 
+ #ifdef CONFIG_CSO_SUPPORT
+ 			if (pChipCap->asic_caps & fASIC_CAP_CSO) {
+@@ -2225,13 +2269,13 @@ copy:
+ #endif
+ 			/*avoid dummy packet received before System Ready*/
+ 			if ((skb_pkt) && (!RTMP_TEST_FLAG(pAd, fRTMP_ADAPTER_SYSEM_READY) ||
+-					ddone_check >= MAX_DDONE_CHECK_TIMES || drop_pkt
++					rx_ring->ddone_check >= MAX_DDONE_CHECK_TIMES || drop_pkt
+ #ifdef RXD_WED_SCATTER_SUPPORT
+ 					|| drop_pkt_len_err
+ #endif /* RXD_WED_SCATTER_SUPPORT */
+ 					)) {
+ 				MTWF_DBG(NULL, DBG_CAT_RX, DBG_SUBCAT_ALL, DBG_LVL_DEBUG, "%s(): drop rx pkt. drop_pkt=%d. drop_pkt_len_err=%d\n", __func__, drop_pkt, drop_pkt_len_err);
+-				ddone_check = 0;
++				rx_ring->ddone_check = 0;
+ 
+ 				RELEASE_NDIS_PACKET_IRQ(pAd, skb_pkt, NDIS_STATUS_SUCCESS);
+ 				skb_pkt = NULL;
+@@ -2246,9 +2290,7 @@ copy:
+ 			goto done;
+ 		}
+ 	}
+-#ifdef RXD_WED_SCATTER_SUPPORT
+-skip:
+-#endif /* RXD_WED_SCATTER_SUPPORT */
++skip_drop:
+ 	/* reset DMAD content to initial value */
+ 	if (tkn_rx_id_pa != cb->rx_que.pkt_tkid_cnt) {
+ #ifdef RXD_WED_SCATTER_SUPPORT
+@@ -2275,6 +2317,9 @@ skip:
+ 	rx_ring->sw_read_idx_inc++;
+ 	rx_ring->RxCpuIdx = (rx_ring->RxSwReadIdx == 0)
+ 						? (rx_ring->ring_size - 1) : (rx_ring->RxSwReadIdx - 1);
++#ifdef CONFIG_WIFI_PREFETCH_RXDATA
++	prefetch(rx_ring->Cell[rx_ring->RxSwReadIdx].AllocVa);
++#endif
+ 
+ done:
+ 	*pbReschedule = bReschedule;
+@@ -2309,7 +2354,7 @@ static PNDIS_PACKET pci_get_pkt_dynamic_page_ddone(
+ 	UINT scatterCnt;
+ 	UINT32 gather_size = 0;
+ 	UINT32 build_skb_len = 0;
+-	static UINT8 ddone_check;
++
+ 
+ 	pRxCell = &rx_ring->Cell[rx_ring->RxSwReadIdx];
+ 
+@@ -2332,15 +2377,15 @@ static PNDIS_PACKET pci_get_pkt_dynamic_page_ddone(
+ 			if (rx_ring->RxDmaIdx == rx_ring->RxSwReadIdx) {
+ 				bReschedule = FALSE;
+ 			} else {
+-				ddone_check++;
++				rx_ring->ddone_check++;
+ 				bReschedule = TRUE;
+ 			}
+ 		}
+ 
+-		if (ddone_check < MAX_DDONE_CHECK_TIMES)
++		if (rx_ring->ddone_check < MAX_DDONE_CHECK_TIMES)
+ 			goto done;
+ 	} else {
+-		ddone_check = 0;
++		rx_ring->ddone_check = 0;
+ 	}
+ 
+ 	build_skb_len = SKB_DATA_ALIGN(SKB_BUF_HEADROOM_RSV + pRxCell->DmaBuf.AllocSize) +
+@@ -2360,24 +2405,32 @@ static PNDIS_PACKET pci_get_pkt_dynamic_page_ddone(
+ 
+ 
+ 	if (pNewPacket) {
+-		PCI_UNMAP_SINGLE(pAd, pRxCell->DmaBuf.AllocPa,
+-						 pRxCell->DmaBuf.AllocSize, RTMP_PCI_DMA_FROMDEVICE);
+-
+ 		RTMP_DCACHE_FLUSH(pRxCell->DmaBuf.AllocPa, pRxCell->DmaBuf.AllocSize);
+ 
+ 		if (scatterCnt > 1) {
+ 			if (rx_scatter_gather_dynamic_page(pAd, resource_idx, pRxCell,
+ 				pRxD, scatterCnt,
+ 				gather_size, &build_skb_len) == FALSE)	{
+-				RELEASE_NDIS_PACKET_IRQ(pAd, pNewPacket, NDIS_STATUS_SUCCESS);
++				PCI_UNMAP_SINGLE(pAd, AllocPa, pRxCell->DmaBuf.AllocSize, RTMP_PCI_DMA_FROMDEVICE);
++				page_frag_free(pNewPacket);
+ 				bReschedule = TRUE;
+ 				goto done;
+ 			}
+ 		}
+ 
++		PCI_UNMAP_SINGLE(pAd, pRxCell->DmaBuf.AllocPa,
++						 pRxCell->DmaBuf.AllocSize, RTMP_PCI_DMA_FROMDEVICE);
++
+ 		if (pRxCell->pNdisPacket) {
+ 			build_rx_pkt_skb(&pRxPacket, (VOID *)pRxCell->pNdisPacket,
+ 									build_skb_len, gather_size);
++			if (pRxPacket && scatterCnt == 1) {
++				u32 rxdmad_dw3 = *(u32 *)((u8 *)pRxD + sizeof(RXD_STRUC));
++
++				if ((rxdmad_dw3 & 0xF0) != 0 &&
++				    !(rxdmad_dw3 & (0x0d | BIT(8) | BIT(9) | BIT(10))))
++					PACKET_CB(pRxPacket, 26) |= MTWIFI_RXCB_CSUM_OK;
++			}
+ #ifdef RX_RPS_SUPPORT
+ 			if (pAd->ixia_mode_ctl.kernel_rps_en) {
+ 			if (pChipCap->rx_qm_en) {
+@@ -2419,9 +2472,9 @@ static PNDIS_PACKET pci_get_pkt_dynamic_page_ddone(
+ 
+ 		/*avoid dummy packet received before System Ready*/
+ 		if (!RTMP_TEST_FLAG(pAd, fRTMP_ADAPTER_SYSEM_READY) ||
+-						ddone_check >= MAX_DDONE_CHECK_TIMES) {
++						rx_ring->ddone_check >= MAX_DDONE_CHECK_TIMES) {
+ 			MTWF_DBG(NULL, DBG_CAT_RX, DBG_SUBCAT_ALL, DBG_LVL_DEBUG, "%s(): system is not ready, rx pkt drop it.\n", __func__);
+-			ddone_check = 0;
++			rx_ring->ddone_check = 0;
+ 
+ 			if (pRxPacket) {
+ 				RELEASE_NDIS_PACKET_IRQ(pAd, pRxPacket, NDIS_STATUS_SUCCESS);
+@@ -2545,8 +2598,6 @@ static PNDIS_PACKET pci_get_pkt_dynamic_page_io(
+ 				&AllocVa, &AllocPa);
+ 
+ 	if (pNewPacket) {
+-		PCI_UNMAP_SINGLE(pAd, pRxCell->DmaBuf.AllocPa,
+-						 pRxCell->DmaBuf.AllocSize, RTMP_PCI_DMA_FROMDEVICE);
+ 		/* flush dcache if no consistent memory is supported */
+ 		RTMP_DCACHE_FLUSH(pRxCell->DmaBuf.AllocPa, pRxCell->DmaBuf.AllocSize);
+ 
+@@ -2554,15 +2605,26 @@ static PNDIS_PACKET pci_get_pkt_dynamic_page_io(
+ 			if (rx_scatter_gather_dynamic_page(pAd, resource_idx, pRxCell,
+ 				pRxD, scatterCnt,
+ 				gather_size, &build_skb_len) == FALSE)	{
+-				RELEASE_NDIS_PACKET_IRQ(pAd, pNewPacket, NDIS_STATUS_SUCCESS);
++				PCI_UNMAP_SINGLE(pAd, AllocPa, pRxCell->DmaBuf.AllocSize, RTMP_PCI_DMA_FROMDEVICE);
++				page_frag_free(pNewPacket);
+ 				bReschedule = TRUE;
+ 				goto done;
+ 			}
+ 		}
+ 
++		PCI_UNMAP_SINGLE(pAd, pRxCell->DmaBuf.AllocPa,
++						 pRxCell->DmaBuf.AllocSize, RTMP_PCI_DMA_FROMDEVICE);
++
+ 		if (pRxCell->pNdisPacket) {
+ 			build_rx_pkt_skb(&pRxPacket, (VOID *)pRxCell->pNdisPacket,
+ 									build_skb_len, gather_size);
++			if (pRxPacket && scatterCnt == 1) {
++				u32 rxdmad_dw3 = *(u32 *)((u8 *)pRxD + sizeof(RXD_STRUC));
++
++				if ((rxdmad_dw3 & 0xF0) != 0 &&
++				    !(rxdmad_dw3 & (0x0d | BIT(8) | BIT(9) | BIT(10))))
++					PACKET_CB(pRxPacket, 26) |= MTWIFI_RXCB_CSUM_OK;
++			}
+ 		} else {
+ 			pRxPacket = NULL;
+ 		}
+@@ -2939,7 +3001,7 @@ static PNDIS_PACKET pci_get_pkt_pre_slab_ddone(
+ #endif
+ 	UINT scatterCnt;
+ 	UINT32 gather_size = 0;
+-	static UINT8 ddone_check;
++
+ 
+ 	pRxCell = &rx_ring->Cell[rx_ring->RxSwReadIdx];
+ 
+@@ -2962,15 +3024,15 @@ static PNDIS_PACKET pci_get_pkt_pre_slab_ddone(
+ 			if (rx_ring->RxDmaIdx == rx_ring->RxSwReadIdx) {
+ 				bReschedule = FALSE;
+ 			} else {
+-				ddone_check++;
++				rx_ring->ddone_check++;
+ 				bReschedule = TRUE;
+ 			}
+ 		}
+ 
+-		if (ddone_check < MAX_DDONE_CHECK_TIMES)
++		if (rx_ring->ddone_check < MAX_DDONE_CHECK_TIMES)
+ 			goto done;
+ 	} else {
+-		ddone_check = 0;
++		rx_ring->ddone_check = 0;
+ 	}
+ 
+ 	scatterCnt = rx_scatter_info(rx_ring, pRxD, &gather_size);
+@@ -3015,8 +3077,8 @@ static PNDIS_PACKET pci_get_pkt_pre_slab_ddone(
+ 		pRxD->SDP0 = pRxCell->DmaBuf.AllocPa;
+ 		pRxD->SDL0 = rx_ring->RxBufferSize;
+ 
+-		if (ddone_check >= MAX_DDONE_CHECK_TIMES) {
+-			ddone_check = 0;
++		if (rx_ring->ddone_check >= MAX_DDONE_CHECK_TIMES) {
++			rx_ring->ddone_check = 0;
+ 
+ 			if (pRxPacket) {
+ 				pRxPacket = NULL;
+@@ -3725,7 +3787,11 @@ static BOOLEAN pci_rx_dma_done_rxq_handle(RTMP_ADAPTER *pAd, UINT8 resource_idx)
+ 
+ 		}
+ #else
+-			smp_call_function_single(cap->RxSwRpsCpu, (smp_call_func_t)RTMPRxDataDeqOffloadToOtherCPU, pAd, 0);
++			if (cap->RxSwRpsCpu < NR_CPUS && cpu_online(cap->RxSwRpsCpu) &&
++			    cap->RxSwRpsCpu != smp_processor_id())
++				smp_call_function_single(cap->RxSwRpsCpu, (smp_call_func_t)RTMPRxDataDeqOffloadToOtherCPU, pAd, 0);
++			else
++				tm_ops->schedule_task(pAd, RX_DEQ_TASK, 0);
+ #endif
+ 		else
+ 			tm_ops->schedule_task(pAd, RX_DEQ_TASK, 0);
+@@ -3964,7 +4030,6 @@ static VOID pci_rx_data_done_func_msi_band1(unsigned long data)
+ static VOID pci_rx_data_done_func(unsigned long data)
+ {
+ 	unsigned long flags;
+-	static unsigned long need_reschdule;
+ 	struct pci_hif_chip *pci_hif_chip = (struct pci_hif_chip *)data;
+ 	struct _PCI_HIF_T *pci_hif = pci_hif_chip->hif;
+ 	struct _RTMP_ADAPTER *pAd = RTMP_OS_NETDEV_GET_PRIV(pci_hif->net_dev);
+@@ -4014,15 +4079,15 @@ static VOID pci_rx_data_done_func(unsigned long data)
+ 		struct hif_pci_rx_ring *rx_ring;
+ 
+ 		rx_ring = &pci_hif_chip->RxRing[ring_idx[i]];
+-		if ((int_pending & rx_ring->hw_int_mask) || (test_and_clear_bit(i, &need_reschdule))) {
++		if ((int_pending & rx_ring->hw_int_mask) || (test_and_clear_bit(i, &pci_hif_chip->rx_data_resched))) {
+ 			if (pci_hif->dma_done_handle[HIF_RX_DATA](pAd, rx_ring->resource_idx))
+-				set_bit(i, &need_reschdule);
++				set_bit(i, &pci_hif_chip->rx_data_resched);
+ 		}
+ 	}
+ 
+ 	RTMP_INT_LOCK(&pci_hif_chip->LockInterrupt, flags);
+ 
+-	if ((pci_hif_chip->IntPending & int_mask) || need_reschdule) {
++	if ((pci_hif_chip->IntPending & int_mask) || pci_hif_chip->rx_data_resched) {
+ 		sched_ops->schedule_rx_data_done(task_group);
+ 		RTMP_INT_UNLOCK(&pci_hif_chip->LockInterrupt, flags);
+ 		return;
+@@ -4033,7 +4098,6 @@ static VOID pci_rx_data_done_func(unsigned long data)
+ 	RTMP_INT_UNLOCK(&pci_hif_chip->LockInterrupt, flags);
+ }
+ 
+-#ifndef PROPRIETARY_DRIVER_SUPPORT
+ static INT pci_rx_data_done_poll_func(struct napi_struct *napi, int budget)
+ {
+ 	INT done = 0;
+@@ -4043,13 +4107,13 @@ static INT pci_rx_data_done_poll_func(struct napi_struct *napi, int budget)
+ 	struct _PCI_HIF_T *pci_hif = pci_hif_chip->hif;
+ 	struct _RTMP_ADAPTER *pAd = RTMP_OS_NETDEV_GET_PRIV(pci_hif->net_dev);
+ 	RTMP_ARCH_OP *arch_ops = hc_get_arch_ops(pAd->hdev_ctrl);
++	struct _RTMP_CHIP_CAP *cap = hc_get_chip_cap(pAd->hdev_ctrl);
+ 	struct ba_control *ba_ctl = &pAd->tr_ctl.ba_ctl;
+-	UINT32 i, int_mask, ring_num;
++	UINT32 k, start_idx, int_mask, ring_num;
+ 	struct hif_pci_ring_bh_group *bh_group = &pci_hif_chip->rx_data_bh_group;
+ 	UINT8 *ring_idx;
+ 	UINT32 int_pending = 0;
+-	UINT32 rx_pending;
+-	static BOOLEAN need_re_schedule = FALSE;
++	UINT32 rx_pending = 0;
+ 	PNDIS_PACKET pkt = NULL;
+ 	RX_BLK rx_blk;
+ 
+@@ -4057,14 +4121,18 @@ static INT pci_rx_data_done_poll_func(struct napi_struct *napi, int budget)
+ 	ring_num = bh_group->ring_num;
+ 	ring_idx = bh_group->ring_idx;
+ 
+-	if (ba_ctl->ba_timeout_check) {
++	if (budget <= 0)
++		return 0;
++
++	if (!cap->rx_qm_en && READ_ONCE(ba_ctl->ba_timeout_check)) {
+ 		ba_timeout_flush(pAd);
+ 
+ 		RTMP_INT_LOCK(&pci_hif_chip->LockInterrupt, flags);
+ 		if (!((pci_hif_chip->IntPending & int_mask) ||
+-			(pci_hif_chip->intDisableMask & int_mask))) {
++		      (pci_hif_chip->intDisableMask & int_mask) ||
++		      pci_hif_chip->rx_data_resched)) {
+ 			RTMP_INT_UNLOCK(&pci_hif_chip->LockInterrupt, flags);
+-			napi_complete(napi);
++			napi_complete_done(napi, done);
+ 			return done;
+ 		}
+ 		RTMP_INT_UNLOCK(&pci_hif_chip->LockInterrupt, flags);
+@@ -4073,70 +4141,116 @@ static INT pci_rx_data_done_poll_func(struct napi_struct *napi, int budget)
+ 	if (RTMP_TEST_FLAG(pAd, fRTMP_ADAPTER_NIC_NOT_EXIST)) {
+ 		RTMP_INT_LOCK(&pci_hif_chip->LockInterrupt, flags);
+ 		pci_hif_chip->intDisableMask &= ~(int_mask);
++		pci_hif_chip->rx_data_resched = 0;
+ 		RTMP_INT_UNLOCK(&pci_hif_chip->LockInterrupt, flags);
+-		napi_complete(napi);
++		napi_complete_done(napi, done);
+ 		return done;
+ 	}
+ 
+-
+ 	RTMP_INT_LOCK(&pci_hif_chip->LockInterrupt, flags);
+ 	int_pending = pci_hif_chip->IntPending;
+ 	pci_hif_chip->IntPending &= ~(int_mask);
+ 	RTMP_INT_UNLOCK(&pci_hif_chip->LockInterrupt, flags);
+ 
+-	for (i = 0; i < ring_num; i++) {
+-		struct hif_pci_rx_ring *rx_ring;
+-		NDIS_SPIN_LOCK *lock = NULL;
+-		BOOLEAN re_schedule = FALSE;
++	if (ring_num == 0)
++		goto out_complete;
+ 
+-		rx_ring = &pci_hif_chip->RxRing[ring_idx[i]];
+-		lock = &rx_ring->ring_lock;
++	start_idx = pci_hif_chip->rx_poll_ring_idx % ring_num;
+ 
+-		RTMP_SEM_LOCK(lock);
+-		if ((int_pending & rx_ring->hw_int_mask) || need_re_schedule) {
+-			do {
+-				pkt = pci_hif->get_pkt_from_rx_resource[rx_ring->buf_type][rx_ring->get_pkt_method]
+-								(pAd, &re_schedule,
+-								&rx_pending, rx_ring->resource_idx);
+-				if (pkt) {
+-					os_zero_mem(&rx_blk, sizeof(RX_BLK));
+-					arch_ops->rx_pkt_process(pAd, rx_ring->resource_idx, &rx_blk, pkt);
+-				} else {
++	for (k = 0; k < ring_num && done < budget; k++) {
++		UINT32 idx = (start_idx + k) % ring_num;
++		struct hif_pci_rx_ring *rx_ring = &pci_hif_chip->RxRing[ring_idx[idx]];
++
++		if (cap->rx_qm_en) {
++			if ((int_pending & rx_ring->hw_int_mask) ||
++			    test_and_clear_bit(idx, &pci_hif_chip->rx_data_resched)) {
++				if (pci_hif->dma_done_handle[HIF_RX_DATA](pAd, rx_ring->resource_idx))
++					set_bit(idx, &pci_hif_chip->rx_data_resched);
++			}
++			continue;
++		}
++
++		if ((int_pending & rx_ring->hw_int_mask) ||
++		    test_and_clear_bit(idx, &pci_hif_chip->rx_data_resched)) {
++			struct sk_buff_head rx_batch;
++			struct sk_buff *skb;
++			BOOLEAN re_schedule = FALSE;
++
++			__skb_queue_head_init(&rx_batch);
++			this_cpu_write(mtwifi_active_rx_napi, napi);
++
++			RTMP_SEM_LOCK(&rx_ring->ring_lock);
++			while (done < budget) {
++				if (RTMP_TEST_FLAG(pAd, fRTMP_ADAPTER_NIC_NOT_EXIST) &&
++				    !RTMP_TEST_FLAG(pAd, fRTMP_ADAPTER_POLL_IDLE))
++					break;
++
++#ifdef ERR_RECOVERY
++#ifdef WHNAT_SUPPORT
++				if (IsStopingPdma(&pAd->ErrRecoveryCtl)) {
++					if (IsStopingRxDma(&pAd->ErrRecoveryCtl))
++						break;
++
++					pkt = pci_hif->get_pkt_from_rx_resource[rx_ring->buf_type][rx_ring->get_pkt_method]
++									(pAd, &re_schedule, &rx_pending, rx_ring->resource_idx);
++					if (pkt) {
++						RELEASE_NDIS_PACKET_IRQ(pAd, pkt, NDIS_STATUS_SUCCESS);
++						done++;
++						continue;
++					}
+ 					break;
+ 				}
++#else
++				if (IsStopingPdma(&pAd->ErrRecoveryCtl))
++					break;
++#endif
++#endif /* ERR_RECOVERY */
++
++				pkt = pci_hif->get_pkt_from_rx_resource[rx_ring->buf_type][rx_ring->get_pkt_method]
++								(pAd, &re_schedule, &rx_pending, rx_ring->resource_idx);
++				if (!pkt)
++					break;
+ 
++				__skb_queue_tail(&rx_batch, RTPKT_TO_OSPKT(pkt));
+ 				done++;
+-			} while (done < budget);
++			}
+ 
+ 			if (rx_ring->sw_read_idx_inc > 0) {
+ 				HIF_IO_WRITE32(pAd->hdev_ctrl, rx_ring->hw_cidx_addr, rx_ring->RxCpuIdx);
+ 				rx_ring->sw_read_idx_inc = 0;
+ 			}
++			RTMP_SEM_UNLOCK(&rx_ring->ring_lock);
++
++			if (re_schedule || done >= budget)
++				set_bit(idx, &pci_hif_chip->rx_data_resched);
+ 
+-			if (re_schedule)
+-				need_re_schedule = TRUE;
++			while ((skb = __skb_dequeue(&rx_batch)) != NULL) {
++				os_zero_mem(&rx_blk, sizeof(RX_BLK));
++				arch_ops->rx_pkt_process(pAd, rx_ring->resource_idx, &rx_blk, (PNDIS_PACKET)skb);
++			}
++
++			this_cpu_write(mtwifi_active_rx_napi, NULL);
+ 		}
+-		RTMP_SEM_UNLOCK(lock);
+ 	}
+ 
++	pci_hif_chip->rx_poll_ring_idx = (start_idx + 1) % ring_num;
++
++out_complete:
+ 	if (done < budget) {
+-		napi_complete(napi);
+-		RTMP_INT_LOCK(&pci_hif_chip->LockInterrupt, flags);
+-		if ((pci_hif_chip->IntPending & int_mask) || need_re_schedule) {
+-			RTMP_INT_UNLOCK(&pci_hif_chip->LockInterrupt, flags);
+-			napi_reschedule(napi);
+-		} else {
+-			mt_int_enable(pAd, pci_hif_chip, int_mask);
+-			RTMP_INT_UNLOCK(&pci_hif_chip->LockInterrupt, flags);
+-			need_re_schedule = FALSE;
++		if (likely(napi_complete_done(napi, done))) {
++			RTMP_INT_LOCK(&pci_hif_chip->LockInterrupt, flags);
++			if ((pci_hif_chip->IntPending & int_mask) || pci_hif_chip->rx_data_resched) {
++				RTMP_INT_UNLOCK(&pci_hif_chip->LockInterrupt, flags);
++				napi_schedule(napi);
++			} else {
++				mt_int_enable(pAd, pci_hif_chip, int_mask);
++				RTMP_INT_UNLOCK(&pci_hif_chip->LockInterrupt, flags);
++			}
+ 		}
+-	} else {
+-		need_re_schedule = TRUE;
+ 	}
+ 
+ 	return done;
+ }
+-#endif
+ 
+ /*
+ *
+@@ -4144,7 +4258,6 @@ static INT pci_rx_data_done_poll_func(struct napi_struct *napi, int budget)
+ static VOID pci_rx_event_done_func(unsigned long data)
+ {
+ 	unsigned long flags;
+-	static unsigned long need_reschdule;
+ 	struct pci_hif_chip *pci_hif_chip = (struct pci_hif_chip *)data;
+ 	struct _PCI_HIF_T *pci_hif = pci_hif_chip->hif;
+ 	struct _RTMP_ADAPTER *pAd = RTMP_OS_NETDEV_GET_PRIV(pci_hif->net_dev);
+@@ -4178,16 +4291,16 @@ static VOID pci_rx_event_done_func(unsigned long data)
+ 		struct hif_pci_rx_ring *rx_ring;
+ 
+ 		rx_ring = &pci_hif_chip->RxRing[ring_idx[i]];
+-		if ((int_pending & rx_ring->hw_int_mask) || (test_and_clear_bit(i, &need_reschdule))) {
++		if ((int_pending & rx_ring->hw_int_mask) || (test_and_clear_bit(i, &pci_hif_chip->rx_event_resched))) {
+ 			if (pci_hif->dma_done_handle[HIF_RX_EVENT](pAd, rx_ring->resource_idx))
+-				set_bit(i, &need_reschdule);
++				set_bit(i, &pci_hif_chip->rx_event_resched);
+ 		}
+ 	}
+ 
+ 	RTMP_INT_LOCK(&pci_hif_chip->LockInterrupt, flags);
+ 
+ 	/* double check to avoid rotting packet  */
+-	if ((pci_hif_chip->IntPending & int_mask) || need_reschdule) {
++	if ((pci_hif_chip->IntPending & int_mask) || pci_hif_chip->rx_event_resched) {
+ 		sched_ops->schedule_rx_event_done(task_group);
+ 		RTMP_INT_UNLOCK(&pci_hif_chip->LockInterrupt, flags);
+ 		return;
+@@ -4208,7 +4321,6 @@ static VOID pci_rx_dly_done_func(unsigned long data)
+ 	struct _PCI_HIF_T *pci_hif = pci_hif_chip->hif;
+ 	struct _RTMP_ADAPTER *pAd = RTMP_OS_NETDEV_GET_PRIV(pci_hif->net_dev);
+ 	UINT32 int_pending = 0;
+-	static BOOLEAN resch_data = FALSE, resch_event = FALSE;
+ 	struct hif_pci_ring_bh_group *bh_group = &pci_hif_chip->rx_bh_group;
+ 	UINT32 i, ring_num, int_mask;
+ 	struct pci_task_group *task_group = &pci_hif_chip->task_group;
+@@ -4261,15 +4373,15 @@ static VOID pci_rx_dly_done_func(unsigned long data)
+ 		rx_ring = &pci_hif_chip->RxRing[i];
+ 
+ 		if (rx_ring->ring_attr == HIF_RX_DATA) {
+-			if ((int_pending & rx_ring->hw_int_mask) || resch_data) {
+-				resch_data = pci_hif->dma_done_handle[HIF_RX_DATA](pAd, 0);
+-				resch_event = pci_hif->dma_done_handle[HIF_RX_EVENT](pAd, 1);
++			if ((int_pending & rx_ring->hw_int_mask) || pci_hif_chip->rx_dly_resch_data) {
++				pci_hif_chip->rx_dly_resch_data = pci_hif->dma_done_handle[HIF_RX_DATA](pAd, 0);
++				pci_hif_chip->rx_dly_resch_event = pci_hif->dma_done_handle[HIF_RX_EVENT](pAd, 1);
+ 				break;
+ 			}
+ 		} else if (rx_ring->ring_attr == HIF_RX_EVENT) {
+-			if ((int_pending & rx_ring->hw_int_mask) || resch_event) {
+-				resch_event = pci_hif->dma_done_handle[HIF_RX_EVENT](pAd, 1);
+-				resch_data = pci_hif->dma_done_handle[HIF_RX_DATA](pAd, 0);
++			if ((int_pending & rx_ring->hw_int_mask) || pci_hif_chip->rx_dly_resch_event) {
++				pci_hif_chip->rx_dly_resch_event = pci_hif->dma_done_handle[HIF_RX_EVENT](pAd, 1);
++				pci_hif_chip->rx_dly_resch_data = pci_hif->dma_done_handle[HIF_RX_DATA](pAd, 0);
+ 				break;
+ 			}
+ 		}
+@@ -4279,8 +4391,8 @@ static VOID pci_rx_dly_done_func(unsigned long data)
+ 	RTMP_INT_LOCK(&pci_hif_chip->LockInterrupt, flags);
+ 
+ 	/* double check to avoid rotting packet  */
+-	if ((pci_hif_chip->IntPending & int_mask)
+-				|| resch_data || resch_event) {
++	if ((pci_hif_chip->IntPending & int_mask) ||
++	    pci_hif_chip->rx_dly_resch_data || pci_hif_chip->rx_dly_resch_event) {
+ 		sched_ops->schedule_rx_dly_done(task_group);
+ 		RTMP_INT_UNLOCK(&pci_hif_chip->LockInterrupt, flags);
+ 		return;
+@@ -5428,6 +5540,13 @@ static NDIS_STATUS pci_init_txrx_ring_mem(void *hdev_ctrl)
+ 				UINT32 tkn_rx_id;
+ 				tkn_rx_id = token_rx_dmad_init(&cb->rx_que, pPacket,
+ 										pDmaBuf->AllocSize, pDmaBuf->AllocVa, pDmaBuf->AllocPa);
++				if (tkn_rx_id >= cb->rx_que.pkt_tkid_cnt) {
++					MTWF_DBG(ad, DBG_CAT_HIF, CATHIF_PCI, DBG_LVL_ERROR,
++						"token_rx_dmad_init exhausted (%u >= %u)\n",
++						tkn_rx_id, cb->rx_que.pkt_tkid_cnt);
++					Status = NDIS_STATUS_RESOURCES;
++					break;
++				}
+ 				pRxD->SDP1 |= (tkn_rx_id << RX_TOKEN_ID_SHIFT);
+ 				pRxD->SDL1 |= (1 << TO_HOST_SHIFT);
+ 			}
+@@ -6030,13 +6149,11 @@ static INT tasklet_schedule_rx_dly_done(struct pci_task_group *task_group)
+ 	return NDIS_STATUS_SUCCESS;
+ }
+ 
+-#ifndef PROPRIETARY_DRIVER_SUPPORT
+ static INT napi_schedule_rx_data_done(struct pci_task_group *task_group)
+ {
+ 	napi_schedule(&task_group->rx_data_done_napi_task);
+ 	return NDIS_STATUS_SUCCESS;
+ }
+-#endif
+ 
+ #ifdef ERR_RECOVERY
+ static INT tasklet_schedule_mac_recovery(struct pci_task_group *task_group)
+@@ -6095,10 +6212,12 @@ static struct pci_schedule_task_ops tasklet_schedule_ops = {
+ #endif
+ };
+ 
+-#ifndef PROPRIETARY_DRIVER_SUPPORT
+ static struct pci_schedule_task_ops tasklet_napi_schedule_ops = {
+ 	.schedule_tx_dma_done = tasklet_schedule_tx_done,
+ 	.schedule_rx_data_done = napi_schedule_rx_data_done,
++#ifdef CONFIG_WIFI_MSI_SUPPORT
++	.schedule_rx_data_done_msi = tasklet_schedule_rx_data_done_msi,
++#endif
+ 	.schedule_rx_event_done = tasklet_schedule_rx_event_done,
+ 	.schedule_rx_dly_done = tasklet_schedule_rx_dly_done,
+ #ifdef ERR_RECOVERY
+@@ -6113,7 +6232,6 @@ static struct pci_schedule_task_ops tasklet_napi_schedule_ops = {
+ 	.schedule_wf_reset = tasklet_schedule_wf_reset,
+ #endif
+ };
+-#endif
+ 
+ /*
+  *
+@@ -6152,11 +6270,11 @@ static NDIS_STATUS pci_init_task_group(void *hdev_ctrl)
+ 			RTMP_OS_TASKLET_INIT(NULL, &task_group->wf_reset_task, pci_wf_reset_func, (unsigned long)hif_chip);
+ #endif
+ 		}
+-#ifndef PROPRIETARY_DRIVER_SUPPORT
+ 		else if (cap->hif_tm == TASKLET_NAPI_METHOD) {
+ 			struct _RTMP_ADAPTER *ad = hc_get_hdev_privdata(hdev_ctrl);
+ 
+ 			hif_chip->schedule_task_ops = &tasklet_napi_schedule_ops;
++			memset(&task_group->napi_dev, 0, sizeof(task_group->napi_dev));
+ 			init_dummy_netdev(&task_group->napi_dev);
+ 			task_group->priv = (VOID *)hif_chip;
+ 			netif_napi_add_weight(&task_group->napi_dev, &task_group->rx_data_done_napi_task, pci_rx_data_done_poll_func, NAPI_POLL_WEIGHT);
+@@ -6165,6 +6283,10 @@ static NDIS_STATUS pci_init_task_group(void *hdev_ctrl)
+ 			RTMP_OS_TASKLET_INIT(NULL, &task_group->rx_event_done_task, pci_rx_event_done_func, (unsigned long)hif_chip);
+ 			RTMP_OS_TASKLET_INIT(NULL, &task_group->rx_dly_done_task, pci_rx_dly_done_func, (unsigned long)hif_chip);
+ 			RTMP_OS_TASKLET_INIT(NULL, &task_group->tx_dma_done_task, pci_tx_dma_done_func, (unsigned long)hif_chip);
++#ifdef CONFIG_WIFI_MSI_SUPPORT
++			RTMP_OS_TASKLET_INIT(NULL, &task_group->rx_data_done_task_msi_band0, pci_rx_data_done_func_msi_band0, (unsigned long)hif_chip);
++			RTMP_OS_TASKLET_INIT(NULL, &task_group->rx_data_done_task_msi_band1, pci_rx_data_done_func_msi_band1, (unsigned long)hif_chip);
++#endif
+ #ifdef ERR_RECOVERY
+ 			RTMP_OS_TASKLET_INIT(NULL, &task_group->mac_error_recovey_task, pci_mac_recovery_func, (unsigned long)hif_chip);
+ #endif
+@@ -6177,7 +6299,6 @@ static NDIS_STATUS pci_init_task_group(void *hdev_ctrl)
+ 			RTMP_OS_TASKLET_INIT(NULL, &task_group->wf_reset_task, pci_wf_reset_func, (unsigned long)hif_chip);
+ #endif
+ 		}
+-#endif
+ 	}
+ 
+ 	return NDIS_STATUS_SUCCESS;
+@@ -6216,10 +6337,17 @@ static NDIS_STATUS pci_reset_task_group(void *hdev_ctrl)
+ 			RTMP_OS_TASKLET_KILL(&task_group->subsys_int_task);
+ 			RTMP_OS_TASKLET_KILL(&task_group->sw_int_task);
+ 		}
+-#ifndef PROPRIETARY_DRIVER_SUPPORT
+ 		else if (cap->hif_tm == TASKLET_NAPI_METHOD) {
++			struct _RTMP_ADAPTER *ad = hc_get_hdev_privdata(hdev_ctrl);
++
++			ad->tr_ctl.napi = NULL;
+ 			RTMP_OS_TASKLET_KILL(&task_group->tx_dma_done_task);
++			napi_disable(&task_group->rx_data_done_napi_task);
+ 			netif_napi_del(&task_group->rx_data_done_napi_task);
++#ifdef CONFIG_WIFI_MSI_SUPPORT
++			RTMP_OS_TASKLET_KILL(&task_group->rx_data_done_task_msi_band0);
++			RTMP_OS_TASKLET_KILL(&task_group->rx_data_done_task_msi_band1);
++#endif
+ 			RTMP_OS_TASKLET_KILL(&task_group->rx_event_done_task);
+ 			RTMP_OS_TASKLET_KILL(&task_group->rx_dly_done_task);
+ #ifdef ERR_RECOVERY
+@@ -6231,7 +6359,6 @@ static NDIS_STATUS pci_reset_task_group(void *hdev_ctrl)
+ 			RTMP_OS_TASKLET_KILL(&task_group->subsys_int_task);
+ 			RTMP_OS_TASKLET_KILL(&task_group->sw_int_task);
+ 		}
+-#endif
+ 	}
+ 
+ 	return NDIS_STATUS_SUCCESS;
+diff --git a/mt_wifi/embedded/common/mlme.c b/mt_wifi/embedded/common/mlme.c
+--- a/mt_wifi/embedded/common/mlme.c
++++ b/mt_wifi/embedded/common/mlme.c
+@@ -5799,17 +5799,38 @@ BOOLEAN MlmeEnqueueForRecv(
+ 		return FALSE;
+ 	}
+ 
++	if (Msg == NULL) {
++		MTWF_DBG(pAd, DBG_CAT_MLME, DBG_SUBCAT_ALL, DBG_LVL_ERROR, "frame is Null\n");
++		return FALSE;
++	}
++
+ 	/* First check the size, it MUST not exceed the mlme queue size*/
+ 	if (MsgLen > MAX_MGMT_PKT_LEN) {
+ 		MTWF_DBG(pAd, DBG_CAT_MLME, DBG_SUBCAT_ALL, DBG_LVL_ERROR, "frame too large, size = %ld\n", MsgLen);
+ 		return FALSE;
+ 	}
+ 
+-	if (Msg == NULL) {
+-		MTWF_DBG(pAd, DBG_CAT_MLME, DBG_SUBCAT_ALL, DBG_LVL_ERROR, "frame is Null\n");
++	if (MsgLen < LENGTH_802_11) {
++		MTWF_DBG(pAd, DBG_CAT_MLME, DBG_SUBCAT_ALL, DBG_LVL_ERROR, "frame too short, size = %ld\n", MsgLen);
+ 		return FALSE;
+ 	}
+ 
++	if (pFrame->Hdr.FC.Type == FC_TYPE_MGMT) {
++		if ((pFrame->Hdr.FC.SubType == SUBTYPE_ACTION ||
++		     pFrame->Hdr.FC.SubType == SUBTYPE_ACTION_NO_ACK) &&
++		    MsgLen < (LENGTH_802_11 + (pFrame->Hdr.FC.Order ? 5 : 1))) {
++			MTWF_DBG(pAd, DBG_CAT_MLME, DBG_SUBCAT_ALL, DBG_LVL_ERROR,
++				"action frame too short, size = %ld\n", MsgLen);
++			return FALSE;
++		}
++		if (pFrame->Hdr.FC.SubType == SUBTYPE_AUTH &&
++		    MsgLen < (LENGTH_802_11 + 4)) {
++			MTWF_DBG(pAd, DBG_CAT_MLME, DBG_SUBCAT_ALL, DBG_LVL_ERROR,
++				"auth frame too short, size = %ld\n", MsgLen);
++			return FALSE;
++		}
++	}
++
+ 	if (MlmeQueueFull(Queue, 0)
+ #ifdef MLME_MULTI_QUEUE_SUPPORT
+ 		&& !pAd->Mlme.MultiQEnable
+@@ -6057,6 +6078,13 @@ BOOLEAN MlmeEnqueueForRecv(
+ 					MTWF_DBG(pAd, DBG_CAT_MLME, DBG_SUBCAT_ALL, DBG_LVL_INFO, " NEED CHECK IN %d\n",  __LINE__);
+ 			}
+ 		}
++	if ((Machine == ACTION_STATE_MACHINE) &&
++	    (MsgType >= MT2_MLME_ADD_BA_CATE) &&
++	    (MsgType < MAX_ACT_MSG) &&
++	    (MsgType != MT2_CATEGORY_VSP) &&
++	    (MsgType != MT2_ACT_INVALID))
++		return FALSE;
++
+ 	TimeStampHigh = TimeStampLow = 0;
+ #ifdef RTMP_MAC_PCI
+ 
+@@ -6584,23 +6612,25 @@ BOOLEAN MsgTypeSubst(RTMP_ADAPTER *pAd, FRAME_802_11 *pFrame, INT *Machine, INT
+ 		break;
+ 
+ 	case SUBTYPE_ACTION:
+-	case SUBTYPE_ACTION_NO_ACK:
++	case SUBTYPE_ACTION_NO_ACK: {
++		UCHAR cat = pFrame->Hdr.FC.Order ? pFrame->Octet[4] : pFrame->Octet[0];
++
+ 		*Machine = ACTION_STATE_MACHINE;
++		if (cat & 0x80)
++			*MsgType = MT2_ACT_INVALID;
+ #ifdef DOT11R_FT_SUPPORT
+-
+-		if ((pFrame->Octet[0] & 0x7F) == FT_CATEGORY_BSS_TRANSITION) {
++		else if (cat == FT_CATEGORY_BSS_TRANSITION) {
+ 			*Machine = FT_OTD_ACT_STATE_MACHINE;
+ 			*MsgType = FT_OTD_MT2_PEER_EVEN;
+-		} else
++		}
+ #endif /* DOT11R_FT_SUPPORT */
+-
+-			/*  Sometimes Sta will return with category bytes with MSB = 1, if they receive catogory out of their support*/
+-			if ((pFrame->Octet[0] & 0x7F) > MAX_PEER_CATE_MSG)
+-				*MsgType = MT2_ACT_INVALID;
+-			else
+-				*MsgType = (pFrame->Octet[0] & 0x7F);
++		else if (cat > MAX_PEER_CATE_MSG)
++			*MsgType = MT2_ACT_INVALID;
++		else
++			*MsgType = cat;
+ 
+ 		break;
++	}
+ 
+ 	default:
+ 		return FALSE;
+@@ -6725,51 +6755,17 @@ VOID Drop(RTMP_ADAPTER *pAd, MLME_QUEUE_ELEM *Elem)
+  */
+ UCHAR RandomByte(RTMP_ADAPTER *pAd)
+ {
+-	ULONG i;
+-	UCHAR R, Result;
+-
+-	R = 0;
++	UCHAR val;
+ 
+-	if (pAd->Mlme.ShiftReg == 0)
+-		NdisGetSystemUpTime((ULONG *)&pAd->Mlme.ShiftReg);
+-
+-	for (i = 0; i < 8; i++) {
+-		if (pAd->Mlme.ShiftReg & 0x00000001) {
+-			pAd->Mlme.ShiftReg = ((pAd->Mlme.ShiftReg ^ LFSR_MASK) >> 1) | 0x80000000;
+-			Result = 1;
+-		} else {
+-			pAd->Mlme.ShiftReg = pAd->Mlme.ShiftReg >> 1;
+-			Result = 0;
+-		}
+-
+-		R = (R << 1) | Result;
+-	}
+-
+-	return R;
++	(void)pAd;
++	get_random_bytes(&val, sizeof(val));
++	return val;
+ }
+ 
+ 
+ UCHAR RandomByte2(RTMP_ADAPTER *pAd)
+ {
+-	UINT32 a, b;
+-	UCHAR value, seed = 0;
+-	struct _RTMP_CHIP_CAP *cap = hc_get_chip_cap(pAd->hdev_ctrl);
+-
+-	if (cap->hif_type == HIF_MT) {
+-		MTWF_DBG(pAd, DBG_CAT_MLME, DBG_SUBCAT_ALL, DBG_LVL_INFO, "(%d) Not support for HIF_MT yet!\n",
+-				 __LINE__);
+-		return 0;
+-	}
+-
+-	/*MAC statistic related*/
+-	a = AsicGetCCACnt(pAd, 0);
+-	a &= 0x0000ffff;
+-	b = AsicGetCrcErrCnt(pAd);
+-	b &= 0x0000ffff;
+-	value = (a << 16) | b;
+-	/*get seed by RSSI or SNR related info */
+-	seed = get_random_seed_by_phy(pAd);
+-	return value ^ seed ^ RandomByte(pAd);
++	return RandomByte(pAd);
+ }
+ 
+ void check_legacy_rates(
+diff --git a/mt_wifi/embedded/common/multi_profile.c b/mt_wifi/embedded/common/multi_profile.c
+--- a/mt_wifi/embedded/common/multi_profile.c
++++ b/mt_wifi/embedded/common/multi_profile.c
+@@ -298,7 +298,7 @@ static INT multi_profile_write(CHAR *fname, CHAR *buf)
+ 	if (!fname)
+ 		return retval;
+ 
+-	srcf = os_file_open(fname, O_WRONLY | O_CREAT, 0);
++	srcf = os_file_open(fname, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+ 
+ 	if (srcf.Status) {
+ 		MTWF_DBG(NULL, DBG_CAT_CFG, DBG_SUBCAT_ALL, DBG_LVL_ERROR, "Open file \"%s\" failed!\n", fname);
+@@ -2843,7 +2843,8 @@ end:
+ /*
+ * BssidNum
+ */
+-static INT multi_profile_merge_bssidnum(struct mpf_data *data, CHAR *buf1, CHAR *buf2, CHAR *final)
++static INT multi_profile_merge_bssidnum(
++	struct _RTMP_ADAPTER *ad, struct mpf_data *data, CHAR *buf1, CHAR *buf2, CHAR *final)
+ {
+ 	CHAR tmpbuf[25] = "";
+ 	UCHAR num1 = 0;
+@@ -2857,6 +2858,23 @@ static INT multi_profile_merge_bssidnum(struct mpf_data *data, CHAR *buf1, CHAR
+ 	if (RTMPGetKeyParameter("BssidNum", tmpbuf, 25, buf2, TRUE))
+ 		num2 = (UCHAR) simple_strtol(tmpbuf, 0, 10);
+ 
++#if defined(MBSS_SUPPORT) && defined(DBDC_MODE)
++	if (ad && (ad->FlgMbssInit == TRUE) && !ad->CommonCfg.wifi_cert) {
++		UCHAR prev1 = ad->ApCfg.BssidNumPerBand[DBDC_BAND0];
++		UCHAR prev2 = ad->ApCfg.BssidNumPerBand[DBDC_BAND1];
++
++		if (prev1 > 0 && prev2 > 0 && (num1 != prev1 || num2 != prev2)) {
++			MTWF_DBG(ad, DBG_CAT_CFG, DBG_SUBCAT_ALL, DBG_LVL_ERROR,
++				 "BssidNum changed (%u+%u -> %u+%u) after MBSS init (wifi_cert=0); keeping %u+%u until mt_wifi reload\n",
++				 prev1, prev2, num1, num2, prev1, prev2);
++			num1 = prev1;
++			num2 = prev2;
++		}
++	}
++#else
++	(void)ad;
++#endif
++
+ 	total = num1 + num2;
+ 	ret = snprintf(tmpbuf, sizeof(tmpbuf), "%d", total);
+ 
+@@ -3822,7 +3840,7 @@ static INT multi_profile_merge(
+ #ifdef CONFIG_AP_SUPPORT
+ 	IF_DEV_CONFIG_OPMODE_ON_AP(ad) {
+ 		/*merge BssidNum*/
+-		if (multi_profile_merge_bssidnum(data, buf1, buf2, final) != NDIS_STATUS_SUCCESS)
++		if (multi_profile_merge_bssidnum(ad, data, buf1, buf2, final) != NDIS_STATUS_SUCCESS)
+ 			return retval;
+ 
+ #ifdef MBSS_SUPPORT
+diff --git a/mt_wifi/embedded/common/scan.c b/mt_wifi/embedded/common/scan.c
+--- a/mt_wifi/embedded/common/scan.c
++++ b/mt_wifi/embedded/common/scan.c
+@@ -803,7 +803,16 @@ static BOOLEAN scan_type_stay_time_checker(
+ 	RTMP_CHIP_CAP *cap = hc_get_chip_cap(pAd->hdev_ctrl);
+ #endif /* WIFI_UNIFIED_COMMAND */
+ 	UCHAR band_idx = BAND0;
+-	SCAN_CTRL *ScanCtrl = get_scan_ctrl_by_wdev(pAd, wdev);
++	SCAN_CTRL *ScanCtrl;
++
++	if (!wdev)
++		return FALSE;
++
++	ScanCtrl = get_scan_ctrl_by_wdev(pAd, wdev);
++	if (!ScanCtrl) {
++		MTWF_DBG(pAd, DBG_CAT_CHN, CATCHN_SCAN, DBG_LVL_ERROR, "ScanCtrl not assigned!\n");
++		return FALSE;
++	}
+ 
+ 	band_idx = HcGetBandByWdev(wdev);
+ 	pAutoChCtrl = HcGetAutoChCtrlbyBandIdx(pAd, band_idx);
+diff --git a/mt_wifi/embedded/common/sniffer_radiotap.c b/mt_wifi/embedded/common/sniffer_radiotap.c
+--- a/mt_wifi/embedded/common/sniffer_radiotap.c
++++ b/mt_wifi/embedded/common/sniffer_radiotap.c
+@@ -575,7 +575,11 @@ void send_radiotap_mt7615_monitor_packets(
+ 	memcpy((pOSPkt->data + mtk_rt_hdr->rt_hdr.it_len - MT7615_RMAC_LENGTH), rmac_info_buffer, MT7615_RMAC_LENGTH);
+ #endif
+ #endif
++#if KERNEL_VERSION(5, 18, 0) <= LINUX_VERSION_CODE
++	netif_rx(pOSPkt);
++#else
+ 	netif_rx_ni(pOSPkt);
++#endif
+ #ifdef SNIFFER_MT7615_RMAC_INC
+ 	os_free_mem(rmac_info_buffer);
+ #endif
+@@ -1127,7 +1131,11 @@ void send_radiotap_monitor_packets(
+ 	pOSPkt->pkt_type = PACKET_OTHERHOST;
+ 	pOSPkt->protocol = __constant_htons(ETH_P_80211_RAW);
+ 	pOSPkt->ip_summed = CHECKSUM_NONE;
++#if KERNEL_VERSION(5, 18, 0) <= LINUX_VERSION_CODE
++	netif_rx(pOSPkt);
++#else
+ 	netif_rx_ni(pOSPkt);
++#endif
+ 	return;
+ err_free_sk_buff:
+ 	RELEASE_NDIS_PACKET(NULL, pRxPacket, NDIS_STATUS_FAILURE);
+diff --git a/mt_wifi/embedded/common/token.c b/mt_wifi/embedded/common/token.c
+--- a/mt_wifi/embedded/common/token.c
++++ b/mt_wifi/embedded/common/token.c
+@@ -21,6 +21,8 @@
+ #include "os/rt_drv.h"
+ #include "rt_os_util.h"
+ #include "rt_config.h"
++#include <linux/net.h>
++#include <linux/ratelimit.h>
+ 
+ static INT token_tx_queue_destroy(
+ 	PKT_TOKEN_CB *pktTokenCb,
+@@ -43,8 +45,17 @@ static INT token_tx_queue_destroy(
+ 			entry = &que->pkt_token[idx];
+ 
+ 			if (entry && entry->pkt_buf) {
++				UINT8 fi;
++				struct device *pdev = ((POS_COOKIE)(pAd->OS_Cookie))->pDev;
++
+ 				PCI_UNMAP_SINGLE(pAd, entry->pkt_phy_addr,
+-								 entry->pkt_len, RTMP_PCI_DMA_TODEVICE);
++						 entry->pkt_len, RTMP_PCI_DMA_TODEVICE);
++				for (fi = 0; fi < entry->frag_cnt && fi < (MAX_BUF_NUM_PER_PKT - 1); fi++) {
++					if (entry->frag_pa[fi] && entry->frag_len[fi])
++						dma_unmap_page(pdev, (dma_addr_t)entry->frag_pa[fi],
++							       entry->frag_len[fi], DMA_TO_DEVICE);
++				}
++				entry->frag_cnt = 0;
+ 
+ 				RELEASE_NDIS_PACKET(pktTokenCb->pAd, entry->pkt_buf, NDIS_STATUS_FAILURE);
+ 			}
+@@ -107,7 +118,8 @@ static INT token_tx_two_queues_init(
+ 		/* allocate freeid */
+ 		os_alloc_mem(pAd, (UCHAR **)&que->free_id, sizeof(UINT16) * que->pkt_tkid_aray);
+ 		if (!que->free_id) {
+-			que->token_inited = TRUE;
++			NdisFreeSpinLock(&que->enq_lock);
++			NdisFreeSpinLock(&que->deq_lock);
+ 			MTWF_DBG(pAd, DBG_CAT_ALL, DBG_SUBCAT_ALL, DBG_LVL_ERROR,
+ 			         "%s(): token que free_id inited fail!\n",  __func__);
+ 			return NDIS_STATUS_RESOURCES;
+@@ -116,7 +128,10 @@ static INT token_tx_two_queues_init(
+ 		/* allocate pkt_token */
+ 		os_alloc_mem(pAd, (UCHAR **)&que->pkt_token, sizeof(struct token_tx_pkt_entry) * cap->tkn_info.token_tx_cnt);
+ 		if (!que->pkt_token) {
+-			que->token_inited = TRUE;
++			os_free_mem(que->free_id);
++			que->free_id = NULL;
++			NdisFreeSpinLock(&que->enq_lock);
++			NdisFreeSpinLock(&que->deq_lock);
+ 			MTWF_DBG(pAd, DBG_CAT_ALL, DBG_SUBCAT_ALL, DBG_LVL_ERROR,
+ 			         "%s(): token que pkt_token inited fail!\n",  __func__);
+ 			return NDIS_STATUS_RESOURCES;
+@@ -207,7 +222,8 @@ static INT token_tx_queue_init(
+ 		/* allocate freeid */
+ 		os_alloc_mem(pAd, (UCHAR **)&que->free_id, sizeof(UINT16) * que->pkt_tkid_aray);
+ 		if (!que->free_id) {
+-			que->token_inited = TRUE;
++			NdisFreeSpinLock(&que->enq_lock);
++			NdisFreeSpinLock(&que->deq_lock);
+ 			MTWF_DBG(pAd, DBG_CAT_ALL, DBG_SUBCAT_ALL, DBG_LVL_ERROR,
+ 			         "%s(): token que free_id inited fail!\n",  __func__);
+ 			return NDIS_STATUS_RESOURCES;
+@@ -216,7 +232,10 @@ static INT token_tx_queue_init(
+ 		/* allocate pkt_token */
+ 		os_alloc_mem(pAd, (UCHAR **)&que->pkt_token, sizeof(struct token_tx_pkt_entry) * cap->tkn_info.token_tx_cnt);
+ 		if (!que->pkt_token) {
+-			que->token_inited = TRUE;
++			os_free_mem(que->free_id);
++			que->free_id = NULL;
++			NdisFreeSpinLock(&que->enq_lock);
++			NdisFreeSpinLock(&que->deq_lock);
+ 			MTWF_DBG(pAd, DBG_CAT_ALL, DBG_SUBCAT_ALL, DBG_LVL_ERROR,
+ 			         "%s(): token que pkt_token inited fail!\n",  __func__);
+ 			return NDIS_STATUS_RESOURCES;
+@@ -304,9 +323,10 @@ PNDIS_PACKET token_tx_deq(
+ 				*type = entry->Type;
+ 
+ 				if (pkt_buf == NULL) {
+-					MTWF_DBG(pAd, DBG_CAT_TOKEN, TOKEN_INFO, DBG_LVL_ERROR,
+-                                                 "%s(): buggy here? token ID(%d) without pkt!\n",
+-                                                 __func__, token);
++					if (net_ratelimit())
++						MTWF_DBG(pAd, DBG_CAT_TOKEN, TOKEN_INFO, DBG_LVL_ERROR,
++							 "%s(): buggy here? token ID(%d) without pkt!\n",
++							 __func__, token);
+ 					RTMP_SEM_UNLOCK(&que->deq_lock);
+ 					if (!is_dump_wa) {
+ #ifdef WIFI_UNIFIED_COMMAND
+@@ -320,16 +340,35 @@ PNDIS_PACKET token_tx_deq(
+ 					return pkt_buf;
+ 				}
+ 
+-				entry->pkt_buf = NULL;
+-				PCI_UNMAP_SINGLE(pAd, entry->pkt_phy_addr, entry->pkt_len, RTMP_PCI_DMA_TODEVICE);
+-				entry->Type = TOKEN_NONE;
+-				entry->wcid = WCID_INVALID;
+-				entry->pkt_len = 0;
+-				que->free_id[que->id_tail] = token;
+-				INC_INDEX(que->id_tail, que->pkt_tkid_aray);
++				{
++					UINT8 fi;
++					struct device *pdev = ((POS_COOKIE)(pAd->OS_Cookie))->pDev;
++
++					entry->pkt_buf = NULL;
++					PCI_UNMAP_SINGLE(pAd, entry->pkt_phy_addr, entry->pkt_len, RTMP_PCI_DMA_TODEVICE);
++					for (fi = 0; fi < entry->frag_cnt && fi < (MAX_BUF_NUM_PER_PKT - 1); fi++) {
++						if (entry->frag_pa[fi] && entry->frag_len[fi])
++							dma_unmap_page(pdev, (dma_addr_t)entry->frag_pa[fi],
++								       entry->frag_len[fi], DMA_TO_DEVICE);
++						entry->frag_pa[fi] = 0;
++						entry->frag_len[fi] = 0;
++					}
++					entry->frag_cnt = 0;
++				}
++				{
++					INT16 next_tail;
++
++					(void)smp_load_acquire(&que->id_head);
++					entry->Type = TOKEN_NONE;
++					entry->wcid = WCID_INVALID;
++					entry->pkt_len = 0;
++					que->free_id[que->id_tail] = token;
++					next_tail = (que->id_tail + 1 >= que->pkt_tkid_aray) ? 0 : (que->id_tail + 1);
++					smp_store_release(&que->id_tail, next_tail);
++				}
+ 				atomic_inc(&que->free_token_cnt);
+ 				que->total_deq_cnt++;
+-				tr_entry->token_cnt--;
++				atomic_dec_if_positive(&tr_entry->token_cnt);
+ 
+ 				band_idx = RTMP_GET_BAND_IDX(pkt_buf);
+ 
+@@ -350,14 +389,17 @@ PNDIS_PACKET token_tx_deq(
+ }
+ 
+ 
+-UINT16 token_tx_enq(
++UINT16 token_tx_enq_sg(
+ 	RTMP_ADAPTER *pAd,
+ 	struct token_tx_pkt_queue *que,
+ 	PNDIS_PACKET pkt,
+ 	UCHAR type,
+ 	UINT16 wcid,
+ 	NDIS_PHYSICAL_ADDRESS pkt_phy_addr,
+-	size_t pkt_len)
++	size_t pkt_len,
++	const UINT32 *frag_pa,
++	const UINT16 *frag_len,
++	UINT8 frag_cnt)
+ {
+ 	RTMP_CHIP_CAP *cap = hc_get_chip_cap(pAd->hdev_ctrl);
+ 	UINT32 idx = 0, token = que->pkt_tkid_invalid;
+@@ -365,11 +407,14 @@ UINT16 token_tx_enq(
+ 	STA_TR_ENTRY *tr_entry = &pAd->tr_ctl.tr_entry[wcid];
+ 	UINT32 band_idx = 0;
+ 
++	BUILD_BUG_ON(sizeof(struct token_tx_pkt_entry) > 64);
++
+ 	RTMP_SEM_LOCK(&que->enq_lock);
+ 
+ 	if (que->token_inited == TRUE) {
+ 		idx = que->id_head;
+-		token = que->free_id[idx];
++		if (idx != smp_load_acquire(&que->id_tail))
++			token = que->free_id[idx];
+ 
+ 		if (token >= que->pkt_tkid_start && token <= que->pkt_tkid_end) {
+ 			if (que->band_idx == 0)
+@@ -378,7 +423,15 @@ UINT16 token_tx_enq(
+ 				entry = &que->pkt_token[token - cap->tkn_info.band0_token_cnt];
+ 
+ 			if (entry->pkt_buf) {
++				UINT8 fi;
++				struct device *pdev = ((POS_COOKIE)(pAd->OS_Cookie))->pDev;
++
+ 				PCI_UNMAP_SINGLE(pAd, entry->pkt_phy_addr, entry->pkt_len, RTMP_PCI_DMA_TODEVICE);
++				for (fi = 0; fi < entry->frag_cnt && fi < (MAX_BUF_NUM_PER_PKT - 1); fi++) {
++					if (entry->frag_pa[fi] && entry->frag_len[fi])
++						dma_unmap_page(pdev, (dma_addr_t)entry->frag_pa[fi],
++							       entry->frag_len[fi], DMA_TO_DEVICE);
++				}
+ 				RELEASE_NDIS_PACKET(pAd, entry->pkt_buf, NDIS_STATUS_FAILURE);
+ 			}
+ 
+@@ -386,13 +439,23 @@ UINT16 token_tx_enq(
+ 			entry->wcid = wcid;
+ 			entry->Type = type;
+ 			entry->pkt_phy_addr = pkt_phy_addr;
+-			entry->pkt_len = pkt_len;
++			entry->pkt_len = (UINT16)pkt_len;
++			entry->frag_cnt = (frag_cnt <= (MAX_BUF_NUM_PER_PKT - 1)) ? frag_cnt : 0;
++			if (entry->frag_cnt && frag_pa && frag_len) {
++				UINT8 fi;
++
++				for (fi = 0; fi < entry->frag_cnt; fi++) {
++					entry->frag_pa[fi] = frag_pa[fi];
++					entry->frag_len[fi] = frag_len[fi];
++				}
++			}
+ 			que->free_id[idx] = que->pkt_tkid_invalid;
+-			INC_INDEX(que->id_head, que->pkt_tkid_aray);
++			smp_store_release(&que->id_head,
++				((INT16)(idx + 1) >= que->pkt_tkid_aray) ? 0 : (INT16)(idx + 1));
+ 			atomic_dec(&que->free_token_cnt);
+ 			que->total_enq_cnt++;
+ 
+-			tr_entry->token_cnt++;
++			atomic_inc(&tr_entry->token_cnt);
+ 
+ 			band_idx = RTMP_GET_BAND_IDX(pkt);
+ 
+@@ -412,6 +475,18 @@ UINT16 token_tx_enq(
+ 	return token;
+ }
+ 
++UINT16 token_tx_enq(
++	RTMP_ADAPTER *pAd,
++	struct token_tx_pkt_queue *que,
++	PNDIS_PACKET pkt,
++	UCHAR type,
++	UINT16 wcid,
++	NDIS_PHYSICAL_ADDRESS pkt_phy_addr,
++	size_t pkt_len)
++{
++	return token_tx_enq_sg(pAd, que, pkt, type, wcid, pkt_phy_addr, pkt_len, NULL, NULL, 0);
++}
++
+ static INT token_tx_deinit(PKT_TOKEN_CB *cb)
+ {
+ 	INT ret = NDIS_STATUS_SUCCESS;
+@@ -627,15 +702,17 @@ static INT token_rx_deinit(PKT_TOKEN_CB *cb)
+ 	INT ret = NDIS_STATUS_SUCCESS;
+ 	struct token_rx_pkt_queue *que = &cb->rx_que;
+ 	struct token_rx_pkt_entry *entry = NULL;
+-	int i;
++	UINT32 i;
++	UINT32 used_cnt;
+ 	UINT16 skb_data_size;
+ 	RTMP_ADAPTER *ad = (RTMP_ADAPTER *)cb->pAd;
+ 
+-	for (i = 0; i < atomic_read(&que->cur_free_idx); i++) {
++	used_cnt = min_t(UINT32, (UINT32)atomic_read(&que->cur_free_idx), que->pkt_tkid_cnt);
++	for (i = 0; i < used_cnt; i++) {
+ 		if (!que->pkt_token)
+ 			break;
+ 		entry = &que->pkt_token[i];
+-		if (entry) {
++		if (entry && entry->pkt_buf) {
+ 			PCI_UNMAP_SINGLE(ad, entry->dma_buf.AllocPa,
+ 				entry->dma_buf.AllocSize, RTMP_PCI_DMA_FROMDEVICE);
+ 			skb_data_size = SKB_DATA_ALIGN(SKB_BUF_HEADROOM_RSV + entry->dma_buf.AllocSize) +
+@@ -662,12 +739,19 @@ UINT32 token_rx_dmad_init(struct token_rx_pkt_queue *que, PNDIS_PACKET pkt,
+ {
+ 	UINT32 token_id;
+ 
+-	token_id = atomic_read(&que->cur_free_idx);
++	if (!que || !que->pkt_token)
++		return (UINT32)-1;
++
++	token_id = (UINT32)atomic_fetch_inc(&que->cur_free_idx);
++	if (token_id >= que->pkt_tkid_cnt) {
++		atomic_set(&que->cur_free_idx, que->pkt_tkid_cnt);
++		return (UINT32)-1;
++	}
++
+ 	que->pkt_token[token_id].pkt_buf = pkt;
+ 	que->pkt_token[token_id].dma_buf.AllocSize = alloc_size;
+ 	que->pkt_token[token_id].dma_buf.AllocVa = alloc_va;
+ 	que->pkt_token[token_id].dma_buf.AllocPa = alloc_pa;
+-	atomic_inc(&que->cur_free_idx);
+ 
+ 	return token_id;
+ }
+@@ -678,6 +762,16 @@ INT token_rx_dmad_lookup(struct token_rx_pkt_queue *que, UINT32 token_id, PNDIS_
+ {
+ 	INT32 ret = 0;
+ 
++	if (!que || !que->pkt_token || token_id >= que->pkt_tkid_cnt) {
++		if (pkt)
++			*pkt = NULL;
++		if (alloc_va)
++			*alloc_va = NULL;
++		if (alloc_pa)
++			*alloc_pa = 0;
++		return -1;
++	}
++
+ 	*pkt = que->pkt_token[token_id].pkt_buf;
+ 	*alloc_va = que->pkt_token[token_id].dma_buf.AllocVa;
+ 	*alloc_pa = que->pkt_token[token_id].dma_buf.AllocPa;
+@@ -715,6 +809,9 @@ INT token_rx_dmad_update(struct token_rx_pkt_queue *que, UINT32 token_id, PNDIS_
+ {
+ 	INT32 ret = 0;
+ 
++	if (!que || !que->pkt_token || token_id >= que->pkt_tkid_cnt)
++		return -1;
++
+ 	que->pkt_token[token_id].pkt_buf = pkt;
+ 	que->pkt_token[token_id].dma_buf.AllocSize = alloc_size;
+ 	que->pkt_token[token_id].dma_buf.AllocVa = alloc_va;
+diff --git a/mt_wifi/embedded/common/wdev.c b/mt_wifi/embedded/common/wdev.c
+--- a/mt_wifi/embedded/common/wdev.c
++++ b/mt_wifi/embedded/common/wdev.c
+@@ -794,7 +794,11 @@ struct wifi_dev *wdev_search_by_omac_idx(RTMP_ADAPTER *pAd, UINT8 BssIndex)
+ 	}
+ 
+ 	NdisReleaseSpinLock(&pAd->WdevListLock);
+-	MTWF_DBG(pAd, DBG_CAT_TX, DBG_SUBCAT_ALL, DBG_LVL_ERROR, "can not find registered wdev\n");
++	MTWF_DBG(pAd, DBG_CAT_TX, DBG_SUBCAT_ALL,
++		((VIRTUAL_IF_NUM(pAd) == 0) ||
++		 RTMP_TEST_FLAG(pAd, fRTMP_ADAPTER_HALT_IN_PROGRESS))
++		? DBG_LVL_INFO : DBG_LVL_ERROR,
++		"can not find registered wdev\n");
+ 	return NULL;
+ }
+ 
