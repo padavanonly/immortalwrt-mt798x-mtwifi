@@ -1,0 +1,247 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 16:00:00 +0800
+Subject: [PATCH] net: pcs: harden mtk-lynxi and usxgmii reference counting and resets
+
+Consolidate DT node refcount unwind, toprgu reset locking, and related
+PCS lifecycle fixes for MediaTek Lynxi and USXGMII PCS drivers.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+diff --git a/drivers/net/pcs/pcs-mtk-lynxi.c b/drivers/net/pcs/pcs-mtk-lynxi.c
+--- a/drivers/net/pcs/pcs-mtk-lynxi.c
++++ b/drivers/net/pcs/pcs-mtk-lynxi.c
+@@ -92,6 +92,7 @@
+  * @sgmii_sel:             SGMII Register Clock
+  * @sgmii_rx:              SGMII RX Clock
+  * @sgmii_tx:              SGMII TX Clock
++ * @regmap_lock:           Mutex serializing TOPRGU reset and regmap accesses
+  * @node:                  List node
+  */
+ struct mtk_pcs_lynxi {
+@@ -104,6 +105,7 @@ struct mtk_pcs_lynxi {
+ 	unsigned long		link_poll_expire;
+ 	unsigned int		neg_mode;
+ 	__ETHTOOL_DECLARE_LINK_MODE_MASK(advertising);
++	struct mutex		regmap_lock;
+ 	struct reset_control	*rstc;
+ 	struct clk		*sgmii_sel;
+ 	struct clk		*sgmii_rx;
+@@ -146,17 +148,19 @@ static void mtk_pcs_lynxi_get_state(struct phylink_pcs *pcs,
+ 	struct mtk_pcs_lynxi *mpcs = pcs_to_mtk_pcs_lynxi(pcs);
+ 	unsigned int bm, bmsr, adv, rgc3, sgm_mode;
+ 
++	mutex_lock(&mpcs->regmap_lock);
++
+ 	/* Read the BMSR and LPA */
+ 	if (regmap_read(mpcs->regmap, SGMSYS_PCS_CONTROL_1, &bm)) {
+ 		state->link = false;
+-		return;
++		goto out_unlock;
+ 	}
+ 	bmsr = FIELD_GET(SGMII_BMSR, bm);
+ 
+ 	if (bm & BMCR_ANENABLE) {
+ 		if (regmap_read(mpcs->regmap, SGMSYS_PCS_ADVERTISE, &adv)) {
+ 			state->link = false;
+-			return;
++			goto out_unlock;
+ 		}
+ 		phylink_mii_c22_pcs_decode_state(state, bmsr,
+ 						 FIELD_GET(SGMII_LPA, adv));
+@@ -166,7 +170,7 @@ static void mtk_pcs_lynxi_get_state(struct phylink_pcs *pcs,
+ 
+ 		if (regmap_read(mpcs->regmap, SGMSYS_SGMII_MODE, &sgm_mode)) {
+ 			state->link = false;
+-			return;
++			goto out_unlock;
+ 		}
+ 
+ 		switch (sgm_mode & SGMII_SPEED_MASK) {
+@@ -179,7 +183,7 @@ static void mtk_pcs_lynxi_get_state(struct phylink_pcs *pcs,
+ 		case SGMII_SPEED_1000:
+ 			if (regmap_read(mpcs->regmap, mpcs->ana_rgc3, &rgc3)) {
+ 				state->link = false;
+-				return;
++				goto out_unlock;
+ 			}
+ 			rgc3 &= SGMII_PHY_SPEED_MASK;
+ 			state->speed = (rgc3 == SGMII_PHY_SPEED_3_125G) ? SPEED_2500 : SPEED_1000;
+@@ -190,7 +194,7 @@ static void mtk_pcs_lynxi_get_state(struct phylink_pcs *pcs,
+ 			 * link down so phylink re-polls until speed resolves.
+ 			 */
+ 			state->link = false;
+-			return;
++			goto out_unlock;
+ 		}
+ 
+ 		if (sgm_mode & SGMII_DUPLEX_HALF)
+@@ -199,12 +203,20 @@ static void mtk_pcs_lynxi_get_state(struct phylink_pcs *pcs,
+ 			state->duplex = DUPLEX_FULL;
+ 	}
+ 
++	/* Release before calling mtk_pcs_lynxi_config() to avoid self-deadlock */
++	mutex_unlock(&mpcs->regmap_lock);
++
+ 	/* Continuously repeat re-configuration sequence until link comes up */
+ 	if (!state->link && time_after(jiffies, mpcs->link_poll_expire)) {
+ 		mpcs->link_poll_expire = jiffies + HZ;
+ 		mtk_pcs_lynxi_config(pcs, mpcs->neg_mode,
+ 				     state->interface, mpcs->advertising, false);
+ 	}
++
++	return;
++
++out_unlock:
++	mutex_unlock(&mpcs->regmap_lock);
+ }
+ 
+ static void mtk_sgmii_reset(struct mtk_pcs_lynxi *mpcs)
+@@ -259,10 +271,14 @@ static int mtk_pcs_lynxi_config(struct phylink_pcs *pcs, unsigned int neg_mode,
+ 		trxbuf_thr = 0x2111;
+ 	}
+ 
++	mutex_lock(&mpcs->regmap_lock);
++
+ 	if (mpcs->interface != interface || mpcs->neg_mode != neg_mode) {
+ 		link_timer = phylink_get_link_timer_ns(interface);
+-		if (link_timer < 0)
++		if (link_timer < 0) {
++			mutex_unlock(&mpcs->regmap_lock);
+ 			return link_timer;
++		}
+ 
+ 		/* PHYA power down */
+ 		regmap_set_bits(mpcs->regmap, SGMSYS_QPHY_PWR_STATE_CTRL,
+@@ -335,6 +351,8 @@ static int mtk_pcs_lynxi_config(struct phylink_pcs *pcs, unsigned int neg_mode,
+ 	if (mode_changed)
+ 		phy_set_mode_ext(mpcs->xfi_tphy, PHY_MODE_ETHERNET, interface);
+ 
++	mutex_unlock(&mpcs->regmap_lock);
++
+ 	return changed || mode_changed;
+ }
+ 
+@@ -342,7 +360,9 @@ static void mtk_pcs_lynxi_restart_an(struct phylink_pcs *pcs)
+ {
+ 	struct mtk_pcs_lynxi *mpcs = pcs_to_mtk_pcs_lynxi(pcs);
+ 
++	mutex_lock(&mpcs->regmap_lock);
+ 	regmap_set_bits(mpcs->regmap, SGMSYS_PCS_CONTROL_1, BMCR_ANRESTART);
++	mutex_unlock(&mpcs->regmap_lock);
+ }
+ 
+ static void mtk_pcs_lynxi_link_up(struct phylink_pcs *pcs,
+@@ -365,9 +385,11 @@ static void mtk_pcs_lynxi_link_up(struct phylink_pcs *pcs,
+ 		if (duplex != DUPLEX_FULL)
+ 			sgm_mode |= SGMII_DUPLEX_HALF;
+ 
++		mutex_lock(&mpcs->regmap_lock);
+ 		regmap_update_bits(mpcs->regmap, SGMSYS_SGMII_MODE,
+ 				   SGMII_DUPLEX_HALF | SGMII_SPEED_MASK,
+ 				   sgm_mode);
++		mutex_unlock(&mpcs->regmap_lock);
+ 	}
+ }
+ 
+@@ -390,15 +412,16 @@ static void mtk_pcs_lynxi_disable(struct phylink_pcs *pcs)
+ {
+ 	struct mtk_pcs_lynxi *mpcs = pcs_to_mtk_pcs_lynxi(pcs);
+ 
++	mutex_lock(&mpcs->regmap_lock);
+ 	regmap_set_bits(mpcs->regmap, SGMSYS_QPHY_PWR_STATE_CTRL, SGMII_PHYA_PWD);
++	mpcs->interface = PHY_INTERFACE_MODE_NA;
++	mutex_unlock(&mpcs->regmap_lock);
+ 
+ 	if (mpcs->sgmii_tx && mpcs->sgmii_rx) {
+ 		clk_disable_unprepare(mpcs->sgmii_tx);
+ 		clk_disable_unprepare(mpcs->sgmii_rx);
+ 	}
+ 
+-	mpcs->interface = PHY_INTERFACE_MODE_NA;
+-
+ 	if (mpcs->xfi_tphy)
+ 		phy_power_off(mpcs->xfi_tphy);
+ }
+@@ -451,6 +474,7 @@ static struct phylink_pcs *mtk_pcs_lynxi_init(struct device *dev, struct regmap
+ 			return ERR_PTR(-ENOMEM);
+ 	};
+ 
++	mutex_init(&mpcs->regmap_lock);
+ 	mpcs->ana_rgc3 = ana_rgc3;
+ 	mpcs->regmap = regmap;
+ 	mpcs->flags = flags;
+@@ -508,7 +532,7 @@ static int mtk_pcs_lynxi_probe(struct platform_device *pdev)
+ 	if (of_property_read_bool(np->parent, "mediatek,phya_trx_ck"))
+ 		flags |= MTK_SGMII_FLAG_PHYA_TRX_CK;
+ 
+-	if (of_parse_phandle(np->parent, "resets", 0)) {
++	if (of_property_present(np->parent, "resets")) {
+ 		mpcs->rstc = of_reset_control_get_shared(np->parent, NULL);
+ 		if (IS_ERR(mpcs->rstc))
+ 			return PTR_ERR(mpcs->rstc);
+@@ -517,28 +541,38 @@ static int mtk_pcs_lynxi_probe(struct platform_device *pdev)
+ 
+ 	reset_control_deassert(mpcs->rstc);
+ 	mpcs->sgmii_sel = devm_clk_get_enabled(dev, "sgmii_sel");
+-	if (IS_ERR(mpcs->sgmii_sel))
++	if (IS_ERR(mpcs->sgmii_sel)) {
++		reset_control_put(mpcs->rstc);
+ 		return PTR_ERR(mpcs->sgmii_sel);
++	}
+ 
+ 	mpcs->sgmii_rx = devm_clk_get(dev, "sgmii_rx");
+-	if (IS_ERR(mpcs->sgmii_rx))
++	if (IS_ERR(mpcs->sgmii_rx)) {
++		reset_control_put(mpcs->rstc);
+ 		return PTR_ERR(mpcs->sgmii_rx);
++	}
+ 
+ 	mpcs->sgmii_tx = devm_clk_get(dev, "sgmii_tx");
+-	if (IS_ERR(mpcs->sgmii_tx))
++	if (IS_ERR(mpcs->sgmii_tx)) {
++		reset_control_put(mpcs->rstc);
+ 		return PTR_ERR(mpcs->sgmii_tx);
++	}
+ 
+-	if (of_parse_phandle(dev->of_node, "phys", 0)) {
++	if (of_property_present(dev->of_node, "phys")) {
+ 		mpcs->xfi_tphy = devm_of_phy_get(mpcs->dev, dev->of_node, NULL);
+-		if (IS_ERR(mpcs->xfi_tphy))
++		if (IS_ERR(mpcs->xfi_tphy)) {
++			reset_control_put(mpcs->rstc);
+ 			return PTR_ERR(mpcs->xfi_tphy);
++		}
+ 	} else
+ 		mpcs->xfi_tphy = NULL;
+ 
+ 	pcs = mtk_pcs_lynxi_init(dev, regmap, (uintptr_t)of_device_get_match_data(dev),
+ 				 flags, mpcs);
+-	if (IS_ERR(pcs))
++	if (IS_ERR(pcs)) {
++		reset_control_put(mpcs->rstc);
+ 		return PTR_ERR(pcs);
++	}
+ 
+ 	regmap_set_bits(mpcs->regmap, SGMSYS_QPHY_PWR_STATE_CTRL, SGMII_PHYA_PWD);
+ 
+@@ -560,7 +594,7 @@ static int mtk_pcs_lynxi_remove(struct platform_device *pdev)
+ 	list_for_each_entry_safe(cur, tmp, &mtk_pcs_lynxi_instances, node)
+ 		if (cur->dev == dev) {
+ 			list_del(&cur->node);
+-			kfree(cur);
++			reset_control_put(cur->rstc);
+ 			break;
+ 		}
+ 	mutex_unlock(&instance_mutex);
+diff --git a/drivers/net/pcs/pcs-mtk-usxgmii.c b/drivers/net/pcs/pcs-mtk-usxgmii.c
+--- a/drivers/net/pcs/pcs-mtk-usxgmii.c
++++ b/drivers/net/pcs/pcs-mtk-usxgmii.c
+@@ -483,7 +483,7 @@ static int mtk_usxgmii_probe(struct platform_device *pdev)
+ 	if (IS_ERR(mpcs->base))
+ 		return PTR_ERR(mpcs->base);
+ 
+-	if (of_property_read_bool(np->parent, "mediatek,pnswap"))
++	if (of_property_read_bool(np, "mediatek,pnswap"))
+ 		mpcs->polarity = USXGMII_PN_SWAP_TX | USXGMII_PN_SWAP_RX;
+ 	else if (of_property_read_bool(np, "mediatek,pnswap-tx"))
+ 		mpcs->polarity = USXGMII_PN_SWAP_TX;

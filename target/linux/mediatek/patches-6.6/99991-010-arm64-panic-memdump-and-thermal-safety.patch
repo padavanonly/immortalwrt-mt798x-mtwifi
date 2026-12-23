@@ -1,0 +1,161 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 16:00:00 +0800
+Subject: [PATCH] arm64: harden panic memdump and MediaTek thermal trip handling
+
+Consolidate panic notifier and memdump safety fixes together with LVTS
+thermal calibration bounds and invalid thermal trip-point handling.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+diff --git a/arch/arm64/kernel/memdump.c b/arch/arm64/kernel/memdump.c
+--- a/arch/arm64/kernel/memdump.c
++++ b/arch/arm64/kernel/memdump.c
+@@ -92,6 +92,9 @@ static void prepare_mdump_core_info(void)
+ 	uintptr_t *note_buf;
+ 	size_t len;
+ 
++	if (!mdump_core_info || !mdump_panic_regs)
++		return;
++
+ 	walk_system_ram_res(0, -1, &nr_ranges, get_nr_ram_ranges_callback);
+ 
+ 	mdump_core_info->ver = MEMDUMP_CORE_VER;
+@@ -133,7 +136,8 @@ static void prepare_mdump_core_info(void)
+ 
+ 	mdump_core_info->crc = crc32(0xffffffff, mdump_core_info, len) ^ 0xffffffff;
+ 
+-	dcache_clean_inval_poc((unsigned long)mdump_core_info, len);
++	dcache_clean_inval_poc((unsigned long)mdump_core_info,
++			       (unsigned long)mdump_core_info + len);
+ }
+ 
+ void arm64_atf_memory_dump(int reboot_timeout)
+@@ -141,6 +145,9 @@ void arm64_atf_memory_dump(int reboot_timeout)
+ 	struct arm_smccc_res res;
+ 	struct pt_regs regs;
+ 
++	if (!mdump_core_info || !mdump_panic_regs)
++		return;
++
+ 	crash_setup_regs(&regs, NULL);
+ 	crash_save_vmcoreinfo();
+ 
+@@ -159,11 +166,15 @@ void arm64_atf_memory_dump(int reboot_timeout)
+ 
+ void arm64_atf_memory_dump_save_regs(struct pt_regs *regs)
+ {
++	if (!mdump_core_info || !mdump_panic_regs || !regs)
++		return;
++
+ 	mdump_core_info->panic_regs_valid = true;
+ 
+ 	memcpy(mdump_panic_regs, regs, sizeof(*regs));
+ 
+-	dcache_clean_inval_poc((unsigned long)mdump_panic_regs, sizeof(*regs));
++	dcache_clean_inval_poc((unsigned long)mdump_panic_regs,
++			       (unsigned long)mdump_panic_regs + sizeof(*regs));
+ }
+ 
+ /* dummy functions */
+@@ -192,6 +203,7 @@ static int __init memdump_core_info_init(void)
+ 	if (!mdump_panic_regs) {
+ 		pr_warn("Memory allocation for pt_regs failed\n");
+ 		free_page((unsigned long)mdump_core_info);
++		mdump_core_info = NULL;
+ 		return -ENOMEM;
+ 	}
+ 
+diff --git a/drivers/thermal/mediatek/lvts_thermal.c b/drivers/thermal/mediatek/lvts_thermal.c
+--- a/drivers/thermal/mediatek/lvts_thermal.c
++++ b/drivers/thermal/mediatek/lvts_thermal.c
+@@ -149,6 +149,7 @@ struct lvts_ctrl {
+ 	struct lvts_sensor vir_sensor;
+ 	struct lvts_domain *lvts_domain;
+ 	const struct lvts_data *lvts_data;
++	const struct lvts_ctrl_data *ctrl_data;
+ 	u32 calibration[LVTS_SENSOR_MAX];
+ 	u32 hw_tshut_raw_temp;
+ 	int num_lvts_sensor;
+@@ -388,6 +389,9 @@ static int lvts_get_max_temp(struct thermal_zone_device *tz, int *temp)
+ 		}
+ 	}
+ 
++	if (max_temp == THERMAL_TEMP_INVALID)
++		return -EAGAIN;
++
+ 	*temp = max_temp;
+ 
+ 	return 0;
+@@ -900,6 +904,7 @@ static int lvts_ctrl_init(struct device *dev, struct lvts_domain *lvts_td,
+ 		lvts_ctrl[i].lvts_domain = lvts_td;
+ 		lvts_ctrl[i].base = lvts_td->base + lvts_data->lvts_ctrl[i].offset;
+ 		lvts_ctrl[i].lvts_data = lvts_data;
++		lvts_ctrl[i].ctrl_data = &lvts_data->lvts_ctrl[i];
+ 
+ 		ret = lvts_sensor_init(dev, &lvts_ctrl[i],
+ 				       &lvts_data->lvts_ctrl[i]);
+@@ -1175,8 +1180,7 @@ static int lvts_ctrl_calibrate(struct device *dev, struct lvts_ctrl *lvts_ctrl)
+ 
+ static int lvts_ctrl_configure(struct device *dev, struct lvts_ctrl *lvts_ctrl)
+ {
+-	const struct lvts_ctrl_data *lvts_ctrl_data =
+-		lvts_ctrl->lvts_data->lvts_ctrl;
++	const struct lvts_ctrl_data *lvts_ctrl_data = lvts_ctrl->ctrl_data;
+ 	const struct lvts_hw_speed *hw_speed = &lvts_ctrl_data->hw_speed;
+ 	u32 value;
+ 
+@@ -1428,8 +1432,8 @@ static int mt7988_lvts_ctrl_start(struct device *dev,
+ 	if (IS_ERR(tz)) {
+ 		tz = devm_thermal_of_zone_register(dev, 0, vir_sensor,
+ 						   &lvts_vir_tz_ops);
+-		if (IS_ERR(tz) && PTR_ERR(tz) != -ENODEV)
+-			return PTR_ERR(tz);
++		if (IS_ERR(tz))
++			return PTR_ERR(tz) == -ENODEV ? 0 : PTR_ERR(tz);
+ 
+ 		devm_thermal_add_hwmon_sysfs(dev, tz);
+ 
+@@ -1457,8 +1461,8 @@ static int mt7987_lvts_ctrl_start(struct device *dev,
+ 	if (IS_ERR(tz)) {
+ 		tz = devm_thermal_of_zone_register(dev, 0, vir_sensor,
+ 						   &lvts_vir_tz_ops);
+-		if (IS_ERR(tz) && PTR_ERR(tz) != -ENODEV)
+-			return PTR_ERR(tz);
++		if (IS_ERR(tz))
++			return PTR_ERR(tz) == -ENODEV ? 0 : PTR_ERR(tz);
+ 
+ 		devm_thermal_add_hwmon_sysfs(dev, tz);
+ 
+@@ -1585,6 +1589,7 @@ static int lvts_probe(struct platform_device *pdev)
+ 			return irq;
+ 	}
+ 
++	use_fake_efuse = 0;
+ 	golden_temp_offset = lvts_data->temp_offset;
+ 
+ 	ret = lvts_domain_init(dev, lvts_td, lvts_data);
+diff --git a/drivers/thermal/thermal_trip.c b/drivers/thermal/thermal_trip.c
+--- a/drivers/thermal/thermal_trip.c
++++ b/drivers/thermal/thermal_trip.c
+@@ -68,6 +68,9 @@ void __thermal_zone_set_trips(struct thermal_zone_device *tz)
+ 		if (ret)
+ 			return;
+ 
++		if (trip.temperature == THERMAL_TEMP_INVALID)
++			continue;
++
+ 		trip_low = trip.temperature - trip.hysteresis;
+ 
+ 		if (trip_low < tz->temperature && trip_low > low) {
+diff --git a/kernel/panic.c b/kernel/panic.c
+--- a/kernel/panic.c
++++ b/kernel/panic.c
+@@ -185,7 +185,7 @@ void __weak crash_smp_send_stop(void)
+ 	 */
+ 	smp_send_stop();
+ #else
+-	crash_smp_send_stop();
++	smp_send_stop();
+ #endif
+ 	cpus_stopped = 1;
+ }
