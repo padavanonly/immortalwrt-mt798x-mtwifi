@@ -1,0 +1,2524 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 16:00:00 +0800
+Subject: [PATCH] mt_wifi7: consolidate hw_ctrl, NPU mcast bridge, SER manager, and EEPROM
+
+Consolidate hw_ctrl command/ops updates, physical device workqueue and
+EEPROM bounds, SER manager replay, and NPU multicast M2U bridge helpers.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+diff --git a/mt_wifi/hw_ctrl/cmm_asic.c b/mt_wifi/hw_ctrl/cmm_asic.c
+--- a/mt_wifi/hw_ctrl/cmm_asic.c
++++ b/mt_wifi/hw_ctrl/cmm_asic.c
+@@ -1764,7 +1764,7 @@ INT32 AsicStaRecUpdate(
+ 	}
+ 
+ 	AsicNotSupportFunc(pAd, __func__);
+-	return FALSE;
++	return NDIS_STATUS_FAILURE;
+ }
+ 
+ 
+@@ -1840,12 +1840,12 @@ INT32 AsicRadioOnOffCtrl(RTMP_ADAPTER *pAd, UINT8 ucDbdcIdx, UINT8 ucRadio)
+ 
+ 		if (ucRadio == WIFI_RADIO_ON) {
+ 			PmStatCtrl.PmState = EXIT_PM_STATE;
+-			MTWF_DBG(pAd, DBG_CAT_HW, CATHW_MAC, DBG_LVL_WARN,
++			MTWF_DBG(pAd, DBG_CAT_HW, CATHW_MAC, DBG_LVL_INFO,
+ 					"DbdcIdx=%d RadioOn\n",
+ 					 ucDbdcIdx);
+ 		} else {
+ 			PmStatCtrl.PmState = ENTER_PM_STATE;
+-			MTWF_DBG(pAd, DBG_CAT_HW, CATHW_MAC, DBG_LVL_WARN,
++			MTWF_DBG(pAd, DBG_CAT_HW, CATHW_MAC, DBG_LVL_INFO,
+ 					"DbdcIdx=%d RadioOff\n",
+ 					 ucDbdcIdx);
+ 		}
+diff --git a/mt_wifi/hw_ctrl/ee_flash.c b/mt_wifi/hw_ctrl/ee_flash.c
+--- a/mt_wifi/hw_ctrl/ee_flash.c
++++ b/mt_wifi/hw_ctrl/ee_flash.c
+@@ -44,11 +44,15 @@ static void flash_bin_read(void *ctrl, UCHAR *p, ULONG a, ULONG b)
+ 	/*load from request firmware*/
+ 	os_load_code_from_bin(ad, &buffer, name, &len);
+ 
+-	if (len > 0 && buffer != NULL) {
+-		os_move_mem(p, buffer + a, b);
+-		os_free_mem(buffer);
+-	} else if (buffer != NULL)
++	if (buffer != NULL) {
++		if (a <= (ULONG)len && b <= (ULONG)len - a)
++			os_move_mem(p, buffer + a, b);
++		else
++			MTWF_DBG(ad, DBG_CAT_FW, CATFW_EFUSE, DBG_LVL_ERROR,
++				 "EEPROM bin %s too short (len=%u, off=%lu, req=%lu)\n",
++				 name ? (char *)name : "(null)", len, a, b);
+ 		os_free_mem(buffer);
++	}
+ }
+ 
+ static void flash_bin_write(void *ctrl, UCHAR *p, ULONG a, ULONG b)
+diff --git a/mt_wifi/hw_ctrl/hw_ctrl.c b/mt_wifi/hw_ctrl/hw_ctrl.c
+--- a/mt_wifi/hw_ctrl/hw_ctrl.c
++++ b/mt_wifi/hw_ctrl/hw_ctrl.c
+@@ -22,6 +22,7 @@
+ #include "hw_ctrl_basic.h"
+ #include "hw_ctrl/cmm_chip.h"
+ #include "mcu/mt_cmd.h"
++#include "hw_ctrl_npu_mcast.h"
+ #ifdef LINUX
+ #include <linux/netdevice.h>
+ #endif
+@@ -1697,6 +1698,9 @@ static NTSTATUS HwCtrlGetTxStatistic(RTMP_ADAPTER *pAd, HwCmdQElmt *CMDQelmt)
+ 	UCHAR valid_num = 0;
+ 	TX_STAT_STRUC *p_temp = NULL, *pTxStat_cmd = NULL;
+ 
++	if (!pTxStat || num == 0)
++		return NDIS_STATUS_SUCCESS;
++
+ 	os_alloc_mem_suspend(pAd, (UCHAR **)&pTxStat_cmd, num * sizeof(TX_STAT_STRUC));
+ 
+ 	if (!pTxStat_cmd) {
+@@ -1737,7 +1741,8 @@ static NTSTATUS HwCtrlGetTxStatistic(RTMP_ADAPTER *pAd, HwCmdQElmt *CMDQelmt)
+ 		valid_num++;
+ 
+ 	}
+-	mt_cmd_get_sta_tx_statistic(pAd, pTxStat_cmd, valid_num);
++	if (valid_num > 0)
++		mt_cmd_get_sta_tx_statistic(pAd, pTxStat_cmd, valid_num);
+ 
+ 	if (pTxStat_cmd)
+ 		os_free_mem(pTxStat_cmd);
+@@ -2134,6 +2139,7 @@ static NTSTATUS HwCtrlWAMcastEntryAdd(RTMP_ADAPTER *pAd, HwCmdQElmt *CMDQelmt)
+ 	CmdMcastEntryInsert(pAd, &mcast_info->group_addr[0], mcast_info->bss_idx,
+ 		mcast_info->filter_type, &mcast_info->member_addr[0],
+ 		mcast_info->pdev, mcast_info->wcid);
++	hw_ctrl_npu_mcast_entry_add(pAd, mcast_info);
+ 	return NDIS_STATUS_SUCCESS;
+ }
+ 
+@@ -2146,6 +2152,7 @@ static NTSTATUS HwCtrlWAMcastEntryDel(RTMP_ADAPTER *pAd, HwCmdQElmt *CMDQelmt)
+ 
+ 	CmdMcastEntryDelete(pAd, &mcast_info->group_addr[0], mcast_info->bss_idx,
+ 		&mcast_info->member_addr[0], mcast_info->pdev, mcast_info->wcid);
++	hw_ctrl_npu_mcast_entry_del(pAd, mcast_info);
+ 	return NDIS_STATUS_SUCCESS;
+ }
+ 
+@@ -2185,17 +2192,20 @@ static NTSTATUS HwCtrlSetRxFilterCntl(RTMP_ADAPTER *pAd, HwCmdQElmt *CMDQelmt)
+ static NTSTATUS HwCtrlGetStaSnr(RTMP_ADAPTER *pAd, HwCmdQElmt *CMDQelmt)
+ {
+ 	UINT8 uwcid = *((UINT8 *)CMDQelmt->buffer);
+-	UINT8 snr = 0;
++	UINT8 snr[4] = {0};
+ #ifdef WIFI_UNIFIED_COMMAND
+ 	RTMP_CHIP_CAP * cap = NULL;
+ #endif
+ 
++	if (!CMDQelmt->RspBuffer || CMDQelmt->RspBufferLen != sizeof(snr[0]))
++		return NDIS_STATUS_INVALID_DATA;
++
+ #ifdef WIFI_UNIFIED_COMMAND
+ 	cap = hc_get_chip_cap(pAd->hdev_ctrl);
+ 	if (cap->uni_cmd_support)
+-		UniCmdPerStaGetSNR(pAd, uwcid, &snr);
++		UniCmdPerStaGetSNR(pAd, uwcid, snr);
+ #endif /* WIFI_UNIFIED_COMMAND */
+-	os_move_mem(CMDQelmt->RspBuffer, &snr, CMDQelmt->RspBufferLen);
++	os_move_mem(CMDQelmt->RspBuffer, &snr[0], sizeof(snr[0]));
+ 	return NDIS_STATUS_SUCCESS;
+ }
+ static NTSTATUS HwCtrlUpdateChannelInfo(RTMP_ADAPTER *pAd, HwCmdQElmt *CMDQelmt)
+diff --git a/mt_wifi/hw_ctrl/hw_ctrl_basic.c b/mt_wifi/hw_ctrl/hw_ctrl_basic.c
+--- a/mt_wifi/hw_ctrl/hw_ctrl_basic.c
++++ b/mt_wifi/hw_ctrl/hw_ctrl_basic.c
+@@ -18,6 +18,7 @@
+ 	hw_ctrl_basic.c
+ */
+ #include "rt_config.h"
++#include "peer_linkup.h"
+ #include "hw_ctrl_basic.h"
+ 
+ extern HW_CMD_TABLE_T *HwCmdTable[];
+@@ -110,6 +111,62 @@ static VOID free_hwcmd(os_kref *ref)
+ 	os_free_mem(cmd);
+ }
+ 
++static struct peer_command *checked_peer(HwCmdQElmt *cmd)
++{
++	if (cmd->type != HWCMD_TYPE_WIFISYS ||
++	    (cmd->command != HWCMD_ID_WIFISYS_PEER_LINKUP &&
++	     cmd->command != HWCMD_ID_WIFISYS_PEER_LINKDOWN) ||
++	    cmd->bufferlength != sizeof(struct peer_command))
++		return NULL;
++	return (struct peer_command *)cmd->buffer;
++}
++
++/* The queue's kref protects phase and result even after the caller times out.
++ * Only the winner of QUEUED -> RUNNING may touch the shallow payload. */
++static void run_checked_peer(RTMP_ADAPTER *ad, HwCmdQElmt *cmd,
++	struct peer_command *peer, HwCmdHdlr handler)
++{
++	struct peer_op *op;
++
++	if (cmpxchg(&peer->phase, PEER_QUEUED, PEER_RUNNING) != PEER_QUEUED)
++		return;
++	op = peer->op;
++	STA_OWNER_TRACE(ad, &op->owner, ST_PEER_EXEC, op->sequence);
++	if (peer_current(op) &&
++#ifdef HWIFI_SUPPORT
++	    !sta_domain_stopping(ad) &&
++#endif
++	    (op->down ? ad->HwCtrl.hwctrl_ops.wifi_sys_disconnt_act :
++			ad->HwCtrl.hwctrl_ops.wifi_sys_connt_act)) {
++		MAC_TABLE_ENTRY *entry = entry_get(ad, op->owner.wcid);
++
++		/* A cancelled LinkUp never reached the firmware. A running
++		 * operation owns the row even after its waiter times out. */
++		if (!op->down)
++			WRITE_ONCE(entry->EntryState, ENTRY_STATE_SYNC);
++		peer->result = handler(ad, cmd);
++		if (op->down && peer->result == NDIS_STATUS_SUCCESS) {
++			if (peer_current(op)) {
++#ifdef CONFIG_AP_SUPPORT
++				/* The waiter may already have timed out. Complete AP
++				 * bookkeeping once while the checked row is pinned. */
++				CheckBMCPortSecured(ad, entry, FALSE);
++#endif
++				WRITE_ONCE(entry->EntryState, ENTRY_STATE_NONE);
++			} else
++				peer->result = NDIS_STATUS_FAILURE;
++		}
++	} else {
++		peer->result = NDIS_STATUS_FAILURE;
++		if (peer->sys.priv)
++			os_free_mem(peer->sys.priv);
++		wifi_sys_op_unlock(peer->sys.wdev);
++	}
++	STA_OWNER_TRACE(ad, &op->owner, ST_PEER_DONE, peer->result);
++	peer_put(op);
++	smp_store_release(&peer->phase, PEER_DONE);
++}
++
+ static VOID HwCtrlCmdHandler(struct physical_device *ph_dev)
+ {
+ 	PHwCmdQElmt	cmdqelmt;
+@@ -159,7 +216,10 @@ static VOID HwCtrlCmdHandler(struct physical_device *ph_dev)
+ 		if (pAd == NULL)
+ 			goto free_cmd;
+ 
+-		if (Handler) {
++		if (Handler && checked_peer(cmdqelmt)) {
++			run_checked_peer(pAd, cmdqelmt, checked_peer(cmdqelmt), Handler);
++			pAd = NULL; /* dispatch may have released the last domain pin */
++		} else if (Handler) {
+ 			ntStatus = Handler(pAd, cmdqelmt);
+ 
+ 			if (cmdqelmt->CallbackFun)
+@@ -337,43 +397,113 @@ INT ser_exit(RTMP_ADAPTER *pAd)
+ static int mtk_fe_event(struct notifier_block *this, unsigned long event, void *ptr)
+ {
+ 	struct mtk_notifier_block *nb = (struct mtk_notifier_block *)this;
+-	RTMP_ADAPTER *pAd = nb->priv;
+-	struct physical_device *device = pAd->physical_dev;
+-	P_ERR_RECOVERY_CTRL_T pErrRecoveryCtrl = &device->ErrRecoveryCtl;
++	RTMP_ADAPTER *pAd = nb ? nb->priv : NULL;
++	struct physical_device *device;
++	P_ERR_RECOVERY_CTRL_T pErrRecoveryCtrl;
++	RTMP_ADAPTER *pAd_list[MAX_NUM_OF_INF] = {NULL};
++	struct net_device *ack_dev = NULL;
++	BOOLEAN any_up = FALSE;
++	int i, pAd_num;
+ 
+-	if (!RTMP_TEST_FLAG(pAd, fRTMP_ADAPTER_START_UP))
++	switch (event) {
++	case MTK_FE_START_RESET:
++	case MTK_FE_RESET_DONE:
++	case MTK_FE_STOP_TRAFFIC:
++	case MTK_FE_START_TRAFFIC:
++		break;
++	default:
++		return NOTIFY_DONE;
++	}
++
++	if (!pAd || !pAd->physical_dev)
+ 		return NOTIFY_DONE;
+ 
++	device = pAd->physical_dev;
++	pErrRecoveryCtrl = &device->ErrRecoveryCtl;
++	ack_dev = pAd->net_dev;
++
++	pAd_num = ser_get_all_pAd_by_chipid_hwid(pAd_list, device->chip_id, device->hw_id);
++	for (i = 0; i < pAd_num; i++) {
++		if (!pAd_list[i])
++			continue;
++		if (!ack_dev && pAd_list[i]->net_dev)
++			ack_dev = pAd_list[i]->net_dev;
++		if (RTMP_TEST_FLAG(pAd_list[i], fRTMP_ADAPTER_START_UP)) {
++			if (!any_up && pAd_list[i]->net_dev)
++				ack_dev = pAd_list[i]->net_dev;
++			any_up = TRUE;
++		}
++	}
++
+ 	switch (event) {
+ 	case MTK_FE_START_RESET:
++		if (!any_up) {
++			atomic_set(&pErrRecoveryCtrl->notify_fe, 0);
++			atomic_set(&pErrRecoveryCtrl->fe_reset_armed, 0);
++			if (ack_dev)
++				call_netdevice_notifiers(MTK_WIFI_RESET_DONE, ack_dev);
++			break;
++		}
+ 		MTWF_DBG(pAd, DBG_CAT_HW, CATHW_SER, DBG_LVL_ERROR,
+ 			"receive fe reset(hang) event, trigger ser by FE\n");
+ 		atomic_set(&pErrRecoveryCtrl->notify_fe, 1);
+-		ser_event_enq(device->chip_id, FE_WDMA_RESET, SER_FE_STOP, device->hw_id);
++		atomic_set(&pErrRecoveryCtrl->fe_reset_armed, 1);
++		if (ser_event_enq(device->chip_id, FE_WDMA_RESET, SER_FE_STOP, device->hw_id) !=
++		    NDIS_STATUS_SUCCESS) {
++			atomic_set(&pErrRecoveryCtrl->notify_fe, 0);
++			atomic_set(&pErrRecoveryCtrl->fe_reset_armed, 0);
++			MTWF_DBG(pAd, DBG_CAT_HW, CATHW_SER, DBG_LVL_ERROR,
++				"failed to enqueue FE_WDMA_RESET\n");
++			if (ack_dev)
++				call_netdevice_notifiers(MTK_WIFI_RESET_DONE, ack_dev);
++		}
+ 		break;
+ 
+ 	case MTK_FE_RESET_DONE:
++		if (!atomic_xchg(&pErrRecoveryCtrl->fe_reset_armed, 0)) {
++			if (ack_dev)
++				call_netdevice_notifiers(MTK_WIFI_L1SER_DONE, ack_dev);
++			break;
++		}
+ 		MTWF_DBG(pAd, DBG_CAT_HW, CATHW_SER, DBG_LVL_ERROR,
+ 			"receive fe reset done event, continue SER\n");
+ 		/* use SER_L1 ser_cb */
+-		ser_event_enq(device->chip_id, SER_LV_1_0, SER_LV_1_0_EVT_STOP_PDMA_PRE, device->hw_id);
++		if (ser_event_enq(device->chip_id, SER_LV_1_0, SER_LV_1_0_EVT_STOP_PDMA_PRE,
++				  device->hw_id) != NDIS_STATUS_SUCCESS) {
++			MTWF_DBG(pAd, DBG_CAT_HW, CATHW_SER, DBG_LVL_ERROR,
++				"failed to enqueue SER_LV_1_0_EVT_STOP_PDMA_PRE\n");
++			if (ack_dev)
++				call_netdevice_notifiers(MTK_WIFI_L1SER_DONE, ack_dev);
++		}
+ 		break;
+ 
+ 	case MTK_FE_STOP_TRAFFIC:
++		if (!any_up) {
++			if (ack_dev)
++				call_netdevice_notifiers(MTK_FE_STOP_TRAFFIC_DONE, ack_dev);
++			break;
++		}
+ 		MTWF_DBG(pAd, DBG_CAT_HW, CATHW_SER, DBG_LVL_ERROR,
+ 			"receive fe stop traffic event, stop wifi traffic\n");
+-		ser_event_enq(device->chip_id, FE_RESET, SER_FE_STOP, device->hw_id);
++		if (ser_event_enq(device->chip_id, FE_RESET, SER_FE_STOP, device->hw_id) !=
++		    NDIS_STATUS_SUCCESS) {
++			MTWF_DBG(pAd, DBG_CAT_HW, CATHW_SER, DBG_LVL_ERROR,
++				"failed to enqueue FE_RESET stop traffic\n");
++			if (ack_dev)
++				call_netdevice_notifiers(MTK_FE_STOP_TRAFFIC_DONE_FAIL, ack_dev);
++		}
+ 		break;
+ 
+ 	case MTK_FE_START_TRAFFIC:
+-		 MTWF_DBG(pAd, DBG_CAT_HW, CATHW_SER, DBG_LVL_ERROR,
++		if (!any_up)
++			break;
++		MTWF_DBG(pAd, DBG_CAT_HW, CATHW_SER, DBG_LVL_ERROR,
+ 			"receive fe start traffic event, start wifi traffic\n");
+ 		ser_event_enq(device->chip_id, FE_RESET, SER_FE_START, device->hw_id);
+ 		break;
+ 
+ 	default:
+ 		break;
+-
+ 	}
+ 
+ 	return NOTIFY_DONE;
+@@ -386,14 +516,20 @@ unsigned int mtk_fe_reset_notifier_init(struct physical_device *device)
+ 	struct mtk_notifier_block *mtk_nb = &pErrRecoveryCtrl->mtk_nb;
+ 	struct _RTMP_ADAPTER *pAd = physical_device_get_first_mac_adapter(device);
+ 
++	if (!pAd || !pAd->net_dev)
++		return NDIS_STATUS_FAILURE;
++
+ 	atomic_set(&pErrRecoveryCtrl->notify_fe, 0);
++	atomic_set(&pErrRecoveryCtrl->fe_reset_armed, 0);
+ 
+ 	mtk_nb->priv = pAd;
+ 	mtk_nb->nb.notifier_call = mtk_fe_event;
+ 	err = register_netdevice_notifier(&mtk_nb->nb);
+ 
+-	if (err)
++	if (err) {
++		mtk_nb->priv = NULL;
+ 		return err;
++	}
+ 
+ 	rtnl_lock();
+ 	call_netdevice_notifiers(MTK_WIFI_CHIP_ONLINE, pAd->net_dev);
+@@ -406,15 +542,17 @@ void  mtk_fe_reset_notifier_exit(struct physical_device *device)
+ {
+ 	P_ERR_RECOVERY_CTRL_T pErrRecoveryCtrl = &device->ErrRecoveryCtl;
+ 	struct mtk_notifier_block *mtk_nb = &pErrRecoveryCtrl->mtk_nb;
+-	struct _RTMP_ADAPTER *pAd = physical_device_get_first_mac_adapter(device);
++	struct _RTMP_ADAPTER *pAd;
+ 
+ 	rtnl_lock();
+-	call_netdevice_notifiers(MTK_WIFI_CHIP_OFFLINE, pAd->net_dev);
++	pAd = mtk_nb->priv;
++	mtk_nb->priv = NULL;
++	atomic_set(&pErrRecoveryCtrl->notify_fe, 0);
++	atomic_set(&pErrRecoveryCtrl->fe_reset_armed, 0);
++	if (pAd && pAd->net_dev)
++		call_netdevice_notifiers(MTK_WIFI_CHIP_OFFLINE, pAd->net_dev);
+ 	rtnl_unlock();
+ 	unregister_netdevice_notifier(&mtk_nb->nb);
+-
+-	mtk_nb->priv = NULL;
+-
+ }
+ #endif
+ 
+@@ -639,6 +777,7 @@ NDIS_STATUS HwCtrlEnqueueCmd(
+ 	}
+ 
+ 	NdisZeroMemory(cmdqelmt, sizeof(HwCmdQElmt));
++	os_kref_init(&cmdqelmt->refcnt);
+ 	/*initial lock*/
+ 	NdisAllocateSpinLock(NULL, &cmdqelmt->lock);
+ 	/*creat wait */
+@@ -666,7 +805,7 @@ NDIS_STATUS HwCtrlEnqueueCmd(
+ 	/*initial cmd element*/
+ 	cmdqelmt->command = HwCtrlTxd.CmdId;
+ 	cmdqelmt->type = HwCtrlTxd.CmdType;
+-	cmdqelmt->RspBuffer = HwCtrlTxd.pRespBuffer;
++	cmdqelmt->RspBuffer = NULL;
+ 	cmdqelmt->RspBufferLen = HwCtrlTxd.RespBufferLength;
+ 
+ 	if (HwCtrlTxd.RespBufferLength > 0) {
+@@ -685,8 +824,7 @@ NDIS_STATUS HwCtrlEnqueueCmd(
+ 	cmdqelmt->CallbackFun = HwCtrlTxd.CallbackFun;
+ 	cmdqelmt->CallbackArgs = HwCtrlTxd.CallbackArgs;
+ 	cmdqelmt->pAd = (VOID *)pAd;
+-	/*create reference count*/
+-	os_kref_init(&cmdqelmt->refcnt);
++
+ 
+ 	NdisAcquireSpinLock(&pHwCtrl->HwCtrlQLock);
+ 	/*check queue status*/
+@@ -742,7 +880,16 @@ NDIS_STATUS HwCtrlEnqueueCmd(
+ 			cmdqelmt->type, cmdqelmt->command);
+ 	}
+ 
+-	if (status == NDIS_STATUS_SUCCESS)
++	if (checked_peer(cmdqelmt)) {
++		struct peer_command *peer = checked_peer(cmdqelmt);
++		struct peer_command *caller = (struct peer_command *)HwCtrlTxd.pInformationBuffer;
++		int phase = cmpxchg(&peer->phase, PEER_QUEUED, PEER_CANCELLED);
++
++		/* Unexecuted drain and queued timeout leave cleanup with the caller. */
++		caller->phase = phase;
++		if (status == NDIS_STATUS_SUCCESS)
++			status = phase == PEER_DONE ? peer->result : NDIS_STATUS_FAILURE;
++	} else if (status == NDIS_STATUS_SUCCESS && HwCtrlTxd.RespBufferLength)
+ 		os_move_mem(HwCtrlTxd.pRespBuffer, cmdqelmt->RspBuffer, HwCtrlTxd.RespBufferLength);
+ 
+ end:
+diff --git a/mt_wifi/hw_ctrl/hw_ctrl_cmd.c b/mt_wifi/hw_ctrl/hw_ctrl_cmd.c
+--- a/mt_wifi/hw_ctrl/hw_ctrl_cmd.c
++++ b/mt_wifi/hw_ctrl/hw_ctrl_cmd.c
+@@ -15,6 +15,7 @@
+ 	hw_ctrl.c
+ */
+ #include	"rt_config.h"
++#include "peer_linkup.h"
+ 
+ extern NDIS_STATUS HwCtrlEnqueueCmd(
+ 	RTMP_ADAPTER *pAd,
+@@ -1275,6 +1276,37 @@ UINT32 HW_WIFISYS_LINKUP(
+ /*
+ *
+ */
++/* Checked AP link-up and link-down use a private queue payload, preserving other command ABIs. */
++UINT32 peer_enqueue(RTMP_ADAPTER *ad, struct WIFI_SYS_CTRL *sys, struct peer_op *op)
++{
++	struct peer_command peer = { .sys = *sys, .op = op, .phase = PEER_QUEUED,
++		.result = NDIS_STATUS_FAILURE };
++	HW_CTRL_TXD txd = {0};
++	UINT32 ret = NDIS_STATUS_FAILURE;
++
++	refcount_inc(&op->refs);
++	if (!in_interrupt()) {
++		HW_CTRL_TXD_BASIC(ad, HWCMD_TYPE_WIFISYS,
++			(op->down ? HWCMD_ID_WIFISYS_PEER_LINKDOWN : HWCMD_ID_WIFISYS_PEER_LINKUP),
++			sizeof(peer), &peer, txd);
++		HW_CTRL_TXD_RSP(ad, 0, NULL, 3000, txd);
++		STA_OWNER_TRACE(ad, &op->owner, ST_PEER_QUEUE, op->sequence);
++		ret = HwCtrlEnqueueCmd(ad, txd);
++	}
++	if (peer.phase == PEER_QUEUED) {
++		/* No worker owns the operation. The copied command is cancelled. */
++		if (sys->priv)
++			os_free_mem(sys->priv);
++		wifi_sys_op_unlock(sys->wdev);
++		peer_put(op);
++		if (ret == NDIS_STATUS_SUCCESS)
++			ret = NDIS_STATUS_FAILURE;
++	}
++	if (ret == NDIS_STATUS_TIMEOUT)
++		STA_OWNER_TRACE(ad, &op->owner, ST_PEER_TIMEOUT, op->sequence);
++	return ret;
++}
++
+ UINT32 HW_WIFISYS_PEER_LINKUP(
+ 	RTMP_ADAPTER *pAd,
+ 	struct WIFI_SYS_CTRL *wsys)
+diff --git a/mt_wifi/hw_ctrl/hw_ctrl_npu_mcast.c b/mt_wifi/hw_ctrl/hw_ctrl_npu_mcast.c
+new file mode 100644
+--- /dev/null
++++ b/mt_wifi/hw_ctrl/hw_ctrl_npu_mcast.c
+@@ -0,0 +1,477 @@
++// SPDX-License-Identifier: GPL-2.0-only
++#include "rt_config.h"
++#include "hw_ctrl.h"
++#include "hw_ctrl/physical_device.h"
++#include "hw_ctrl/physical_device_api.h"
++#include "hw_ctrl_npu_mcast.h"
++
++#include <linux/atomic.h>
++#include <linux/etherdevice.h>
++#include <linux/in.h>
++#include <linux/moduleparam.h>
++#include <linux/mutex.h>
++#include <linux/slab.h>
++#include <linux/spinlock.h>
++#include <linux/workqueue.h>
++#include <net/ipv6.h>
++#include <net/mtk_hnat_mcast_wifi.h>
++
++#ifndef MT_WIFI_COMMON_SUPPORT
++#define mt_alloc_workqueue(fmt, flags, max_active) \
++	alloc_workqueue((fmt), (flags), (max_active))
++#endif
++
++#define HW_CTRL_NPU_MCAST_SHADOW_MAX	256
++#define HW_CTRL_NPU_MCAST_BSSID_MAX	64
++#define HW_CTRL_NPU_MCAST_WCID_MAX	1088
++
++static bool npu_mcast_m2u_en = true;
++static int npu_mcast_m2u_en_set(const char *val,
++				const struct kernel_param *kp);
++static const struct kernel_param_ops npu_mcast_m2u_en_ops = {
++	.set = npu_mcast_m2u_en_set,
++	.get = param_get_bool,
++};
++module_param_cb(npu_mcast_m2u_en, &npu_mcast_m2u_en_ops,
++		&npu_mcast_m2u_en, 0644);
++MODULE_PARM_DESC(npu_mcast_m2u_en,
++		 "Enable Stage-2 NPU Wi-Fi M2U multicast offload (single-radio WDMA0)");
++
++struct hw_ctrl_mcast_key {
++	bool is_ipv6;
++	union {
++		__be32 ip;
++		struct in6_addr ipv6;
++	} dst;
++};
++
++struct hw_ctrl_npu_mcast_entry {
++	bool used;
++	struct hw_ctrl_mcast_key grp;
++	u8 sta_mac[ETH_ALEN];
++	u16 hw_wcid;
++	u8 bssid;
++	int npu_grp_idx;
++};
++
++struct hw_ctrl_mcast_sta_del_work {
++	struct work_struct work;
++	u8 sta_mac[ETH_ALEN];
++	u16 hw_wcid;
++	u8 bssid;
++};
++
++static struct hw_ctrl_npu_mcast_entry shadow_tbl[HW_CTRL_NPU_MCAST_SHADOW_MAX];
++static u16 bss_refcnt[HW_CTRL_NPU_MCAST_BSSID_MAX];
++static DEFINE_SPINLOCK(npu_mcast_shadow_lock);
++static DEFINE_MUTEX(npu_mcast_op_mutex);
++static atomic_t shadow_active_cnt = ATOMIC_INIT(0);
++static struct workqueue_struct *mt_wifi_npu_mcast_wq;
++static bool npu_mcast_initialized;
++static bool npu_mcast_driver_registered;
++
++static bool hw_ctrl_npu_mcast_key_equal(const struct hw_ctrl_mcast_key *a,
++					const struct hw_ctrl_mcast_key *b)
++{
++	if (a->is_ipv6 != b->is_ipv6)
++		return false;
++	if (a->is_ipv6)
++		return ipv6_addr_equal(&a->dst.ipv6, &b->dst.ipv6);
++	return a->dst.ip == b->dst.ip;
++}
++
++static void hw_ctrl_npu_mcast_fill_client(struct hnat_wifi_mcast_client *wc,
++					  const struct hw_ctrl_mcast_key *key,
++					  const u8 *sta_mac, u16 hw_wcid,
++					  u8 bssid)
++{
++	memset(wc, 0, sizeof(*wc));
++	wc->is_ipv6 = key->is_ipv6;
++	if (key->is_ipv6)
++		memcpy(&wc->dst.ipv6, &key->dst.ipv6, sizeof(wc->dst.ipv6));
++	else
++		wc->dst.ip = key->dst.ip;
++	memcpy(wc->daddr, sta_mac, ETH_ALEN);
++	wc->wcid = hw_wcid;
++	wc->bssid = bssid;
++	wc->tid = 0;
++	wc->pqid = 0;
++	wc->amsdu_en = false;
++	wc->m2u_en = true;
++}
++
++static bool hw_ctrl_npu_mcast_decode_grp(const u8 *group_addr,
++					 struct hw_ctrl_mcast_key *key)
++{
++	static const u8 zero_prefix[12] = { 0 };
++	__be32 v4;
++
++	if (!group_addr || !key)
++		return false;
++
++	memset(key, 0, sizeof(*key));
++	if (!memcmp(group_addr, zero_prefix, sizeof(zero_prefix))) {
++		memcpy(&v4, group_addr + 12, sizeof(v4));
++		if (!ipv4_is_multicast(v4))
++			return false;
++		key->is_ipv6 = false;
++		key->dst.ip = v4;
++		return true;
++	}
++
++	if (!ipv6_addr_is_multicast((const struct in6_addr *)group_addr))
++		return false;
++
++	key->is_ipv6 = true;
++	memcpy(&key->dst.ipv6, group_addr, sizeof(key->dst.ipv6));
++	return true;
++}
++
++static bool hw_ctrl_npu_mcast_card_eligible(struct _RTMP_ADAPTER *pAd)
++{
++	if (!pAd || !pAd->physical_dev)
++		return false;
++
++#ifdef WHNAT_SUPPORT
++	if (!PD_GET_WHNAT_ENABLE(pAd->physical_dev))
++		return false;
++#else
++	return false;
++#endif
++
++	if (PD_GET_DEVICE_IDX(pAd->physical_dev) != 0)
++		return false;
++
++	if (physical_device_get_dev_num() != 1)
++		return false;
++
++	return true;
++}
++
++static int hw_ctrl_npu_mcast_get_group_info(u32 id, void *data)
++{
++	struct hnat_mcast_group_info *info = data;
++	int ret = -ENOENT;
++	int i;
++
++	if (id != HNAT_MCAST_INFO_IP || !info)
++		return -EINVAL;
++
++	spin_lock_bh(&npu_mcast_shadow_lock);
++	for (i = 0; i < HW_CTRL_NPU_MCAST_SHADOW_MAX; i++) {
++		const struct hw_ctrl_npu_mcast_entry *e = &shadow_tbl[i];
++
++		if (!e->used || e->npu_grp_idx != info->grp_id)
++			continue;
++
++		if (!e->grp.is_ipv6) {
++			info->gip.is_ipv4 = true;
++			info->gip.addr.ip = e->grp.dst.ip;
++		} else {
++			info->gip.is_ipv4 = false;
++			memcpy(&info->gip.addr.ipv6, &e->grp.dst.ipv6,
++			       sizeof(struct in6_addr));
++		}
++		ret = 0;
++		break;
++	}
++	spin_unlock_bh(&npu_mcast_shadow_lock);
++
++	return ret;
++}
++
++/* Caller must hold npu_mcast_op_mutex. */
++static void hw_ctrl_npu_mcast_evict_locked(bool match_all, u8 bssid,
++					   u16 hw_wcid, const u8 *sta_mac,
++					   const struct hw_ctrl_mcast_key *grp)
++{
++	struct hw_ctrl_npu_mcast_entry victim;
++	struct hnat_wifi_mcast_client wc;
++	bool found, drop_bss;
++	int i;
++
++	for (;;) {
++		found = false;
++		drop_bss = false;
++		spin_lock_bh(&npu_mcast_shadow_lock);
++		for (i = 0; i < HW_CTRL_NPU_MCAST_SHADOW_MAX; i++) {
++			const struct hw_ctrl_npu_mcast_entry *e = &shadow_tbl[i];
++
++			if (!e->used)
++				continue;
++			if (!match_all) {
++				if (e->bssid != bssid)
++					continue;
++				if (sta_mac && !ether_addr_equal(e->sta_mac, sta_mac))
++					continue;
++				if (hw_wcid != WCID_INVALID && e->hw_wcid != hw_wcid)
++					continue;
++				if (grp && !hw_ctrl_npu_mcast_key_equal(&e->grp, grp))
++					continue;
++			}
++
++			victim = *e;
++			memset(&shadow_tbl[i], 0, sizeof(shadow_tbl[i]));
++			atomic_dec(&shadow_active_cnt);
++			if (victim.bssid < HW_CTRL_NPU_MCAST_BSSID_MAX &&
++			    bss_refcnt[victim.bssid] > 0) {
++				bss_refcnt[victim.bssid]--;
++				if (bss_refcnt[victim.bssid] == 0)
++					drop_bss = true;
++			}
++			found = true;
++			break;
++		}
++		spin_unlock_bh(&npu_mcast_shadow_lock);
++
++		if (!found)
++			break;
++
++		hw_ctrl_npu_mcast_fill_client(&wc, &victim.grp, victim.sta_mac,
++					      victim.hw_wcid, victim.bssid);
++		(void)hnat_wifi_mcast_client_delete(&wc);
++		if (drop_bss)
++			(void)hnat_wifi_mcast_bss_set(victim.bssid, false);
++		if (grp)
++			break;
++	}
++}
++
++void hw_ctrl_npu_mcast_sync_dev_count(u32 dev_cnt)
++{
++	if (!READ_ONCE(npu_mcast_initialized))
++		return;
++
++	mutex_lock(&npu_mcast_op_mutex);
++	if (dev_cnt == 1 && READ_ONCE(npu_mcast_m2u_en)) {
++		if (!npu_mcast_driver_registered &&
++		    hnat_wifi_mcast_driver_register(hw_ctrl_npu_mcast_get_group_info) == 0)
++			npu_mcast_driver_registered = true;
++	} else {
++		if (npu_mcast_driver_registered) {
++			hnat_wifi_mcast_driver_unregister();
++			npu_mcast_driver_registered = false;
++		}
++		hw_ctrl_npu_mcast_evict_locked(true, 0, WCID_INVALID, NULL, NULL);
++	}
++	mutex_unlock(&npu_mcast_op_mutex);
++}
++
++static int npu_mcast_m2u_en_set(const char *val,
++				const struct kernel_param *kp)
++{
++	struct workqueue_struct *wq;
++	int ret;
++
++	ret = param_set_bool(val, kp);
++	if (ret)
++		return ret;
++
++	if (!READ_ONCE(npu_mcast_initialized))
++		return 0;
++
++	wq = READ_ONCE(mt_wifi_npu_mcast_wq);
++	if (wq)
++		mt_flush_workqueue(wq);
++
++	hw_ctrl_npu_mcast_sync_dev_count(physical_device_get_dev_num());
++	return 0;
++}
++
++void hw_ctrl_npu_mcast_entry_add(struct _RTMP_ADAPTER *pAd,
++				 struct _CR4_MCAST_ENTRY *mcast_info)
++{
++	struct hw_ctrl_mcast_key key;
++	struct hnat_wifi_mcast_client wc;
++	MAC_TABLE_ENTRY *pEntry;
++	STA_TR_ENTRY *tr_entry;
++	u16 hw_wcid = WCID_INVALID;
++	bool valid_sta = false, need_bss = false;
++	int slot = -1, i, ret;
++
++	if (!READ_ONCE(npu_mcast_initialized) ||
++	    !READ_ONCE(npu_mcast_m2u_en) ||
++	    !mcast_info ||
++	    !hnat_wifi_mcast_bridge_available() ||
++	    !hw_ctrl_npu_mcast_card_eligible(pAd))
++		return;
++
++	if (mcast_info->bss_idx >= HW_CTRL_NPU_MCAST_BSSID_MAX ||
++	    !is_valid_ether_addr(mcast_info->member_addr) ||
++	    !hw_ctrl_npu_mcast_decode_grp(mcast_info->group_addr, &key))
++		return;
++
++	NdisAcquireSpinLock(pAd->MacTabLock);
++	if (mcast_info->wcid && VALID_UCAST_ENTRY_WCID(pAd, mcast_info->wcid)) {
++		pEntry = entry_get(pAd, mcast_info->wcid);
++		tr_entry = tr_entry_get(pAd, mcast_info->wcid);
++		if (pEntry && tr_entry &&
++		    !IS_ENTRY_NONE(pEntry) &&
++		    IS_ENTRY_CLIENT(pEntry) &&
++#ifdef DOT11_EHT_BE
++		    !pEntry->mlo.mlo_en &&
++#endif
++		    tr_entry->HwWcid != WCID_INVALID &&
++		    tr_entry->HwWcid <= HW_CTRL_NPU_MCAST_WCID_MAX) {
++			hw_wcid = tr_entry->HwWcid;
++			valid_sta = true;
++		}
++	}
++	NdisReleaseSpinLock(pAd->MacTabLock);
++
++	if (!valid_sta)
++		return;
++
++	mutex_lock(&npu_mcast_op_mutex);
++	if (!hnat_wifi_mcast_bridge_available() ||
++	    !hw_ctrl_npu_mcast_card_eligible(pAd))
++		goto out_unlock;
++
++	if (!npu_mcast_driver_registered && READ_ONCE(npu_mcast_m2u_en)) {
++		if (hnat_wifi_mcast_driver_register(hw_ctrl_npu_mcast_get_group_info) == 0)
++			npu_mcast_driver_registered = true;
++	}
++
++	spin_lock_bh(&npu_mcast_shadow_lock);
++	for (i = 0; i < HW_CTRL_NPU_MCAST_SHADOW_MAX; i++) {
++		if (!shadow_tbl[i].used) {
++			if (slot < 0)
++				slot = i;
++			continue;
++		}
++		if (shadow_tbl[i].bssid == mcast_info->bss_idx &&
++		    ether_addr_equal(shadow_tbl[i].sta_mac,
++				     mcast_info->member_addr) &&
++		    hw_ctrl_npu_mcast_key_equal(&shadow_tbl[i].grp, &key)) {
++			spin_unlock_bh(&npu_mcast_shadow_lock);
++			goto out_unlock;
++		}
++	}
++	if (slot < 0) {
++		spin_unlock_bh(&npu_mcast_shadow_lock);
++		goto out_unlock;
++	}
++	need_bss = (bss_refcnt[mcast_info->bss_idx] == 0);
++	spin_unlock_bh(&npu_mcast_shadow_lock);
++
++	hw_ctrl_npu_mcast_fill_client(&wc, &key, mcast_info->member_addr,
++				      hw_wcid, mcast_info->bss_idx);
++
++	if (need_bss) {
++		ret = hnat_wifi_mcast_bss_set(mcast_info->bss_idx, true);
++		if (ret)
++			goto out_unlock;
++	}
++
++	ret = hnat_wifi_mcast_client_insert(&wc);
++	if (ret) {
++		if (need_bss)
++			(void)hnat_wifi_mcast_bss_set(mcast_info->bss_idx, false);
++		goto out_unlock;
++	}
++
++	spin_lock_bh(&npu_mcast_shadow_lock);
++	if (!shadow_tbl[slot].used) {
++		shadow_tbl[slot].used = true;
++		shadow_tbl[slot].grp = key;
++		memcpy(shadow_tbl[slot].sta_mac, mcast_info->member_addr,
++		       ETH_ALEN);
++		shadow_tbl[slot].hw_wcid = hw_wcid;
++		shadow_tbl[slot].bssid = mcast_info->bss_idx;
++		shadow_tbl[slot].npu_grp_idx = wc.npu_grp_idx;
++		bss_refcnt[mcast_info->bss_idx]++;
++		atomic_inc(&shadow_active_cnt);
++	}
++	spin_unlock_bh(&npu_mcast_shadow_lock);
++
++out_unlock:
++	mutex_unlock(&npu_mcast_op_mutex);
++}
++
++void hw_ctrl_npu_mcast_entry_del(struct _RTMP_ADAPTER *pAd,
++				 struct _CR4_MCAST_ENTRY *mcast_info)
++{
++	struct hw_ctrl_mcast_key key;
++
++	(void)pAd;
++	if (!READ_ONCE(npu_mcast_initialized) || !mcast_info)
++		return;
++
++	if (mcast_info->bss_idx >= HW_CTRL_NPU_MCAST_BSSID_MAX ||
++	    !is_valid_ether_addr(mcast_info->member_addr) ||
++	    !hw_ctrl_npu_mcast_decode_grp(mcast_info->group_addr, &key))
++		return;
++
++	mutex_lock(&npu_mcast_op_mutex);
++	hw_ctrl_npu_mcast_evict_locked(false, mcast_info->bss_idx, WCID_INVALID,
++				       mcast_info->member_addr, &key);
++	mutex_unlock(&npu_mcast_op_mutex);
++}
++
++static void hw_ctrl_npu_mcast_sta_del_work(struct work_struct *work)
++{
++	struct hw_ctrl_mcast_sta_del_work *w =
++		container_of(work, struct hw_ctrl_mcast_sta_del_work, work);
++
++	mutex_lock(&npu_mcast_op_mutex);
++	hw_ctrl_npu_mcast_evict_locked(false, w->bssid, w->hw_wcid,
++				       w->sta_mac, NULL);
++	mutex_unlock(&npu_mcast_op_mutex);
++
++	kfree(w);
++}
++
++void hw_ctrl_npu_mcast_sta_del_async(u8 bssid, u16 hw_wcid, const u8 *sta_mac)
++{
++	struct hw_ctrl_mcast_sta_del_work *w;
++	struct workqueue_struct *wq;
++
++	if (!READ_ONCE(npu_mcast_initialized) ||
++	    !atomic_read(&shadow_active_cnt) ||
++	    bssid >= HW_CTRL_NPU_MCAST_BSSID_MAX ||
++	    !sta_mac)
++		return;
++
++	wq = READ_ONCE(mt_wifi_npu_mcast_wq);
++	if (!wq)
++		return;
++
++	w = kzalloc(sizeof(*w), GFP_ATOMIC);
++	if (!w)
++		return;
++
++	INIT_WORK(&w->work, hw_ctrl_npu_mcast_sta_del_work);
++	w->bssid = bssid;
++	w->hw_wcid = hw_wcid;
++	memcpy(w->sta_mac, sta_mac, ETH_ALEN);
++	if (!queue_work(wq, &w->work))
++		kfree(w);
++}
++
++void hw_ctrl_npu_mcast_init(void)
++{
++	mt_wifi_npu_mcast_wq = mt_alloc_workqueue("mt_wifi_npu_mcast",
++						  WQ_UNBOUND, 1);
++	if (mt_wifi_npu_mcast_wq)
++		WRITE_ONCE(npu_mcast_initialized, true);
++}
++
++void hw_ctrl_npu_mcast_exit(void)
++{
++	struct workqueue_struct *wq;
++
++	WRITE_ONCE(npu_mcast_initialized, false);
++	wq = xchg(&mt_wifi_npu_mcast_wq, NULL);
++	if (wq) {
++		mt_flush_workqueue(wq);
++		mt_destroy_workqueue(wq);
++	}
++
++	mutex_lock(&npu_mcast_op_mutex);
++	if (npu_mcast_driver_registered) {
++		hnat_wifi_mcast_driver_unregister();
++		npu_mcast_driver_registered = false;
++	}
++	hw_ctrl_npu_mcast_evict_locked(true, 0, WCID_INVALID, NULL, NULL);
++	mutex_unlock(&npu_mcast_op_mutex);
++}
+diff --git a/mt_wifi/hw_ctrl/hw_ctrl_ops_v2.c b/mt_wifi/hw_ctrl/hw_ctrl_ops_v2.c
+--- a/mt_wifi/hw_ctrl/hw_ctrl_ops_v2.c
++++ b/mt_wifi/hw_ctrl/hw_ctrl_ops_v2.c
+@@ -218,9 +218,14 @@ static NTSTATUS hw_ctrl_flow_v2_disconnt_act(struct WIFI_SYS_CTRL *wsys)
+ 
+ 	MTWF_DBG(NULL, DBG_CAT_HW, CATHW_HDEV_CTRL, DBG_LVL_INFO,
+ 		"wdev_idx=%d\n", wsys->wdev->wdev_idx);
+-	/*release ucast wcid on hw*/
+-	if (sta_rec->EnableFeature)
+-		AsicStaRecUpdate(ad, sta_rec);
++	/* Do not unlink the host record when the firmware rejected teardown. */
++	if (sta_rec->EnableFeature &&
++	    AsicStaRecUpdate(ad, sta_rec) != NDIS_STATUS_SUCCESS) {
++		MTWF_DBG(ad, DBG_CAT_HW, CATHW_HDEV_CTRL, DBG_LVL_ERROR,
++			"STARec teardown failed for WCID=%u\n", sta_rec->WlanIdx);
++		wifi_sys_op_unlock(wdev);
++		return NDIS_STATUS_FAILURE;
++	}
+ 
+ 	if (!wsys->skip_set_txop)
+ 		hw_set_tx_burst(ad, wdev, AC_BE, PRIO_DEFAULT, TXOP_0, 0);
+@@ -258,7 +263,9 @@ static NTSTATUS hw_ctrl_flow_v2_connt_act(struct WIFI_SYS_CTRL *wsys)
+ 	PEER_LINKUP_HWCTRL *lu_ctrl = (PEER_LINKUP_HWCTRL *)wsys->priv;
+ 	UINT16 txop_level = TXOP_0;
+ 	struct _STA_REC_CTRL_T *sta_rec = &wsys->StaRecCtrl;
++	struct _STA_REC_CTRL_T *old_sta_rec;
+ 	struct _RTMP_CHIP_CAP *cap = hc_get_chip_cap(ad->hdev_ctrl);
++	NTSTATUS status = NDIS_STATUS_SUCCESS;
+ 
+ 	MTWF_DBG(NULL, DBG_CAT_HW, CATHW_HDEV_CTRL, DBG_LVL_INFO,
+ 		"wdev_idx=%d\n", wsys->wdev->wdev_idx);
+@@ -267,14 +274,28 @@ static NTSTATUS hw_ctrl_flow_v2_connt_act(struct WIFI_SYS_CTRL *wsys)
+ 	* 1)if certification enable, directly do AsicStaRecUpdate for TGac/ax test;
+ 	* 2)if certification disable, we should check starec exist or not.
+ 	*/
+-	if (!ad->CommonCfg.wifi_cert && get_starec_by_wcid(ad, sta_rec->WlanIdx)) {
+-		/* reset psm to active */
++	old_sta_rec = get_starec_by_wcid(ad, sta_rec->WlanIdx);
++	if (!ad->CommonCfg.wifi_cert && old_sta_rec) {
++		/* A WCID may be reused by a different TR entry. */
++		if (old_sta_rec->priv != sta_rec->priv) {
++			MTWF_DBG(ad, DBG_CAT_HW, CATHW_HDEV_CTRL, DBG_LVL_ERROR,
++				"starec WCID=%d belongs to a different TR entry\n",
++				sta_rec->WlanIdx);
++			status = NDIS_STATUS_FAILURE;
++			goto end;
++		}
++		/* reset psm to active for the existing starec */
+ 		AsicSetWcidPsm(ad, sta_rec->WlanIdx, PWR_ACTIVE);
+ 		goto end;
+ 	}
+ 
+-	if (sta_rec->EnableFeature)
+-		AsicStaRecUpdate(ad, sta_rec);
++	if (sta_rec->EnableFeature &&
++		AsicStaRecUpdate(ad, sta_rec) != NDIS_STATUS_SUCCESS) {
++		MTWF_DBG(ad, DBG_CAT_HW, CATHW_HDEV_CTRL, DBG_LVL_ERROR,
++			"AsicStaRecUpdate failed for WCID=%d\n", sta_rec->WlanIdx);
++		status = NDIS_STATUS_FAILURE;
++		goto end;
++	}
+ 
+ 	/*update sta_rec to tr_entry*/
+ 	wifi_sys_update_starec(ad, sta_rec);
+@@ -292,7 +313,7 @@ end:
+ 	if (lu_ctrl)
+ 		os_free_mem(lu_ctrl);
+ 
+-	return NDIS_STATUS_SUCCESS;
++	return status;
+ }
+ 
+ /*
+diff --git a/mt_wifi/hw_ctrl/hwifi_main.c b/mt_wifi/hw_ctrl/hwifi_main.c
+--- a/mt_wifi/hw_ctrl/hwifi_main.c
++++ b/mt_wifi/hw_ctrl/hwifi_main.c
+@@ -12,6 +12,7 @@
+ */
+ 
+ #include "rt_config.h"
++#include "sta_lifetime.h"
+ #include "hdev/hdev.h"
+ #include "os/hwifi_main.h"
+ #include "hdev/hdev.h"
+@@ -106,6 +107,24 @@ err:
+ }
+ 
+ 
++static void hwifi_free_sta(struct rcu_head *head);
++
++/* The hardware IDR pins this WCID until remove_sta. Check the shared
++ * software row before writing any of its embedded TR fields.
++ */
++static bool hwifi_row_busy(struct _RTMP_ADAPTER *ad, u32 wcid)
++{
++	bool busy;
++
++	if (wcid >= PD_GET_HW_WTBL_MAX(ad->physical_dev))
++		return true;
++	NdisAcquireSpinLock(ad->MacTabLock);
++	busy = !IS_ENTRY_NONE(entry_get(ad, wcid)) ||
++		sta_unlink_busy(ad, wcid);
++	NdisReleaseSpinLock(ad->MacTabLock);
++	return busy;
++}
++
+ static u16
+ hwifi_add_sta(struct _RTMP_ADAPTER *ad, struct wifi_dev *wdev,
+ 	BOOLEAN is_A4, BOOLEAN is_apcli, uint16_t mld_sta_idx)
+@@ -156,6 +175,11 @@ hwifi_add_sta(struct _RTMP_ADAPTER *ad, struct wifi_dev *wdev,
+ 				return  -ENOMEM;
+ 			}
+ 
++			if (hwifi_row_busy(ad, sw_wcid)) {
++				os_idr_unregister(&ph_dev->sw_uwtbl_mgmt, sw_wcid);
++				STA_TRACE(ad, sw_wcid, ST_BUSY, 0, mld_sta_idx, U8_MAX);
++				return -EBUSY;
++			}
+ 			sta = tr_entry_get(ad, sw_wcid);
+ 
+ 			sta->mac_sta = mac_sta;
+@@ -199,9 +223,6 @@ hwifi_add_sta(struct _RTMP_ADAPTER *ad, struct wifi_dev *wdev,
+ 
+ 	sw_wcid = hw_wcid = mac_sta->link_wcid;
+ 
+-	/*update to original mac driver*/
+-	sta = tr_entry_get(ad, sw_wcid);
+-
+ #ifdef SW_CONNECT_SUPPORT
+ 	if (hc_is_sw_sta_enable(ad)) {
+ 		if (is_add_sw_dummy_path) {
+@@ -213,7 +234,12 @@ hwifi_add_sta(struct _RTMP_ADAPTER *ad, struct wifi_dev *wdev,
+ 				MTWF_DBG(ad, DBG_CAT_HIF, CATHIF_HWIFI, DBG_LVL_ERROR,
+ 					"!!!SW WTBL FULL!!! : band_idx=%d, ad->MacTab->Size=%d, ref_cnt=%d\n",
+ 					hw->band_idx, ad->MacTab->Size, atomic_read(&mac_sta->sw_dummy_sta_ref_cnt));
+-				goto err;
++				goto undo_hw;
++			}
++
++			if (hwifi_row_busy(ad, sw_wcid)) {
++				os_idr_unregister(&ph_dev->sw_uwtbl_mgmt, sw_wcid);
++				goto busy;
+ 			}
+ 
+ 			/* s/w entry of dummy */
+@@ -225,7 +251,11 @@ hwifi_add_sta(struct _RTMP_ADAPTER *ad, struct wifi_dev *wdev,
+ 			hc_add_dummy_sta(ad, (void *)mac_sta);
+ 		}
+ 	}
++	if (!mac_sta->is_dummy_role)
+ #endif /* SW_CONNECT_SUPPORT */
++		if (hwifi_row_busy(ad, sw_wcid))
++			goto busy;
++	sta = tr_entry_get(ad, sw_wcid);
+ 
+ 	sta->mac_sta = mac_sta;
+ 	sta->wcid = sw_wcid;
+@@ -243,6 +273,23 @@ hwifi_add_sta(struct _RTMP_ADAPTER *ad, struct wifi_dev *wdev,
+ 
+ 	return sta->wcid;
+ 
++busy:
++	ret = -EBUSY;
++#ifdef SW_CONNECT_SUPPORT
++undo_hw:
++#endif
++	/* Do not look up mac_sta through the occupied TR row. */
++	{
++		int result = mac_dev->ops->remove_sta(hw, mac_bss, mac_sta);
++
++		STA_TRACE(ad, sw_wcid, ST_BUSY, result, mld_sta_idx, U8_MAX);
++		if (!result)
++			mt_call_rcu(&mac_sta->rcu, hwifi_free_sta);
++		else
++			MTWF_DBG(ad, DBG_CAT_HIF, CATHIF_HWIFI, DBG_LVL_ERROR,
++				"WCID %u rollback failed (%d)\n", sw_wcid, result);
++	}
++	return ret;
+ err:
+ 	MTWF_DBG(ad, DBG_CAT_HIF, CATHIF_HWIFI, DBG_LVL_ERROR, "create sta fail\n");
+ 	if (mac_sta) {
+@@ -324,8 +371,14 @@ hwifi_remove_sta(struct _RTMP_ADAPTER *ad, struct wifi_dev *wdev, u16 sta_idx)
+ 	rcu_assign_pointer(sta->mac_sta, NULL);
+ 
+ 	ret = mac_dev->ops->remove_sta(hw, mac_bss, mac_sta);
+-	if (ret)
+-		goto err;
++	if (ret) {
++		/* MLD unlink failures retain ownership. The MAC row is quarantined
++		 * until the hardware-only retry commits; never free a live owner.
++		 */
++		if (mac_sta->sta_type == MAC_STA_TYPE_MLD && sta_unlink_busy(ad, sta_idx))
++			rcu_assign_pointer(sta->mac_sta, mac_sta);
++		return ret;
++	}
+ 
+ 	mt_call_rcu(&mac_sta->rcu, hwifi_free_sta);
+ 	return 0;
+@@ -501,7 +554,7 @@ static int hwifi_update_wdev(struct wifi_dev *wdev)
+ 	struct _RTMP_ADAPTER *ad = (struct _RTMP_ADAPTER *) wdev->sys_handle;
+ 	struct mtk_mac_bss *mac_bss = (struct mtk_mac_bss *)wdev->pHObj;
+ 
+-	MTWF_DBG(ad, DBG_CAT_HIF, CATHIF_HWIFI, DBG_LVL_WARN, "(caller:%pS), wdev(%d).\n",
++	MTWF_DBG(ad, DBG_CAT_HIF, CATHIF_HWIFI, DBG_LVL_INFO, "(caller:%pS), wdev(%d).\n",
+ 			 OS_TRACE, wdev->wdev_idx);
+ 
+ 	if (mac_bss) {
+@@ -578,7 +631,7 @@ hwifi_add_interface(struct _RTMP_ADAPTER *ad, struct wifi_dev *wdev)
+ #endif /* CONFIG_AP_SUPPORT */
+ #endif /* DOT11_EHT_BE */
+ 
+-	MTWF_DBG(ad, DBG_CAT_INIT, CATINIT_INTF, DBG_LVL_WARN, "(caller:%pS), wdev(%d,%s).\n",
++	MTWF_DBG(ad, DBG_CAT_INIT, CATINIT_INTF, DBG_LVL_INFO, "(caller:%pS), wdev(%d,%s).\n",
+ 			 OS_TRACE, wdev->wdev_idx, RtmpOsGetNetDevName(wdev->if_dev));
+ 
+ 	mac_bss = kzalloc(sizeof(*mac_bss) + hw->bss_priv_size, GFP_KERNEL);
+@@ -1228,7 +1281,7 @@ hwifi_set_wed_rmvl_per_sta(struct _RTMP_ADAPTER *ad, u16 wcid, u8 remove_vlan)
+ 	struct mtk_mac_dev *mac_dev = pad_to_mac_dev(ad);
+ 
+ 	return mac_dev->ops->set_pao_sta_info(&mac_dev->hw, wcid,
+-		WED_PAO_NUM_LEN_SET_TO_DEFAULT, WED_PAO_NUM_LEN_SET_TO_DEFAULT,
++		WED_PAO_NUM_LEN_SKIP, WED_PAO_NUM_LEN_SKIP,
+ 		remove_vlan, WED_PAO_HDRT_SET_TO_DEFAULT);
+ }
+ 
+@@ -1273,6 +1326,7 @@ hwifi_mcu_tx(struct _RTMP_ADAPTER *ad, struct cmd_msg *msg)
+ 	struct _CMD_ATTRIBUTE *attr;
+ 	struct sk_buff *skb;
+ 	char *buf = NULL;
++	u32 rx_buf_len = 2048;
+ 	int ret = NDIS_STATUS_SUCCESS;
+ 	struct mtk_mac_mcu_msg mcu_msg = {0};
+ 
+@@ -1304,7 +1358,7 @@ hwifi_mcu_tx(struct _RTMP_ADAPTER *ad, struct cmd_msg *msg)
+ #endif /* WIFI_UNIFIED_COMMAND */
+ 
+ 	/*TxPowerInfo show all rate power, the pkt length is 1262 for bellwether.*/
+-	os_alloc_mem(NULL, (UCHAR **)&buf, 2048);
++	os_alloc_mem(NULL, (UCHAR **)&buf, rx_buf_len);
+ 	if (buf == NULL) {
+ 		MTWF_DBG(NULL, DBG_CAT_HIF, CATHIF_HWIFI, DBG_LVL_ERROR,
+ 			"can not allocate buf[1024]\n");
+@@ -1321,6 +1375,7 @@ hwifi_mcu_tx(struct _RTMP_ADAPTER *ad, struct cmd_msg *msg)
+ #endif /* WIFI_UNIFIED_COMMAND */
+ 
+ 	mcu_msg.rx_data = buf;
++	mcu_msg.rx_len = rx_buf_len;
+ 
+ 	ret = mcu_dest_trans(attr->mcu_dest, &mcu_msg.dest);
+ 
+@@ -1961,8 +2016,10 @@ hwifi_tx_data(struct _RTMP_ADAPTER *ad, struct _TX_BLK *tx_blk)
+ 	struct mtk_mac_txq *txq;
+ 	int ret;
+ 
+-	if (!wdev || !entry)
+-		goto err;
++	if (!wdev || !entry) {
++		MTWF_DBG(ad, DBG_CAT_TX, CATTX_DATA, DBG_LVL_ERROR, "tx fail!\n");
++		return -EINVAL;
++	}
+ 
+ 	mt_rcu_read_lock();
+ 	bss = wdev->pHObj;
+@@ -2643,6 +2700,11 @@ mtk_mac_hw_register(void *hw_dev, struct mtk_mac_hw *hw)
+ 		goto err;
+ 	}
+ 
++	ret = sta_domain_attach(ad);
++	if (ret)
++		goto err;
++	ret = -ENOMEM;
++
+ #ifdef MTK_FE_RESET_RECOVER
+ 	device = ad->physical_dev;
+ 	pErrRecoveryCtrl = &device->ErrRecoveryCtl;
+@@ -2704,11 +2766,36 @@ mtk_mac_hw_unregister(struct mtk_mac_hw *hw)
+ 	struct net_device *net_dev = ad->net_dev;
+ #ifdef MTK_FE_RESET_RECOVER
+ 	struct physical_device *device = ad->physical_dev;
+-	P_ERR_RECOVERY_CTRL_T pErrRecoveryCtrl = &device->ErrRecoveryCtl;
+-	struct mtk_notifier_block *mtk_nb = &pErrRecoveryCtrl->mtk_nb;
+ 
+-	if (mtk_nb->priv == ad)
+-		mtk_fe_reset_notifier_exit(device);
++	if (device) {
++		P_ERR_RECOVERY_CTRL_T pErrRecoveryCtrl = &device->ErrRecoveryCtl;
++		struct mtk_notifier_block *mtk_nb = &pErrRecoveryCtrl->mtk_nb;
++
++		if (mtk_nb->priv == ad) {
++			RTMP_ADAPTER *pAd_list[MAX_NUM_OF_INF] = {NULL};
++			RTMP_ADAPTER *next_ad = NULL;
++			int i, pAd_num;
++
++			pAd_num = ser_get_all_pAd_by_chipid_hwid(pAd_list,
++								 device->chip_id,
++								 device->hw_id);
++			for (i = 0; i < pAd_num; i++) {
++				if (pAd_list[i] && pAd_list[i] != ad &&
++				    pAd_list[i]->net_dev) {
++					next_ad = pAd_list[i];
++					break;
++				}
++			}
++			if (next_ad) {
++				rtnl_lock();
++				if (mtk_nb->priv == ad)
++					mtk_nb->priv = next_ad;
++				rtnl_unlock();
++			} else {
++				mtk_fe_reset_notifier_exit(device);
++			}
++		}
++	}
+ #endif
+ 
+ 	MTWF_DBG(ad, DBG_CAT_HIF, CATHIF_HWIFI, DBG_LVL_NOTICE,
+@@ -2721,6 +2808,7 @@ mtk_mac_hw_unregister(struct mtk_mac_hw *hw)
+ #endif /* CONFIG_MTK_CONNSYS_DEDICATED_LOG_PATH */
+ #endif /* CFG_MTK_SUPPORT_ANDROID_WMT */
+ 
++	sta_domain_retire(ad);
+ 	RtmpPhyNetDevExit(ad, net_dev);
+ #ifndef RT_CFG80211_SUPPORT
+ 	RtmpOSNetDevFree(net_dev);
+@@ -2743,3 +2831,20 @@ mtk_rx_ser_event(
+ #endif
+ }
+ EXPORT_SYMBOL(mtk_rx_ser_event);
++
++static DEFINE_PER_CPU(struct napi_struct *, mtk_mac_active_rx_napi);
++
++void mtk_mac_set_active_rx_napi(struct napi_struct *napi)
++{
++	__this_cpu_write(mtk_mac_active_rx_napi, napi);
++}
++EXPORT_SYMBOL(mtk_mac_set_active_rx_napi);
++
++struct napi_struct *mtk_mac_get_active_rx_napi(void)
++{
++	/* Only expose the NAPI context inside active BH/softirq poll execution. */
++	if (unlikely(!in_serving_softirq()))
++		return NULL;
++	return __this_cpu_read(mtk_mac_active_rx_napi);
++}
++EXPORT_SYMBOL(mtk_mac_get_active_rx_napi);
+diff --git a/mt_wifi/hw_ctrl/phy/rate_ctrl/ra_wrapper_embedded.c b/mt_wifi/hw_ctrl/phy/rate_ctrl/ra_wrapper_embedded.c
+--- a/mt_wifi/hw_ctrl/phy/rate_ctrl/ra_wrapper_embedded.c
++++ b/mt_wifi/hw_ctrl/phy/rate_ctrl/ra_wrapper_embedded.c
+@@ -1026,9 +1026,8 @@ VOID RTMPSetSupportMCS(
+ 	IN BOOLEAN has_ht_cap
+ )
+ {
+-	POS_COOKIE pObj = (POS_COOKIE) pAd->OS_Cookie;
+-	struct wifi_dev *wdev = get_wdev_by_ioctl_idx_and_iftype(pAd, pObj->ioctl_if, pObj->ioctl_if_type);
+-	UCHAR cfg_ht_bw = wlan_config_get_ht_bw(wdev);
++	struct wifi_dev *wdev = (pEntry) ? pEntry->wdev : NULL;
++	UCHAR cfg_ht_bw = (wdev) ? wlan_config_get_ht_bw(wdev) : HT_BW_20;
+ 
+ 	UCHAR idx, sum_rate_len = 0;
+ 	UCHAR sum_rate[MAX_LEN_OF_SUPPORTED_RATES];
+@@ -1052,6 +1051,7 @@ VOID RTMPSetSupportMCS(
+ 			MTWF_DBG(pAd, DBG_CAT_RA, CATRA_CFG, DBG_LVL_WARN,
+ 				"wrong SUPP RATES., Len=%d\n", sup_rate_len);
+ 			sup_rate_len = 8;
++			sum_rate_len = 8;
+ 		}
+ 	}
+ 
+diff --git a/mt_wifi/hw_ctrl/physical_device.c b/mt_wifi/hw_ctrl/physical_device.c
+--- a/mt_wifi/hw_ctrl/physical_device.c
++++ b/mt_wifi/hw_ctrl/physical_device.c
+@@ -21,6 +21,7 @@
+ 
+ */
+ #include	"rt_config.h"
++#include "hw_ctrl_npu_mcast.h"
+ 
+ /*******************************************************************************
+  *                           P R I V A T E   D A T A
+@@ -418,6 +419,31 @@ physical_device_get_first_up_mac_adapter(VOID *physical_dev)
+ 	return pAd;
+ }
+ 
++int
++physical_device_get_active_mac_adapter_cnt(void)
++{
++	struct physical_device_node *device_node;
++	struct physical_device *device;
++	struct mac_ad_node *mac_ad_node;
++	int active_cnt = 0;
++
++	OS_SEM_LOCK(&physical_device_list_lock);
++	for (device_node = (struct physical_device_node *)physical_device_list.pHead;
++		device_node;
++		device_node = (struct physical_device_node *)device_node->pNext) {
++		device = &device_node->device_entry;
++		for (mac_ad_node = (struct mac_ad_node *)device->mac_ad_list.pHead;
++			mac_ad_node;
++			mac_ad_node = (struct mac_ad_node *)mac_ad_node->pNext) {
++			if (mac_ad_node->ad && VIRTUAL_IF_NUM(mac_ad_node->ad) != 0)
++				active_cnt++;
++		}
++	}
++	OS_SEM_UNLOCK(&physical_device_list_lock);
++
++	return active_cnt;
++}
++
+ /**
+  * @brief Get the list of MAC adapters associated with a specific chip ID and hardware ID.
+  *
+@@ -862,6 +888,7 @@ physical_device_add_main_device(void *hw_dev, u32 chip_id, unsigned long hw_flag
+ 
+ 	MTWF_PRINT("%s: add physical device obj %p, device(=%p), index(=%d), chip=(0x%x)!\n",
+ 		__func__, device_node, device->hw_dev, device->device_idx, device->chip_id);
++	hw_ctrl_npu_mcast_sync_dev_count(physical_device_get_dev_num());
+ 	return TRUE;
+ }
+ EXPORT_SYMBOL(physical_device_add_main_device);
+@@ -908,9 +935,21 @@ physical_device_remove_main_device(void *physical_dev)
+ 	delEntryList(device_list, (RT_LIST_ENTRY *)device_node);
+ 	OS_SEM_UNLOCK(&physical_device_list_lock);
+ 	vfree(device_node);
++	hw_ctrl_npu_mcast_sync_dev_count(physical_device_get_dev_num());
+ 	return;
+ }
+ 
++u32 physical_device_get_dev_num(void)
++{
++	u32 cnt;
++
++	OS_SEM_LOCK(&physical_device_list_lock);
++	cnt = physical_device_list.size;
++	OS_SEM_UNLOCK(&physical_device_list_lock);
++
++	return cnt;
++}
++
+ /**
+  * @brief Add a MAC adapter to the device's MAC adapter list.
+  *
+@@ -1228,6 +1267,7 @@ void physical_device_all_timer_list_release(void *ph_dev_obj)
+ 	}
+ 	/* reset TimerList */
+ 	initList(pRscList);
++	atomic_set(&PD_GET_BA_CTRL_PTR(ph_dev)->SetFlushTimer, -1);
+ 	RTMP_SPIN_UNLOCK_IRQRESTORE(&ph_dev->TimerSemLock, &flags);
+ }
+ 
+diff --git a/mt_wifi/hw_ctrl/physical_device_workq.c b/mt_wifi/hw_ctrl/physical_device_workq.c
+--- a/mt_wifi/hw_ctrl/physical_device_workq.c
++++ b/mt_wifi/hw_ctrl/physical_device_workq.c
+@@ -21,6 +21,7 @@
+ 
+ */
+ #include "rt_config.h"
++#include "sta_lifetime.h"
+ 
+ /*******************************************************************************
+  *                           P R I V A T E   D A T A
+@@ -57,14 +58,49 @@ struct physical_device_workq_handler {
+ static u32 physical_device_workq_delete_entry(
+ 	struct _RTMP_ADAPTER *ad, struct wifi_dev *wdev, u8 *data, u16 data_len)
+ {
+-	if (ad && data) {
+-		UINT16 wcid = 0;
++	struct sta_delete_token token;
++	MAC_TABLE_ENTRY *entry;
++	u16 wcid;
++	bool matches, recovered = false;
++	u8 result = 0;
+ 
+-		wcid = *((UINT16 *)data);
+-		MacTableDeleteEntry(ad, wcid, (data + 2));
+-		return NDIS_STATUS_SUCCESS;
+-	} else
++	if (!ad || !data || data_len != sizeof(token))
++		return NDIS_STATUS_FAILURE;
++	memcpy(&token, data, sizeof(token));
++	wcid = token.wcid;
++	if (!wcid || !VALID_UCAST_ENTRY_WCID(ad, wcid) || token.dev != sta_domain(ad))
+ 		return NDIS_STATUS_FAILURE;
++
++	NdisAcquireSpinLock(ad->MacTabLock);
++	entry = entry_get(ad, wcid);
++	matches = !IS_ENTRY_NONE(entry) && entry->pAd == ad &&
++		entry->EntryDelState == ENTRY_STATE_SYNC &&
++		sta_delete_owner_matches(token.dev, wcid, token.owner) &&
++		MAC_ADDR_EQUAL(entry->Addr, token.addr) &&
++		sta_allocation_id(token.dev, wcid) == token.allocation &&
++		sta_binding_id(token.dev, wcid) == token.binding &&
++		sta_mld_epoch(token.dev, wcid, U16_MAX) == token.epoch;
++	NdisReleaseSpinLock(ad->MacTabLock);
++	if (matches)
++		result = sta_delete_queued(ad, wcid, token.addr, token.dev,
++			token.allocation, token.epoch, token.binding);
++	else
++		STA_TRACE(ad, wcid, ST_STALE, token.allocation, U16_MAX, U8_MAX);
++
++	/* A rebind invalidates execution, but not our ownership of the old SYNC. */
++	NdisAcquireSpinLock(ad->MacTabLock);
++	entry = entry_get(ad, wcid);
++	if (sta_delete_owner_finish(token.dev, wcid, token.owner) &&
++	    !IS_ENTRY_NONE(entry) && entry->pAd == ad &&
++	    sta_allocation_id(token.dev, wcid) == token.allocation &&
++	    entry->EntryDelState == ENTRY_STATE_SYNC) {
++		entry->EntryDelState = ENTRY_STATE_NONE;
++		recovered = true;
++	}
++	NdisReleaseSpinLock(ad->MacTabLock);
++	STA_TRACE(ad, wcid, recovered ? ST_DEL_RECOVER : ST_DEL_FINISH,
++		(u32)token.owner, U16_MAX, U8_MAX);
++	return !matches || result ? NDIS_STATUS_SUCCESS : NDIS_STATUS_FAILURE;
+ }
+ 
+ /**
+@@ -136,6 +172,8 @@ static void physical_device_workq_handle(
+ 		os_free_mem(data);
+ 		count++;
+ 	}
++	if (count == MAX_HANDLE_COUNT)
++		mt_queue_delayed_work(ph_dev->ph_dev_wq, &ph_dev->ph_dev_work, 0);
+ }
+ 
+ /**
+@@ -258,7 +296,7 @@ void physical_device_workq_exit(
+  * @param data_len The length of the data in bytes
+  * @param schedule_now Flag indicating whether to schedule the job immediately
+  */
+-void physical_device_workq_add_job(
++bool physical_device_workq_add_job(
+ 	struct _RTMP_ADAPTER *mac_ad,
+ 	struct wifi_dev *wdev,
+ 	u32 tag_id,
+@@ -273,7 +311,7 @@ void physical_device_workq_add_job(
+ 	if (ph_dev->ph_dev_wq == NULL) {
+ 		MTWF_DBG(NULL, DBG_CAT_INIT, CATINIT_TASK, DBG_LVL_INFO,
+ 				 "no workqueue.....\n");
+-		return;
++		return false;
+ 	}
+ 
+ 	item_size = sizeof(struct physical_device_workq_item) + data_len;
+@@ -287,11 +325,20 @@ void physical_device_workq_add_job(
+ 		item->wdev = wdev;
+ 		item->tag_id = tag_id;
+ 		OS_SEM_LOCK(&ph_dev->ph_dev_wq_lock);
++#ifdef HWIFI_SUPPORT
++		if (sta_domain_stopping(mac_ad)) {
++			OS_SEM_UNLOCK(&ph_dev->ph_dev_wq_lock);
++			os_free_mem(item);
++			return false;
++		}
++#endif
+ 		insertTailList(&ph_dev->ph_dev_work_list, (RT_LIST_ENTRY *)item);
+ 		OS_SEM_UNLOCK(&ph_dev->ph_dev_wq_lock);
+-	}
++	} else
++		return false;
+ 	if (schedule_now == TRUE)
+ 		mt_queue_delayed_work(ph_dev->ph_dev_wq, &ph_dev->ph_dev_work, 0);
++	return true;
+ }
+ 
+ /**
+@@ -342,3 +389,30 @@ INT physical_device_workq_show_info(struct _RTMP_ADAPTER *mac_ad, RTMP_STRING *a
+ 	return TRUE;
+ }
+ 
++#ifdef HWIFI_SUPPORT
++/* Remove unscheduled jobs as well. Other adapters share this workqueue. */
++void sta_quiesce_jobs(RTMP_ADAPTER *ad)
++{
++	struct physical_device *pd = ad->physical_dev;
++	struct physical_device_workq_item *item, *next;
++	LIST_HEADER discard;
++
++	if (!pd || !pd->ph_dev_wq)
++		return;
++	initList(&discard);
++	OS_SEM_LOCK(&pd->ph_dev_wq_lock);
++	sta_domain_stop(ad);
++	item = (struct physical_device_workq_item *)pd->ph_dev_work_list.pHead;
++	for (; item; item = next) {
++		next = item->pNext;
++		if (item->mac_ad != ad)
++			continue;
++		delEntryList(&pd->ph_dev_work_list, (RT_LIST_ENTRY *)item);
++		item->pNext = NULL;
++		insertTailList(&discard, (RT_LIST_ENTRY *)item);
++	}
++	OS_SEM_UNLOCK(&pd->ph_dev_wq_lock);
++	physical_device_workq_clear_list(&discard);
++	mt_flush_workqueue(pd->ph_dev_wq);
++}
++#endif
+diff --git a/mt_wifi/hw_ctrl/pp_cmd.c b/mt_wifi/hw_ctrl/pp_cmd.c
+--- a/mt_wifi/hw_ctrl/pp_cmd.c
++++ b/mt_wifi/hw_ctrl/pp_cmd.c
+@@ -186,7 +186,7 @@ INT set_pp_on_off_ctrl(IN PRTMP_ADAPTER pAd, UINT8 band_idx, UINT8 enable)
+ 		status = NDIS_STATUS_FAILURE;
+ 
+ 	if (status == NDIS_STATUS_SUCCESS)
+-		MTWF_DBG(pAd, DBG_CAT_CFG, CATCFG_PP, DBG_LVL_WARN,
++		MTWF_DBG(pAd, DBG_CAT_CFG, CATCFG_PP, DBG_LVL_INFO,
+ 		"band(%d),enable(%d) success!\n", band_idx, enable);
+ 	else
+ 		MTWF_DBG(pAd, DBG_CAT_CFG, CATCFG_PP, DBG_LVL_ERROR,
+@@ -325,7 +325,7 @@ INT pp_mu_ctrl_init(IN PRTMP_ADAPTER pAd)
+ 		return NDIS_STATUS_FAILURE;
+ 	}
+ 
+-	MTWF_DBG(pAd, DBG_CAT_CFG, CATCFG_PP, DBG_LVL_WARN, "%s:: bitmap(%d),value=(%d)\n", __func__, bitmap, value);
++	MTWF_DBG(pAd, DBG_CAT_CFG, CATCFG_PP, DBG_LVL_INFO, "%s:: bitmap(%d),value=(%d)\n", __func__, bitmap, value);
+ 
+ 	os_zero_mem(&pp_cmd_cap, sizeof(PP_CMD_T));
+ 	pp_cmd_cap.cmd_sub_id = PP_CMD_SET_PP_MU_CTRL;
+@@ -340,7 +340,7 @@ INT pp_mu_ctrl_init(IN PRTMP_ADAPTER pAd)
+ 		status = NDIS_STATUS_FAILURE;
+ 
+ 	if (status == NDIS_STATUS_SUCCESS)
+-		MTWF_DBG(pAd, DBG_CAT_CFG, CATCFG_PP, DBG_LVL_WARN, "%s:: init success!\n", __func__);
++		MTWF_DBG(pAd, DBG_CAT_CFG, CATCFG_PP, DBG_LVL_INFO, "%s:: init success!\n", __func__);
+ 	else
+ 		MTWF_DBG(pAd, DBG_CAT_CFG, CATCFG_PP, DBG_LVL_ERROR, "%s:: init failed!\n", __func__);
+ 
+diff --git a/mt_wifi/hw_ctrl/ser_mngr/ser_mngr.c b/mt_wifi/hw_ctrl/ser_mngr/ser_mngr.c
+--- a/mt_wifi/hw_ctrl/ser_mngr/ser_mngr.c
++++ b/mt_wifi/hw_ctrl/ser_mngr/ser_mngr.c
+@@ -306,16 +306,20 @@ void ser_ack_event(
+ 
+ 	if (ack_event > BIT(10)) {
+ #ifdef MTK_FE_RESET_RECOVER
+-		pAd2 = ser_get_fe_pAd_by_mainpAd(main_pAd);
+ 		rtnl_lock();
+-		if (ack_event == FE_WIFI_RESET_DONE)
+-			call_netdevice_notifiers(MTK_WIFI_RESET_DONE, pAd2->net_dev);
+-		if (ack_event == FE_WIFI_TARFFIC_DONE)
+-			call_netdevice_notifiers(MTK_FE_STOP_TRAFFIC_DONE, pAd2->net_dev);
+-		if (ack_event == FE_WIFI_TARFFIC_DONE_FAIL)
+-			call_netdevice_notifiers(MTK_FE_STOP_TRAFFIC_DONE_FAIL, pAd2->net_dev);
+-		if (ack_event == FE_WIFI_WDMA_FAIL_RESET)
+-			call_netdevice_notifiers(MTK_FE_START_RESET_INIT, pAd2->net_dev);
++		pAd2 = ser_get_fe_pAd_by_mainpAd(main_pAd);
++		if (pAd2 && pAd2->net_dev) {
++			if (ack_event == FE_WIFI_RESET_DONE)
++				call_netdevice_notifiers(MTK_WIFI_RESET_DONE, pAd2->net_dev);
++			else if (ack_event == FE_WIFI_TARFFIC_DONE)
++				call_netdevice_notifiers(MTK_FE_STOP_TRAFFIC_DONE, pAd2->net_dev);
++			else if (ack_event == FE_WIFI_TARFFIC_DONE_FAIL)
++				call_netdevice_notifiers(MTK_FE_STOP_TRAFFIC_DONE_FAIL, pAd2->net_dev);
++			else if (ack_event == FE_WIFI_WDMA_FAIL_RESET)
++				call_netdevice_notifiers(MTK_FE_START_RESET_INIT, pAd2->net_dev);
++			else if (ack_event == FE_WIFI_L1SER_DONE)
++				call_netdevice_notifiers(MTK_WIFI_L1SER_DONE, pAd2->net_dev);
++		}
+ 		rtnl_unlock();
+ #endif
+ 	} else {
+@@ -561,6 +565,51 @@ int ser_get_all_pAd_by_chipid_hwid(
+ 	return pAd_num;
+ }
+ 
++void ser_replay_pao_rmvl(
++	struct _RTMP_ADAPTER *pAd_list[],
++	int pAd_num,
++	UINT32 started_mask)
++{
++#ifdef WHNAT_SUPPORT
++	int i;
++
++	for (i = 0; i < pAd_num; i++) {
++		struct _RTMP_ADAPTER *pAd = pAd_list[i];
++		UINT16 max_wcid, wcid;
++
++		if (!pAd || i >= 32)
++			continue;
++		if (started_mask ? !(started_mask & BIT(i)) :
++		    !RTMP_TEST_FLAG(pAd, fRTMP_ADAPTER_START_UP))
++			continue;
++		if (!pAd->physical_dev || !PD_GET_WHNAT_ENABLE(pAd->physical_dev) ||
++		    !pAd->MacTab || !pAd->MacTabLock)
++			continue;
++
++		max_wcid = GET_MAX_UCAST_NUM(pAd);
++		NdisAcquireSpinLock(pAd->MacTabLock);
++		for (wcid = 0; wcid < max_wcid; wcid++) {
++			struct _MAC_TABLE_ENTRY *entry = entry_get(pAd, wcid);
++			u8 remove_vlan = TRUE;
++
++			if (!entry || IS_ENTRY_NONE(entry) || IS_ENTRY_MCAST(entry) ||
++			    !entry->wdev)
++				continue;
++#if defined(VLAN_SUPPORT) || defined(APCLI_AS_WDS_STA_SUPPORT) || defined(MBSS_AS_WDS_AP_SUPPORT)
++			if (entry->wdev->bVLAN_Tag)
++				remove_vlan = FALSE;
++#endif
++#ifdef MAP_R2
++			if (IS_MAP_R2_ENABLE(pAd))
++				remove_vlan = FALSE;
++#endif
++			hc_set_wed_rmvl_per_sta(pAd, entry->wcid, remove_vlan);
++		}
++		NdisReleaseSpinLock(pAd->MacTabLock);
++	}
++#endif
++}
++
+ #ifdef MTK_FE_RESET_RECOVER
+ struct _RTMP_ADAPTER *
+ ser_get_fe_pAd_by_mainpAd(struct _RTMP_ADAPTER *ad)
+@@ -577,6 +626,20 @@ ser_get_fe_pAd_by_mainpAd(struct _RTMP_ADAPTER *ad)
+ 
+ 	return fe_pAd;
+ }
++
++struct _RTMP_ADAPTER *
++ser_pick_active_pAd(struct _RTMP_ADAPTER *pAd_list[], int pAd_num)
++{
++	int i;
++
++	for (i = 0; i < pAd_num; i++) {
++		if (pAd_list[i] &&
++		    RTMP_TEST_FLAG(pAd_list[i], fRTMP_ADAPTER_START_UP))
++			return pAd_list[i];
++	}
++
++	return pAd_num > 0 ? pAd_list[0] : NULL;
++}
+ #endif
+ 
+ void ser_dump_ser_stat(
+@@ -760,6 +823,81 @@ static void ser_free_event_cb(
+ #endif
+ 
+ 
++VOID ser_latch_terminal_failure(struct ser_cb_t *ser_cb, UINT8 failed_state, INT32 err)
++{
++	struct ser_ctrl_t *_ser_ctrl = ser_get_ser_ctrl();
++	NDIS_SPIN_LOCK *lock = &_ser_ctrl->cb_lsit_lock;
++	unsigned long flags;
++
++	if (!ser_cb)
++		return;
++
++	RTMP_SPIN_LOCK_IRQSAVE(lock, &flags);
++	ser_cb->terminal_failed = TRUE;
++	ser_cb->failed_state = failed_state;
++	ser_cb->last_err = err;
++	RTMP_SPIN_UNLOCK_IRQRESTORE(lock, &flags);
++}
++
++BOOLEAN ser_is_terminal_failed(struct ser_cb_t *ser_cb)
++{
++	struct ser_ctrl_t *_ser_ctrl = ser_get_ser_ctrl();
++	NDIS_SPIN_LOCK *lock = &_ser_ctrl->cb_lsit_lock;
++	unsigned long flags;
++	BOOLEAN failed = FALSE;
++
++	if (!ser_cb)
++		return FALSE;
++
++	RTMP_SPIN_LOCK_IRQSAVE(lock, &flags);
++	failed = ser_cb->terminal_failed;
++	RTMP_SPIN_UNLOCK_IRQRESTORE(lock, &flags);
++
++	return failed;
++}
++
++VOID ser_clear_terminal_failure(struct ser_cb_t *ser_cb)
++{
++	struct ser_ctrl_t *_ser_ctrl = ser_get_ser_ctrl();
++	NDIS_SPIN_LOCK *lock = &_ser_ctrl->cb_lsit_lock;
++	struct ser_cb_t *iter_cb = NULL;
++	unsigned long flags;
++
++	if (!ser_cb)
++		return;
++
++	RTMP_SPIN_LOCK_IRQSAVE(lock, &flags);
++	ser_cb->terminal_failed = FALSE;
++	ser_cb->failed_state = 0;
++	ser_cb->last_err = 0;
++	if (ser_cb->ser_level == SER_LV_1_0) {
++		ser_cb->ser_state = SER_LV_1_0_STATE_STOP_IDLE;
++		ser_cb->started_mask = 0;
++#ifdef MTK_FE_RESET_RECOVER
++		ser_cb->fe_l1ser_ack_pending = FALSE;
++		ser_cb->need_reset = FALSE;
++#endif
++	}
++
++	DlListForEach(iter_cb, &_ser_ctrl->ser_cb_list, struct ser_cb_t, list) {
++		if (iter_cb->chip_id == ser_cb->chip_id &&
++		    iter_cb->hw_id == ser_cb->hw_id) {
++			iter_cb->terminal_failed = FALSE;
++			iter_cb->failed_state = 0;
++			iter_cb->last_err = 0;
++			if (iter_cb->ser_level == SER_LV_1_0) {
++				iter_cb->ser_state = SER_LV_1_0_STATE_STOP_IDLE;
++				iter_cb->started_mask = 0;
++#ifdef MTK_FE_RESET_RECOVER
++				iter_cb->fe_l1ser_ack_pending = FALSE;
++				iter_cb->need_reset = FALSE;
++#endif
++			}
++		}
++	}
++	RTMP_SPIN_UNLOCK_IRQRESTORE(lock, &flags);
++}
++
+ static int ser_handler(
+ 	struct ser_ctrl_t *_ser_ctrl,
+ 	struct ser_cb_t *ser_cb)
+@@ -835,6 +973,27 @@ static int ser_handler(
+ 		return NDIS_STATUS_FAILURE;
+ 	}
+ 
++	if (level == SER_LV_1_0 && ser_is_terminal_failed(ser_cb)) {
++#ifdef MTK_FE_RESET_RECOVER
++		if ((event & SER_LV_1_0_EVT_STOP_PDMA_PRE) == SER_LV_1_0_EVT_STOP_PDMA_PRE) {
++			ser_cb->fe_l1ser_ack_pending = FALSE;
++			ser_ack_event(ser_cb, FE_WIFI_L1SER_DONE);
++		}
++#endif
++		MTWF_DBG(NULL, DBG_CAT_HW, CATHW_SER, DBG_LVL_ERROR,
++			"SER L1 rejected: chip=0x%x,hw_id=%u,failed_state=%u,last_err=%d\n",
++			chip_id, hw_id, ser_cb->failed_state, ser_cb->last_err);
++		return NDIS_STATUS_FAILURE;
++	}
++
++	if (level == SER_LV_0_5
++#ifdef MTK_FE_RESET_RECOVER
++	    || level == FE_RESET || level == FE_WDMA_RESET
++#endif
++	) {
++		ser_clear_terminal_failure(ser_cb);
++	}
++
+ 	if (_ser_handler)
+ 		_ser_handler(ser_cb);
+ 
+diff --git a/mt_wifi/hw_ctrl/sr_cmd.c b/mt_wifi/hw_ctrl/sr_cmd.c
+--- a/mt_wifi/hw_ctrl/sr_cmd.c
++++ b/mt_wifi/hw_ctrl/sr_cmd.c
+@@ -11050,6 +11050,9 @@ INT ShowCsrInfo(RTMP_ADAPTER *pAd, RTMP_STRING *arg)
+ 	UINT_32 staId = 0, apId;
+ 	struct UNI_CMD_CSR_INFO_T rCsrInfo = {0};
+ 
++	if (!arg || !*arg)
++		return FALSE;
++
+ 	u4Recv = sscanf(arg, "%d-%d", &staId, &apId);
+ 	if (u4Recv != 2) {
+ 		MTWF_DBG(pAd, DBG_CAT_CFG, CATCFG_SR, DBG_LVL_ERROR,
+@@ -11132,6 +11135,9 @@ INT ShowCsrFixNofiyPwr(RTMP_ADAPTER *pAd, RTMP_STRING *arg)
+ 	UINT_32 staId = 0, apId;
+ 	struct UNI_CMD_CSR_INFO_T rCsrFixPwr = {0};
+ 
++	if (!arg || !*arg)
++		return FALSE;
++
+ 	u4Recv = sscanf(arg, "%d-%d", &staId, &apId);
+ 	if (u4Recv != 2) {
+ 		MTWF_DBG(pAd, DBG_CAT_CFG, CATCFG_SR, DBG_LVL_ERROR,
+@@ -11158,6 +11164,9 @@ INT ShowCsrFixRate(RTMP_ADAPTER *pAd, RTMP_STRING *arg)
+ 	UINT_32 staId = 0, apId;
+ 	struct UNI_CMD_CSR_INFO_T rCsrFixRate = {0};
+ 
++	if (!arg || !*arg)
++		return FALSE;
++
+ 	u4Recv = sscanf(arg, "%d-%d", &staId, &apId);
+ 	if (u4Recv != 2) {
+ 		MTWF_DBG(pAd, DBG_CAT_CFG, CATCFG_SR, DBG_LVL_ERROR,
+@@ -11184,6 +11193,9 @@ VOID EventSrHandler(PRTMP_ADAPTER pAd, UINT8 *Data, UINT_32 Length)
+ 	/* Event ID */
+ 	UINT8 u1EventSubId;
+ 
++	if (!Data || Length < 1)
++		return;
++
+ 	/* Get Event Category ID */
+ 	u1EventSubId = *Data;
+ 
+@@ -11216,86 +11228,146 @@ VOID EventSrHandler(PRTMP_ADAPTER pAd, UINT8 *Data, UINT_32 Length)
+ 	case SR_EVENT_GET_SR_CFG_SR_TX_ALIGN_ENABLE:
+ 	case SR_EVENT_GET_SR_CFG_SR_TX_ALIGN_RSSI_THR:
+ 	case SR_EVENT_GET_SR_CFG_SR_DABS_MODE:
++		if (Length < sizeof(struct SR_EVENT_T))
++			return;
+ 		PrintSrEvent((struct SR_EVENT_T *)Data);
+ 		break;
+ 	case SR_EVENT_GET_SR_SRG_BITMAP:
++		if (Length < sizeof(struct SR_EVENT_SR_SRG_BITMAP_T))
++			return;
+ 		PrintSrEventSrSrgBitmap((struct SR_EVENT_SR_SRG_BITMAP_T *)Data);
+ 		break;
+ 	case SR_EVENT_GET_SR_MESH_SRG_BITMAP:
++		if (Length < sizeof(struct SR_EVENT_SR_SRG_BITMAP_T))
++			return;
+ 		PrintSrEventSrSrgBitmap((struct SR_EVENT_SR_SRG_BITMAP_T *)Data);
+ 		break;
+ 	case SR_EVENT_GET_SR_CNT_ALL:
++		if (Length < sizeof(struct SR_EVENT_SR_CNT_T))
++			return;
+ 		PrintSrEventSrCnt((struct SR_EVENT_SR_CNT_T *)Data);
+ 		break;
+ 	case SR_EVENT_GET_SR_SD_ALL:
++		if (Length < sizeof(struct SR_EVENT_SR_SD_T))
++			return;
+ 		PrintSrEventSrSd((struct SR_EVENT_SR_SD_T *)Data);
+ 		break;
+ 	case SR_EVENT_GET_SR_GLO_VAR_SINGLE_DROP_TA_INFO:
++		if (Length < sizeof(struct SR_EVENT_SR_GLOBAL_VAR_SINGLE_DROP_TA_T))
++			return;
+ 		PrintSrEventSrGloVarSingleDropTa((struct SR_EVENT_SR_GLOBAL_VAR_SINGLE_DROP_TA_T *)Data);
+ 		break;
+ 	case SR_EVENT_GET_SR_CAP_ALL_INFO:
++		if ((IS_SR_V1(pAd) && Length < sizeof(struct SR_EVENT_SR_CAP_T_SR_V1)) ||
++		    (IS_SR_V2(pAd) && Length < sizeof(struct SR_EVENT_SR_CAP_T_SR_V2)))
++			return;
+ 		PrintSrEventSrCap(pAd, (VOID *)Data);
+ 		break;
+ 	case SR_EVENT_GET_SR_PARA_ALL_INFO:
++		if (Length < sizeof(struct SR_EVENT_SR_PARA_T))
++			return;
+ 		PrintSrEventSrPara((struct SR_EVENT_SR_PARA_T *)Data);
+ 		break;
+ 	case SR_EVENT_GET_SR_COND_ALL_INFO:
++		if ((IS_SR_V1(pAd) && Length < sizeof(struct SR_EVENT_SR_COND_T_SR_V1)) ||
++		    (IS_SR_V2(pAd) && Length < sizeof(struct SR_EVENT_SR_COND_T_SR_V2)))
++			return;
+ 		PrintSrEventSrCond(pAd, (VOID *)Data);
+ 		break;
+ 	case SR_EVENT_GET_SR_RCPI_TBL_ALL_INFO:
++		if (Length < sizeof(struct SR_EVENT_SR_RCPITBL_T))
++			return;
+ 		PrintSrEventSrRcpiTbl((struct SR_EVENT_SR_RCPITBL_T *)Data);
+ 		break;
+ 	case SR_EVENT_GET_SR_RCPI_TBL_OFST_ALL_INFO:
++		if ((IS_SR_V1(pAd) && Length < sizeof(struct SR_EVENT_SR_RCPITBL_OFST_T_SR_V1)) ||
++		    (IS_SR_V2(pAd) && Length < sizeof(struct SR_EVENT_SR_RCPITBL_OFST_T_SR_V2)))
++			return;
+ 		PrintSrEventSrRcpiTblOfst(pAd, (VOID *)Data);
+ 		break;
+ 	case SR_EVENT_GET_SR_Q_CTRL_ALL_INFO:
++		if ((IS_SR_V1(pAd) && Length < sizeof(struct SR_EVENT_SR_Q_CTRL_T_SR_V1)) ||
++		    (IS_SR_V2(pAd) && Length < sizeof(struct SR_EVENT_SR_Q_CTRL_T_SR_V2)))
++			return;
+ 		PrintSrEventSrQCtrl(pAd, (VOID *)Data);
+ 		break;
+ 	case SR_EVENT_GET_SR_IBPD_ALL_INFO:
++		if (Length < sizeof(struct SR_EVENT_SR_IBPD_T))
++			return;
+ 		PrintSrEventSrIBPD((struct SR_EVENT_SR_IBPD_T *)Data);
+ 		break;
+ 	case SR_EVENT_GET_SR_NRT_ALL_INFO:
++		if ((IS_SR_V1(pAd) && Length < sizeof(struct SR_EVENT_SR_NRT_T_SR_V1)) ||
++		    (IS_SR_V2(pAd) && Length < sizeof(struct SR_EVENT_SR_NRT_T_SR_V2)))
++			return;
+ 		PrintSrEventSrNRT(pAd, (VOID *)Data);
+ 		break;
+ 	case SR_EVENT_GET_SR_NRT_CTRL_ALL_INFO:
++		if ((IS_SR_V1(pAd) && Length < sizeof(struct SR_EVENT_SR_NRT_CTRL_T_SR_V1)) ||
++		    (IS_SR_V2(pAd) && Length < sizeof(struct SR_EVENT_SR_NRT_CTRL_T_SR_V2)))
++			return;
+ 		PrintSrEventSrNRTCtrl(pAd, (VOID *)Data);
+ 		break;
+ 	case SR_EVENT_GET_SR_IND_ALL_INFO:
++		if (Length < sizeof(struct SR_EVENT_SR_IND_T))
++			return;
+ 		PrintSrEventSrInd((struct SR_EVENT_SR_IND_T *)Data);
+ 		break;
+ 	case SR_EVENT_GET_SR_FNQ_CTRL_ALL_INFO:
++		if (Length < sizeof(struct SR_EVENT_SR_FNQ_CTRL_T))
++			return;
+ 		PrintSrEventSrFNQCtrl((struct SR_EVENT_SR_FNQ_CTRL_T *)Data);
+ 		break;
+ 	case SR_EVENT_GET_SR_FRM_FILT_ALL_INFO:
++		if (Length < sizeof(struct SR_EVENT_SR_FRM_FILT_T))
++			return;
+ 		PrintSrEventSrFrmFilt((struct SR_EVENT_SR_FRM_FILT_T *)Data);
+ 		break;
+ 	case SR_EVENT_GET_SR_INTERPS_CTRL_ALL_INFO:
++		if (Length < sizeof(struct SR_EVENT_SR_INTERPS_CTRL_T))
++			return;
+ 		PrintSrEventSrInterPsCtrl((struct SR_EVENT_SR_INTERPS_CTRL_T *)Data);
+ 		break;
+ 	case SR_EVENT_GET_SR_INTERPS_DBG_ALL_INFO:
++		if (Length < sizeof(struct SR_EVENT_SR_INTERPS_DBG_T))
++			return;
+ 		PrintSrEventSrInterPsDbg((struct SR_EVENT_SR_INTERPS_DBG_T *)Data);
+ 		break;
+ 	case SR_EVENT_GET_SR_SIGA_FLAG_ALL_INFO:
++		if (Length < sizeof(struct SR_EVENT_SR_SIGA_T))
++			return;
+ 		PrintSrEventSrSiga(pAd, (struct SR_EVENT_SR_SIGA_T *)Data);
+ 		break;
+ 	case SR_EVENT_GET_SR_SIGA_AUTO_FLAG_ALL_INFO:
++		if (Length < sizeof(struct _SR_EVENT_SR_SIGA_AUTO_T))
++			return;
+ 		PrintSrEventSrSigaAuto(pAd, (struct _SR_EVENT_SR_SIGA_AUTO_T *)Data);
+ 		break;
+ 	case SR_EVENT_GET_REMOTE_FH_RSSI:
+ 	case SR_EVENT_GET_REMOTE_BH_INFO:
+ 	case SR_EVENT_GET_MAP_TOPO:
++		if (Length < sizeof(struct _SR_EVENT_MESH_TOPOLOGY_T))
++			return;
+ 		PrintSrEventMeshTopo(pAd, (struct _SR_EVENT_MESH_TOPOLOGY_T *)Data);
+ 		break;
+ 	case SR_EVENT_GET_MAP_TRAFFIC_STATUS:
++		if (Length < sizeof(struct _SR_EVENT_SR_UL_TRAFFIC_STATUS_T))
++			return;
+ 		PrintSrEventSrUlStatus(pAd, (struct _SR_EVENT_SR_UL_TRAFFIC_STATUS_T *)Data);
+ 		break;
+ 	case SR_EVENT_SEND_MESH_UPLINK_TRAFFIC:
++		if (Length < sizeof(struct _SR_EVENT_SR_UL_TRAFFIC_STATUS_T))
++			return;
+ 		ExtEventMeshUplinkTraffic(pAd, (struct _SR_EVENT_SR_UL_TRAFFIC_STATUS_T *)Data);
+ 		break;
+ 	case SR_EVENT_GET_MESH_PHASE:
++		if (Length < sizeof(struct _SR_EVENT_SR_MESH_PHASE_T))
++			return;
+ 		PrintSrEventSrMeshPhase(pAd, (struct _SR_EVENT_SR_MESH_PHASE_T *)Data);
+ 		break;
+ 	case SR_EVENT_GET_SR_CFG_MESH_REMOTE_STA_MODE:
++		if (Length < sizeof(struct _SR_EVENT_SR_REMOTE_AP_STA_ALL_HE_T))
++			return;
+ 		PrintSrEventSrRemoteAPStaAllHe(pAd, (struct _SR_EVENT_SR_REMOTE_AP_STA_ALL_HE_T *)Data);
+ 		break;
+ 	default:
+@@ -11423,6 +11495,9 @@ VOID PrintSrGloVarSingleDropTa(IN struct SR_GLOBAL_VAR_SINGLE_DROP_TA_T *prSrGlo
+ VOID PrintSrDropTaInfo(IN struct SR_DROP_TA_INFO_T *prSrDropTaInfo, IN UINT_8 u1DropTaIdx,
+ 		       IN UINT_8 u1StaIdx)
+ {
++	if (!prSrDropTaInfo)
++		return;
++
+ 	MTWF_DBG(NULL, DBG_CAT_FW, CATCFG_SR, DBG_LVL_ERROR,
+ 		 "    DropTa %2d - Address : %x\n",
+ 		  u1DropTaIdx, prSrDropTaInfo->u4Address2);
+@@ -11431,7 +11506,7 @@ VOID PrintSrDropTaInfo(IN struct SR_DROP_TA_INFO_T *prSrDropTaInfo, IN UINT_8 u1
+ 		for (u1StaIdx = 0; u1StaIdx < SR_STA_NUM; u1StaIdx++) {
+ 			PrintSrStaInfo(&(prSrDropTaInfo->rSrStaInfo[u1StaIdx]), u1StaIdx);
+ 		}
+-	} else {
++	} else if (u1StaIdx < SR_STA_NUM) {
+ 		PrintSrStaInfo(&(prSrDropTaInfo->rSrStaInfo[u1StaIdx]), u1StaIdx);
+ 	}
+ 
+@@ -11439,19 +11514,27 @@ VOID PrintSrDropTaInfo(IN struct SR_DROP_TA_INFO_T *prSrDropTaInfo, IN UINT_8 u1
+ 
+ VOID PrintSrStaInfo(IN struct SR_STA_INFO_T *prSrStaInfo, IN UINT_8 u1StaIdx)
+ {
+-	UINT_32 per = prSrStaInfo->u2SrTtlTxCnt == 0 ? 0 : 1000 * (prSrStaInfo->u2SrTtlTxCnt - prSrStaInfo->u2SrSucCnt) / prSrStaInfo->u2SrTtlTxCnt;
++	UINT_32 per;
+ 	CHAR *mode[2] = {"AUTO", "FIXED"};
+ 	CHAR *state[5] = {"Invailid", "Not Stable", "Good", "Bad", "Timeout"};
+ 	CHAR *rastate[2] = {"Stable", "Active"};
+ 
++	if (!prSrStaInfo)
++		return;
++
++	per = prSrStaInfo->u2SrTtlTxCnt == 0 ? 0 : 1000 * (prSrStaInfo->u2SrTtlTxCnt - prSrStaInfo->u2SrSucCnt) / prSrStaInfo->u2SrTtlTxCnt;
++
+ 	MTWF_DBG(NULL, DBG_CAT_FW, CATCFG_SR, DBG_LVL_ERROR,
+ 		 "        STA %2d\n"
+ 		  "        u2WlanId       = %d, u1Mode       = %s,  u1State = %s\n",
+-		  u1StaIdx, prSrStaInfo->u2WlanId, mode[prSrStaInfo->u1Mode], state[prSrStaInfo->u1State]);
++		  u1StaIdx, prSrStaInfo->u2WlanId,
++		  (prSrStaInfo->u1Mode < ARRAY_SIZE(mode)) ? mode[prSrStaInfo->u1Mode] : (CHAR *)"UNKNOWN",
++		  (prSrStaInfo->u1State < ARRAY_SIZE(state)) ? state[prSrStaInfo->u1State] : (CHAR *)"UNKNOWN");
+ 
+ 	MTWF_DBG(NULL, DBG_CAT_FW, CATCFG_SR, DBG_LVL_ERROR,
+ 		 "        u1SrRateOffset = %d, u1SrRaTryCnt = %x, u1SrRaRound = %x, u1SrRaState = %s\n",
+-		  prSrStaInfo->u1SrRateOffset, prSrStaInfo->u1SrRaTryCnt, prSrStaInfo->u1SrRaRound, rastate[prSrStaInfo->u1SrRaState]);
++		  prSrStaInfo->u1SrRateOffset, prSrStaInfo->u1SrRaTryCnt, prSrStaInfo->u1SrRaRound,
++		  (prSrStaInfo->u1SrRaState < ARRAY_SIZE(rastate)) ? rastate[prSrStaInfo->u1SrRaState] : (CHAR *)"UNKNOWN");
+ 
+ 	MTWF_DBG(NULL, DBG_CAT_FW, CATCFG_SR, DBG_LVL_ERROR,
+ 		 "        u2SrSucCnt  = %x, u2SrTtlTxCnt = %x, PER = %d.%1d%%\n",
+@@ -11658,6 +11741,9 @@ VOID PrintSrSrgBitmap(IN UINT_8 u1DbdcIdx, IN struct SR_SRG_BITMAP_T *prSrSrgBit
+ 	CHAR *enable[2] = {" ", "V"};
+ 	/*UINT_32 u4Color = 0, u4pBssid = 0;*/
+ 
++	if (!prSrSrgBitmap || u1DbdcIdx >= RAM_BAND_NUM)
++		return;
++
+ 	MTWF_DBG(NULL, DBG_CAT_FW, CATCFG_SR, DBG_LVL_ERROR,
+ 		"Color - 31_0:%x, 63_32:%x pBssid - 31_0:%x, 63_32:%x\n",
+ 		(prSrSrgBitmap + u1DbdcIdx)->u4Color_31_0, (prSrSrgBitmap + u1DbdcIdx)->u4Color_63_32,
+@@ -11728,6 +11814,9 @@ VOID PrintSrSiga(IN PRTMP_ADAPTER pAD, IN UINT_8 u1DbdcIdx, IN struct SR_SIGA_FL
+ 			}
+ 		}
+ 	} else {
++		if (!wdev)
++			return;
++
+ 		u1Bssid = wdev->DevInfo.OwnMacIdx > 3 ? wdev->DevInfo.OwnMacIdx - SR_BSSID_OMAC_OFFSET : wdev->DevInfo.OwnMacIdx;
+ 
+ 		if (u1Bssid < SR_BSSID_NUM) {
+@@ -11780,6 +11869,9 @@ VOID PrintSrCnt(IN UINT_8 u1DbdcIdx, IN struct SR_CNT_T *prSrCnt, IN UINT8 u1Ppd
+ 	UINT_16 au2GenTxcSucTtl[ENUM_SR_RXRPT_SRC_NUM] = {0}, au2GenTxcFailTtl[ENUM_SR_RXRPT_SRC_NUM]  = {0};
+ 	UINT_16 au2SrTxSucTtl[ENUM_SR_RXRPT_SRC_NUM]   = {0}, au2SrTxFailTtl[ENUM_SR_RXRPT_SRC_NUM]    = {0};
+ 
++	if (!prSrCnt || u1DbdcIdx >= RAM_BAND_NUM)
++		return;
++
+ 	if (u1PpduType == ENUM_SR_NONSRG_OBSS_OR_NONHE) {
+ 		MTWF_DBG(NULL, DBG_CAT_FW, CATCFG_SR, DBG_LVL_ERROR,
+ 			"%s: Band%d Reuse NonSgr:OBSS Packets\n", __func__, u1DbdcIdx);
+@@ -11912,6 +12004,13 @@ VOID PrintSrSd(IN UINT_8 u1DbdcIdx, IN struct SR_SD_T *prSrSd)
+ 	UINT_8 u1McsIdx = 0;
+ 	CHAR *srsdrules[4] = {"1 - NO CONNECTED", "2 - NO CONGESTION", "3 - NO INTERFERENCE", "4 - SR ON"};
+ 	CHAR *srtxstate[9] = {"1 - ON OM INIT", "2 - OFF SRSD FAIL", "3 - ON SRSD PASS", "4 - ON LOW TPUT", "5 - ON OM START", "6 - ON CONT WEAK", "7 - ON CONT NORM", "8 - ON LONG PKT CHK", "9 - OFF ENV DETECTED"};
++	UINT_8 rule, tx_state;
++
++	if (!prSrSd || u1DbdcIdx >= RAM_BAND_NUM)
++		return;
++
++	rule = (prSrSd + u1DbdcIdx)->u1Rule;
++	tx_state = (prSrSd + u1DbdcIdx)->u1SrTxState;
+ 
+ 	MTWF_DBG(NULL, DBG_CAT_FW, CATCFG_SR, DBG_LVL_ERROR, "Band%d\n", u1DbdcIdx);
+ 
+@@ -11923,7 +12022,7 @@ VOID PrintSrSd(IN UINT_8 u1DbdcIdx, IN struct SR_SD_T *prSrSd)
+ 		  "Rxrpt Count = %d\n"
+ 		  "RXV = %d\n"
+ 		  "MAC = %d\n",
+-		  srsdrules[(prSrSd + u1DbdcIdx)->u1Rule],
++		  (rule < ARRAY_SIZE(srsdrules)) ? srsdrules[rule] : (CHAR *)"UNKNOWN",
+ 		  (prSrSd + u1DbdcIdx)->u2RxrptRxvCnt + (prSrSd + u1DbdcIdx)->u2RxrptMacCnt,
+ 		  (prSrSd + u1DbdcIdx)->u2RxrptRxvCnt,
+ 		  (prSrSd + u1DbdcIdx)->u2RxrptMacCnt);
+@@ -11973,7 +12072,7 @@ VOID PrintSrSd(IN UINT_8 u1DbdcIdx, IN struct SR_SD_T *prSrSd)
+ 		"TxD PG Cnt = %d\n"
+ 		"Low Tput Cnt = %d\n"
+ 		"Contention Point = %d\n",
+-		srtxstate[(prSrSd + u1DbdcIdx)->u1SrTxState],
++		(tx_state < ARRAY_SIZE(srtxstate)) ? srtxstate[tx_state] : (CHAR *)"UNKNOWN",
+ 		(prSrSd + u1DbdcIdx)->u4TxByteSum,
+ 		(prSrSd + u1DbdcIdx)->u4TxdPgCnt,
+ 		(prSrSd + u1DbdcIdx)->u1LowTrafficCnt,
+@@ -12193,10 +12292,14 @@ VOID PrintSrEvent(IN struct SR_EVENT_T *prSrEvent)
+ {
+ 	CHAR *status[5] = {"SUCCESS", "SANITY_FAIL", "CALL_MIDDLE_FAIL", "SW_HW_VAL_NOT_SYNC", "UNKNOWN"};
+ 
++	if (!prSrEvent)
++		return;
++
+ 	MTWF_DBG(NULL, DBG_CAT_FW, CATCFG_SR, DBG_LVL_ERROR,
+ 			"u1EventSubId = %x, u1ArgNum = %d, u1DbdcIdx = %d, u1Status = %s\n"
+ 			"u1DropTaIdx = %d, u1StaIdx = %d, u4Value = %d\n",
+-			prSrEvent->u1EventSubId, prSrEvent->u1ArgNum, prSrEvent->u1DbdcIdx, status[prSrEvent->u1Status],
++			prSrEvent->u1EventSubId, prSrEvent->u1ArgNum, prSrEvent->u1DbdcIdx,
++			(prSrEvent->u1Status < ARRAY_SIZE(status)) ? status[prSrEvent->u1Status] : (CHAR *)"UNKNOWN",
+ 			prSrEvent->u1DropTaIdx, prSrEvent->u1StaIdx, prSrEvent->u4Value);
+ }
+ 
+@@ -12431,18 +12534,25 @@ VOID PrintSrEventSrRemoteAPStaAllHe(IN PRTMP_ADAPTER pAd, IN struct _SR_EVENT_SR
+ 
+ void PrintSharedStaRaInfo(IN PRTMP_ADAPTER pAd, IN struct SHARED_STA_RA_T *prCsrSharedInfo)
+ {
+-	UINT_32 per = prCsrSharedInfo->u2CoSrTtlTxCnt == 0 ? 0 : 1000 * (prCsrSharedInfo->u2CoSrTtlTxCnt - prCsrSharedInfo->u2CoSrSucCnt) / prCsrSharedInfo->u2CoSrTtlTxCnt;
++	UINT_32 per;
+ 	CHAR *mode[2] = {"AUTO", "FIXED"};
+ 	CHAR *state[5] = {"Invalid", "Not Stable", "Good", "Bad", "Timeout"};
+ 	CHAR *rastate[2] = {"Stable", "Active"};
+ 
++	if (!prCsrSharedInfo)
++		return;
++
++	per = prCsrSharedInfo->u2CoSrTtlTxCnt == 0 ? 0 : 1000 * (prCsrSharedInfo->u2CoSrTtlTxCnt - prCsrSharedInfo->u2CoSrSucCnt) / prCsrSharedInfo->u2CoSrTtlTxCnt;
++
+ 	MTWF_DBG(NULL, DBG_CAT_FW, CATCFG_SR, DBG_LVL_ERROR,
+ 		  "u1Mode = %s, u1State = %s\n",
+-		  mode[prCsrSharedInfo->u1Mode], state[prCsrSharedInfo->u1State]);
++		  (prCsrSharedInfo->u1Mode < ARRAY_SIZE(mode)) ? mode[prCsrSharedInfo->u1Mode] : (CHAR *)"UNKNOWN",
++		  (prCsrSharedInfo->u1State < ARRAY_SIZE(state)) ? state[prCsrSharedInfo->u1State] : (CHAR *)"UNKNOWN");
+ 
+ 	MTWF_DBG(NULL, DBG_CAT_FW, CATCFG_SR, DBG_LVL_ERROR,
+ 		 "CoSrRateOffset = %d, CoSrRaTryCnt = %x, CoSrRaRound = %x, CoSrRaState = %s\n",
+-		  prCsrSharedInfo->i1CoSrRateOffset, prCsrSharedInfo->u1CoSrRaTryCnt, prCsrSharedInfo->u1CoSrRaRound, rastate[prCsrSharedInfo->u1CoSrRaState]);
++		  prCsrSharedInfo->i1CoSrRateOffset, prCsrSharedInfo->u1CoSrRaTryCnt, prCsrSharedInfo->u1CoSrRaRound,
++		  (prCsrSharedInfo->u1CoSrRaState < ARRAY_SIZE(rastate)) ? rastate[prCsrSharedInfo->u1CoSrRaState] : (CHAR *)"UNKNOWN");
+ 
+ 	MTWF_DBG(NULL, DBG_CAT_FW, CATCFG_SR, DBG_LVL_ERROR,
+ 		 "CoSrSucCnt = %x, CoSrTtlTxCnt = %x, PER = %d.%1d%%\n",
+@@ -12456,18 +12566,25 @@ void PrintSharedStaRaInfo(IN PRTMP_ADAPTER pAd, IN struct SHARED_STA_RA_T *prCsr
+ 
+ void PrintSharingStaRaInfo(IN PRTMP_ADAPTER pAd, IN struct SHARING_STA_RA_T *prCsrSharingInfo)
+ {
+-	UINT_32 per = prCsrSharingInfo->u2CoSrTtlTxCnt == 0 ? 0 : 1000 * (prCsrSharingInfo->u2CoSrTtlTxCnt - prCsrSharingInfo->u2CoSrSucCnt) / prCsrSharingInfo->u2CoSrTtlTxCnt;
++	UINT_32 per;
+ 	CHAR *mode[2] = {"AUTO", "FIXED"};
+ 	CHAR *state[5] = {"Invalid", "Not Stable", "Good", "Bad", "Timeout"};
+ 	CHAR *rastate[2] = {"Stable", "Active"};
+ 
++	if (!prCsrSharingInfo)
++		return;
++
++	per = prCsrSharingInfo->u2CoSrTtlTxCnt == 0 ? 0 : 1000 * (prCsrSharingInfo->u2CoSrTtlTxCnt - prCsrSharingInfo->u2CoSrSucCnt) / prCsrSharingInfo->u2CoSrTtlTxCnt;
++
+ 	MTWF_DBG(NULL, DBG_CAT_FW, CATCFG_SR, DBG_LVL_ERROR,
+ 		  "u1Mode = %s, u1State = %s\n",
+-		  mode[prCsrSharingInfo->u1Mode], state[prCsrSharingInfo->u1State]);
++		  (prCsrSharingInfo->u1Mode < ARRAY_SIZE(mode)) ? mode[prCsrSharingInfo->u1Mode] : (CHAR *)"UNKNOWN",
++		  (prCsrSharingInfo->u1State < ARRAY_SIZE(state)) ? state[prCsrSharingInfo->u1State] : (CHAR *)"UNKNOWN");
+ 
+ 	MTWF_DBG(NULL, DBG_CAT_FW, CATCFG_SR, DBG_LVL_ERROR,
+ 		 "TxPowerOffset = %d, CoSrRaTryCnt = %x, CoSrRaRound = %x, CoSrRaState = %s\n",
+-		  prCsrSharingInfo->u1TxPowerOffset, prCsrSharingInfo->u1CoSrPwrTryCnt, prCsrSharingInfo->u1CoSrPwrRound, rastate[prCsrSharingInfo->u1CoSrPwrState]);
++		  prCsrSharingInfo->u1TxPowerOffset, prCsrSharingInfo->u1CoSrPwrTryCnt, prCsrSharingInfo->u1CoSrPwrRound,
++		  (prCsrSharingInfo->u1CoSrPwrState < ARRAY_SIZE(rastate)) ? rastate[prCsrSharingInfo->u1CoSrPwrState] : (CHAR *)"UNKNOWN");
+ 
+ 	MTWF_DBG(NULL, DBG_CAT_FW, CATCFG_SR, DBG_LVL_ERROR,
+ 		 "CoSrSucCnt = %x, CoSrTtlTxCnt = %x, PER = %d.%1d%%\n",
+@@ -12709,6 +12826,9 @@ VOID UniEventMeshUplinkTraffic(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UI
+ 	struct UNI_EVENT_SR_UL_TRAFFIC_STATUS_T *prSrEventSrUlStatus = (struct UNI_EVENT_SR_UL_TRAFFIC_STATUS_T *)Data;
+ 	struct wifi_dev *wdev;
+ 
++	if (!Data || Length < sizeof(*prSrEventSrUlStatus))
++		return;
++
+ 	wdev = wdev_search_by_band_omac_idx(pAd, u1DbdcIdx, HW_BSSID_0);
+ 
+ 	if (wdev == NULL) {
+@@ -12731,6 +12851,9 @@ VOID UniSrEventSrUlStatus(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8 u
+ {
+ 	struct UNI_EVENT_SR_UL_TRAFFIC_STATUS_T *prSrEventSrUlStatus = (struct UNI_EVENT_SR_UL_TRAFFIC_STATUS_T *)Data;
+ 
++	if (!Data || Length < sizeof(*prSrEventSrUlStatus))
++		return;
++
+ 	MTWF_DBG(NULL, DBG_CAT_FW, CATCFG_SR, DBG_LVL_ERROR,
+ 			"u1DbdcIdx = %d\n", u1DbdcIdx);
+ 	MTWF_DBG(pAd, DBG_CAT_FW, CATCFG_SR, DBG_LVL_ERROR,
+@@ -12743,6 +12866,9 @@ VOID UniSrMeshTopo(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8 u1DbdcId
+ 
+ 	struct UNI_EVENT_MESH_TOPOLOGY_T *prSrMeshTopo = (struct UNI_EVENT_MESH_TOPOLOGY_T *)Data;
+ 
++	if (!Data || Length < sizeof(*prSrMeshTopo))
++		return;
++
+ 	if (prSrMeshTopo->u2Tag == UNI_EVENT_SR_HW_REMOTE_FH_RSSI)
+ 		MTWF_DBG(pAd, DBG_CAT_FW, CATCFG_SR, DBG_LVL_ERROR,
+ 			"u1CmdSubId:%u i1Rssi:%d FHStat:%u\n",
+@@ -12768,6 +12894,9 @@ VOID UniSrEventMeshStaThreshold(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, U
+ {
+ 	struct UNI_EVENT_SR_MESH_DL_STA_THRESHOLD_T *prSrEventMeshDlStaTh = (struct UNI_EVENT_SR_MESH_DL_STA_THRESHOLD_T  *)Data;
+ 
++	if (!Data || Length < sizeof(*prSrEventMeshDlStaTh))
++		return;
++
+ 	MTWF_DBG(NULL, DBG_CAT_FW, CATCFG_SR, DBG_LVL_ERROR,
+ 			"u1DbdcIdx = %d\n", u1DbdcIdx);
+ 
+@@ -12778,6 +12907,9 @@ VOID UniSrEventSrSiga(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8 u1Dbd
+ {
+ 	struct UNI_EVENT_SR_SIGA_T *prSrEventSrSigaFlag = (struct UNI_EVENT_SR_SIGA_T  *)Data;
+ 
++	if (!Data || Length < sizeof(*prSrEventSrSigaFlag))
++		return;
++
+ 	MTWF_DBG(NULL, DBG_CAT_FW, CATCFG_SR, DBG_LVL_ERROR,
+ 			"u1DbdcIdx = %d\n", u1DbdcIdx);
+ 
+@@ -12789,6 +12921,9 @@ VOID UniPrintSrTxCount(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8 u1Db
+ 
+ 	struct UNI_EVENT_SR_SW_SR_TX_COUNTER_T *prSrTxCount = (struct UNI_EVENT_SR_SW_SR_TX_COUNTER_T *)Data;
+ 
++	if (!Data || Length < sizeof(*prSrTxCount))
++		return;
++
+ 	MTWF_DBG(NULL, DBG_CAT_FW, CATCFG_SR, DBG_LVL_ERROR,
+ 			"SRTxCount = %d, SRTxSucCount = %d\n", prSrTxCount->u4SrTotalTxCount, prSrTxCount->u4SrTotalSucTxCount);
+ 
+@@ -12798,6 +12933,9 @@ VOID UniSrEventSrInterPsDbg(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8
+ {
+ 	struct UNI_EVENT_SR_INTERPS_DBG_T *prSrEventSrInterPsDbg = (struct UNI_EVENT_SR_INTERPS_DBG_T  *)Data;
+ 
++	if (!Data || Length < sizeof(*prSrEventSrInterPsDbg))
++		return;
++
+ 	MTWF_DBG(NULL, DBG_CAT_FW, CATCFG_SR, DBG_LVL_ERROR,
+ 			"u1DbdcIdx = %d\n", u1DbdcIdx);
+ 
+@@ -12808,6 +12946,9 @@ VOID UniSrEventSrInterPsCtrl(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT
+ {
+ 	struct UNI_EVENT_SR_INTERPS_CTRL_T *prSrEventSrInterPsCtrl = (struct UNI_EVENT_SR_INTERPS_CTRL_T *)Data;
+ 
++	if (!Data || Length < sizeof(*prSrEventSrInterPsCtrl))
++		return;
++
+ 	MTWF_DBG(NULL, DBG_CAT_FW, CATCFG_SR, DBG_LVL_ERROR,
+ 			"u1DbdcIdx = %d\n", u1DbdcIdx);
+ 
+@@ -12818,6 +12959,9 @@ VOID UniSrEventSrFrmFilt(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8 u1
+ {
+ 	struct UNI_EVENT_SR_FRM_FILT_T *prSrEventSrFrmFilt = (struct UNI_EVENT_SR_FRM_FILT_T *)Data;
+ 
++	if (!Data || Length < sizeof(*prSrEventSrFrmFilt))
++		return;
++
+ 	MTWF_DBG(NULL, DBG_CAT_FW, CATCFG_SR, DBG_LVL_ERROR,
+ 			"u1DbdcIdx = %d\n", u1DbdcIdx);
+ 	PrintSrFrmFilt(&(prSrEventSrFrmFilt->u4SrFrmFilt));
+@@ -12827,6 +12971,9 @@ VOID UniSrEventSrFNQCtrl(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8 u1
+ {
+ 	struct UNI_EVENT_SR_FNQ_CTRL_T *prSrEventSrFNQCtrl = (struct UNI_EVENT_SR_FNQ_CTRL_T *)Data;
+ 
++	if (!Data || Length < sizeof(*prSrEventSrFNQCtrl))
++		return;
++
+ 	MTWF_DBG(NULL, DBG_CAT_FW, CATCFG_SR, DBG_LVL_ERROR,
+ 			"u1DbdcIdx = %d\n", u1DbdcIdx);
+ 
+@@ -12837,6 +12984,9 @@ VOID UniSrEventSrInd(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8 u1Dbdc
+ {
+ 	struct UNI_EVENT_SR_IND_T *prSrEventSrInd = (struct UNI_EVENT_SR_IND_T *)Data;
+ 
++	if (!Data || Length < sizeof(*prSrEventSrInd))
++		return;
++
+ 	MTWF_DBG(NULL, DBG_CAT_FW, CATCFG_SR, DBG_LVL_ERROR,
+ 			"u1DbdcIdx = %d\n", u1DbdcIdx);
+ 
+@@ -12848,6 +12998,9 @@ VOID UniSrEventSrNRTCtrl(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8 u1
+ 
+ 	struct UNI_EVENT_SR_NRT_CTRL_T_SR_V2 *prSrEventSrNRTCtrl = (struct UNI_EVENT_SR_NRT_CTRL_T_SR_V2 *)Data;
+ 
++	if (!Data || Length < sizeof(*prSrEventSrNRTCtrl))
++		return;
++
+ 	MTWF_DBG(NULL, DBG_CAT_FW, CATCFG_SR, DBG_LVL_ERROR,
+ 			"u1DbdcIdx = %d\n", u1DbdcIdx);
+ 
+@@ -12860,6 +13013,9 @@ VOID UniSrEventSrNRT(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8 u1Dbdc
+ 
+ 	struct UNI_EVENT_SR_NRT_T_SR_V2 *prSrEventSrNRT = (struct UNI_EVENT_SR_NRT_T_SR_V2 *)Data;
+ 
++	if (!Data || Length < sizeof(*prSrEventSrNRT))
++		return;
++
+ 	MTWF_DBG(NULL, DBG_CAT_FW, CATCFG_SR, DBG_LVL_ERROR,
+ 			"u1DbdcIdx = %d\n", u1DbdcIdx);
+ 
+@@ -12871,6 +13027,9 @@ VOID UniSrCmdSrIBPD(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8 u1DbdcI
+ {
+ 	struct UNI_EVENT_SR_IBPD_T *prSrCmdSrIBPD = (struct UNI_EVENT_SR_IBPD_T *)Data;
+ 
++	if (!Data || Length < sizeof(*prSrCmdSrIBPD))
++		return;
++
+ 	MTWF_DBG(NULL, DBG_CAT_FW, CATCFG_SR, DBG_LVL_ERROR,
+ 			"u1DbdcIdx = %d\n", u1DbdcIdx);
+ 
+@@ -12882,6 +13041,9 @@ VOID UniSrCmdSrQCtrl(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8 u1Dbdc
+ 
+ 	struct UNI_EVENT_SR_Q_CTRL_T_SR_V2 *prSrCmdSrQCtrl = (struct UNI_EVENT_SR_Q_CTRL_T_SR_V2 *)Data;
+ 
++	if (!Data || Length < sizeof(*prSrCmdSrQCtrl))
++		return;
++
+ 	MTWF_DBG(NULL, DBG_CAT_FW, CATCFG_SR, DBG_LVL_ERROR,
+ 			"u1DbdcIdx = %d\n", u1DbdcIdx);
+ 
+@@ -12892,6 +13054,9 @@ VOID UniSrEventSrRcpiTblOfst(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT
+ {
+ 	struct UNI_EVENT_SR_RCPITBL_OFST_T_SR_V2 *prSrEventSrRcpiTblOfst = (struct UNI_EVENT_SR_RCPITBL_OFST_T_SR_V2 *)Data;
+ 
++	if (!Data || Length < sizeof(*prSrEventSrRcpiTblOfst))
++		return;
++
+ 	MTWF_DBG(NULL, DBG_CAT_FW, CATCFG_SR, DBG_LVL_ERROR,
+ 			"u1DbdcIdx = %d\n", u1DbdcIdx);
+ 
+@@ -12902,6 +13067,9 @@ VOID UniSrEventSrRcpiTbl(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8 u1
+ {
+ 	struct UNI_EVENT_SR_RCPITBL_T *prSrEventSrRcpiTbl = (struct UNI_EVENT_SR_RCPITBL_T *)Data;
+ 
++	if (!Data || Length < sizeof(*prSrEventSrRcpiTbl))
++		return;
++
+ 	MTWF_DBG(NULL, DBG_CAT_FW, CATCFG_SR, DBG_LVL_ERROR,
+ 			"u1DbdcIdx = %d\n", u1DbdcIdx);
+ 
+@@ -12912,6 +13080,9 @@ VOID UniSrEventSrCond(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8 u1Dbd
+ {
+ 	struct UNI_EVENT_SR_COND_T_SR_V2 *prSrEventSrCond = (struct UNI_EVENT_SR_COND_T_SR_V2 *)Data;
+ 
++	if (!Data || Length < sizeof(*prSrEventSrCond))
++		return;
++
+ 	MTWF_DBG(NULL, DBG_CAT_FW, CATCFG_SR, DBG_LVL_ERROR,
+ 			"u1DbdcIdx = %d\n", u1DbdcIdx);
+ 
+@@ -12922,6 +13093,9 @@ VOID UniSrEventSrPara(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8 u1Dbd
+ {
+ 	struct UNI_EVENT_SR_PARA_T *prSrEventSrPara = (struct UNI_EVENT_SR_PARA_T *)Data;
+ 
++	if (!Data || Length < sizeof(*prSrEventSrPara))
++		return;
++
+ 	MTWF_DBG(NULL, DBG_CAT_FW, CATCFG_SR, DBG_LVL_ERROR,
+ 			"u1DbdcIdx = %d\n", u1DbdcIdx);
+ 
+@@ -12932,6 +13106,9 @@ void UniSrEventSrCap(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8 u1Dbdc
+ {
+ 	struct UNI_EVENT_SR_HW_CAP_T *prSrEventSrCap = (struct UNI_EVENT_SR_HW_CAP_T *)Data;
+ 
++	if (!Data || Length < sizeof(*prSrEventSrCap))
++		return;
++
+ 	MTWF_DBG(NULL, DBG_CAT_FW, CATCFG_SR, DBG_LVL_ERROR,
+ 			"u1DbdcIdx = %d\n", u1DbdcIdx);
+ 
+@@ -12941,6 +13118,9 @@ void UniSrEventGloverDrop(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8 u
+ {
+ 	struct UNI_EVENT_SR_GLOBAL_VAR_SINGLE_DROP_TA_T *prSrEventGloverDrop = (struct UNI_EVENT_SR_GLOBAL_VAR_SINGLE_DROP_TA_T *)Data;
+ 
++	if (!Data || Length < sizeof(*prSrEventGloverDrop))
++		return;
++
+ 	MTWF_DBG(NULL, DBG_CAT_FW, CATCFG_SR, DBG_LVL_ERROR,
+ 		 "SR Info - u1CurSrDropTaIdx = %d, u2SrTtlTxCntThr=%d\n",
+ 		  prSrEventGloverDrop->u1CurSrDropTaIdx,
+@@ -12954,10 +13134,13 @@ void UniCsrEventFixPwr(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8 u1Db
+ 	struct UNI_EVENT_CSR_FIXED_TXPOWER *prCsrFixedPwr = (struct UNI_EVENT_CSR_FIXED_TXPOWER *)Data;
+ 	CHAR *mode[2] = {"AUTO", "FIXED"};
+ 
++	if (!Data || Length < sizeof(*prCsrFixedPwr))
++		return;
++
+ 	MTWF_DBG(NULL, DBG_CAT_FW, CATCFG_SR, DBG_LVL_ERROR,
+ 		"Mode = %s\n"
+ 		"Fixed Power = %d\n",
+-		mode[prCsrFixedPwr->u1Mode],
++		(prCsrFixedPwr->u1Mode < ARRAY_SIZE(mode)) ? mode[prCsrFixedPwr->u1Mode] : (CHAR *)"UNKNOWN",
+ 		prCsrFixedPwr->u1FixedTXpower);
+ 
+ }
+@@ -12967,10 +13150,13 @@ void UniCsrEventFixRate(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8 u1D
+ 	struct UNI_EVENT_CSR_FIXED_RATE *prCsrFixedRate = (struct UNI_EVENT_CSR_FIXED_RATE *)Data;
+ 	CHAR *mode[2] = {"AUTO", "FIXED"};
+ 
++	if (!Data || Length < sizeof(*prCsrFixedRate))
++		return;
++
+ 	MTWF_DBG(NULL, DBG_CAT_FW, CATCFG_SR, DBG_LVL_ERROR,
+ 		"Mode = %s\n"
+ 		"Fixed Rate = %d\n",
+-		mode[prCsrFixedRate->u1Mode],
++		(prCsrFixedRate->u1Mode < ARRAY_SIZE(mode)) ? mode[prCsrFixedRate->u1Mode] : (CHAR *)"UNKNOWN",
+ 		prCsrFixedRate->u1FixedRate);
+ 
+ }
+@@ -12980,6 +13166,9 @@ void UniCsrEventStaInfo(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8 u1D
+ 	struct UNI_EVENT_CSR_STA_INFO_T *prCsrStaInfo = (struct UNI_EVENT_CSR_STA_INFO_T *)Data;
+ 	UINT_8 i = 0;
+ 
++	if (!Data || Length < sizeof(*prCsrStaInfo))
++		return;
++
+ 	for (i = 0; i < 8; i++) {
+ 		MTWF_DBG(NULL, DBG_CAT_FW, CATCFG_SR, DBG_LVL_ERROR,
+ 			"STA Info\nWCID = %d\n"
+@@ -13002,6 +13191,9 @@ void UniCsrEventCnt(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8 u1DbdcI
+ 	struct UNI_EVENT_COSR_EVENT_REC_CNT_T *prCsrEventCnt = (struct UNI_EVENT_COSR_EVENT_REC_CNT_T *)Data;
+ 	INT i = 0;
+ 
++	if (!Data || Length < sizeof(*prCsrEventCnt))
++		return;
++
+ 	MTWF_DBG(NULL, DBG_CAT_FW, CATCFG_SR, DBG_LVL_NOTICE,
+ 		"Share to\n");
+ 	for (i = 0; i < COSR_COOR_AP_NUM; i++) {
+@@ -13095,6 +13287,9 @@ void UniCsrEventCoSrInfo(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8 u1
+ {
+ 	struct UNI_EVENT_CSR_INFO_T *prCsrInfo = (struct UNI_EVENT_CSR_INFO_T *)Data;
+ 
++	if (!Data || Length < sizeof(*prCsrInfo))
++		return;
++
+ 	PrintSharedStaRaInfo(pAd, &prCsrInfo->rSharedStaRAInfo);
+ 	PrintSharingStaRaInfo(pAd, &prCsrInfo->rSharingStaRAInfo);
+ }
+@@ -13106,6 +13301,9 @@ void UniCsrEventCoordApInfo(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8
+ 	struct UNI_EVENT_CSR_COORDAP_INFO_T *prCsrCoordApInfo = (struct UNI_EVENT_CSR_COORDAP_INFO_T *)Data;
+ 	UINT_8 i = 0;
+ 
++	if (!Data || Length < sizeof(*prCsrCoordApInfo))
++		return;
++
+ 	for (i = 0; i < 3; i++) {
+ 		MTWF_DBG(NULL, DBG_CAT_FW, CATCFG_SR, DBG_LVL_ERROR,
+ 			"CoordAp Info\nAPID = %d\n"
+@@ -13127,6 +13325,11 @@ VOID UniSrEventSrSd(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8 u1DbdcI
+ {
+ 	struct UNI_EVENT_SR_SD_T *prSrEventSrSd = (struct UNI_EVENT_SR_SD_T *)Data;
+ 
++	if (!Data || Length < sizeof(*prSrEventSrSd))
++		return;
++	if (u1DbdcIdx >= ARRAY_SIZE(prSrEventSrSd->rSrSd))
++		return;
++
+ 	PrintSrSd(u1DbdcIdx, prSrEventSrSd->rSrSd);
+ }
+ 
+@@ -13134,6 +13337,11 @@ void UniPrintSrCnt(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8 u1DbdcId
+ {
+ 	struct UNI_EVENT_SR_CNT_T *prSrEventSrCnt = (struct UNI_EVENT_SR_CNT_T *)Data;
+ 
++	if (!Data || Length < sizeof(*prSrEventSrCnt))
++		return;
++	if (u1DbdcIdx >= ARRAY_SIZE(prSrEventSrCnt->rSrCnt))
++		return;
++
+ 	PrintSrCnt(u1DbdcIdx, prSrEventSrCnt->rSrCnt, prSrEventSrCnt->u4Value);
+ }
+ 
+@@ -13142,6 +13350,12 @@ void UniSrSrgBitmap(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8 u1DbdcI
+ 	struct UNI_EVENT_SR_SW_SRG_BITMAP_T *prSrEventSrgBitmap = (struct UNI_EVENT_SR_SW_SRG_BITMAP_T *)Data;
+ 	UINT_8 u1BitmapIdx = 0, u1ColorEn = 0, u1pBssidEn = 0;
+ 	CHAR *enable[2] = {" ", "V"};
++
++	if (!Data || Length < sizeof(*prSrEventSrgBitmap))
++		return;
++	if (u1DbdcIdx >= ARRAY_SIZE(prSrEventSrgBitmap->rSrSrgBitmap))
++		return;
++
+ 	/*UINT_32 u4Color = 0, u4pBssid = 0;*/
+ 
+ 	MTWF_DBG(NULL, DBG_CAT_FW, CATCFG_SR, DBG_LVL_ERROR,
+@@ -13170,6 +13384,9 @@ void UniPrintSrEvent(RTMP_ADAPTER *pAd,
+ {
+ 	struct UNI_EVENT_SR_EVENT_T *prSrEvent = (struct UNI_EVENT_SR_EVENT_T *)Data;
+ 
++	if (!Data || Length < sizeof(*prSrEvent))
++		return;
++
+ 	MTWF_DBG(NULL, DBG_CAT_FW, CATCFG_SR, DBG_LVL_ERROR,
+ 			" u4Value = %d\n", prSrEvent->u4Value);
+ }
+@@ -13179,6 +13396,9 @@ void UniPrintSrSupportmodeEvent(RTMP_ADAPTER *pAd,
+ {
+ 	struct UNI_EVENT_SR_EVENT_T *prSrEvent = (struct UNI_EVENT_SR_EVENT_T *)Data;
+ 
++	if (!Data || Length < sizeof(*prSrEvent))
++		return;
++
+ 	MTWF_DBG(NULL, DBG_CAT_FW, CATCFG_SR, DBG_LVL_ERROR,
+ 		"[%s] u4Value = %d\n", __func__, prSrEvent->u4Value);
+ 	wapp_send_sr_support_mode_query_rsp(pAd, prSrEvent->u4Value);
+@@ -13197,7 +13417,7 @@ void UniEventSRHandler(
+ 	UINT32 fixed_len = sizeof(struct UNI_EVENT_SR_T);
+ 	struct _RTMP_ADAPTER *pAd = NULL;
+ 
+-	if (Length < fixed_len) {
++	if (!pData || Length < fixed_len + 1) {
+ 		MTWF_DBG(pAd, DBG_CAT_FW, CATCFG_SR, DBG_LVL_WARN,
+ 			"invalid length = %d\n", Length);
+ 		return;
