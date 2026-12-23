@@ -1,0 +1,512 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 16:30:00 +0800
+Subject: [PATCH] net: ethernet: mtk: harden GDMA/PPE resume, IB1 publish, and PPD RCU
+
+Defer GDMA-to-PPE forwarding in mtk_open() when resetting or when the
+target GMAC's PPE slot is not active, resume GMAC PPE forwarding after
+mtk_eth_resume_ppe_locked() in both hnat_start() and hnat_warm_init()
+using a transaction-aware DMA check (preserving PPE resume during FE SER
+while MTK_RESETTING remains set), gate lockless set_gmac_ppe_fwd() via
+mtk_eth_is_dma_active(), publish FOE IB1 last with WRITE_ONCE() across
+all commit paths including hnat_mcast, reject shared skbs before writing
+FOE headroom in do_hnat_cpu_to_ge(), and manage ppd_dev coherently under
+RCU without a separate ppd_ifindex copy.
+
+Co-authored-by: padavanonly <padavanonly@github.com>
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+diff --git a/drivers/net/ethernet/mediatek/mtk_eth_reset.h b/drivers/net/ethernet/mediatek/mtk_eth_reset.h
+--- a/drivers/net/ethernet/mediatek/mtk_eth_reset.h
++++ b/drivers/net/ethernet/mediatek/mtk_eth_reset.h
+@@ -109,6 +109,8 @@ struct sk_buff;
+ 
+ bool mtk_eth_is_gmac_dev(const struct net_device *dev);
+ int mtk_eth_get_gmac_ppe_idx(int gmac_id);
++bool mtk_eth_is_dma_active(void);
++bool mtk_eth_hnat_tx_dma_active(const struct mtk_eth_hnat_tx *tx);
+ 
+ typedef bool (*mtk_eth_hnat_hqos_ext_rxd_fn)(u32 rxd5);
+ typedef bool (*mtk_eth_hnat_hqos_ext_skb_fn)(struct sk_buff *skb);
+diff --git a/drivers/net/ethernet/mediatek/mtk_eth_soc.c b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -48,8 +48,10 @@
+ #if defined(CONFIG_NET_MEDIATEK_HNAT) || defined(CONFIG_NET_MEDIATEK_HNAT_MODULE)
+ #include "mtk_hnat/nf_hnat_mtk.h"
+ #endif
+-struct net_device *ppd_dev;
++struct net_device __rcu *ppd_dev;
+ EXPORT_SYMBOL(ppd_dev);
++
++static bool mtk_eth_is_ppe_active(const struct mtk_eth *eth, u8 ppe_idx);
+ DEFINE_SPINLOCK(mtk_qdma_window_lock);
+ EXPORT_SYMBOL_GPL(mtk_qdma_window_lock);
+ 
+@@ -3339,11 +3341,16 @@ static int mtk_poll_rx(struct napi_struct *napi, int budget,
+ 				goto skip_rx;
+ 		}
+ #endif
+-		if (sent_ppd && ppd_dev){
+-			skb->protocol = eth_hdr(skb)->h_proto;
+-			skb->dev = ppd_dev;
+-			skb->mark = 0x78681415;
+-		} else if (!sent_ppd && eth->mac[mac]->is_ppd_dev) {
++		rcu_read_lock();
++		if (sent_ppd) {
++			struct net_device *ppd = rcu_dereference(ppd_dev);
++
++			if (ppd) {
++				skb->protocol = eth_hdr(skb)->h_proto;
++				skb->dev = ppd;
++				skb->mark = 0x78681415;
++			}
++		} else if (eth->mac[mac]->is_ppd_dev) {
+ 			skb->mark = 0x78681415;
+ 		}
+ 		{
+@@ -3360,6 +3367,7 @@ static int mtk_poll_rx(struct napi_struct *napi, int budget,
+ 				DEV_STATS_INC(netdev, multicast);
+ 			napi_gro_receive(napi, skb);
+ 		}
++		rcu_read_unlock();
+ 
+ skip_rx:
+ 		ring->data[idx] = new_data;
+@@ -5450,7 +5458,13 @@ static int mtk_open(struct net_device *dev)
+ 				    ppe_idx >= soc->ppe_num ||
+ 				    !soc->reg_map->gdma_to_ppe[ppe_idx])
+ 					ppe_idx = 0;
+-				gdm_config = soc->reg_map->gdma_to_ppe[ppe_idx];
++
++				if (IS_ENABLED(CONFIG_NET_MEDIATEK_HNAT) &&
++				    (test_bit(MTK_RESETTING, &eth->state) ||
++				     !mtk_eth_is_ppe_active(eth, ppe_idx)))
++					gdm_config = MTK_GDMA_TO_PDMA;
++				else
++					gdm_config = soc->reg_map->gdma_to_ppe[ppe_idx];
+ 			}
+ 			mtk_gdm_config(eth, target_mac->id, gdm_config);
+ 		}
+@@ -6093,6 +6107,15 @@ struct mtk_ppe_registry {
+ 
+ static LIST_HEAD(mtk_ppe_registries);
+ static DEFINE_MUTEX(mtk_hnat_provider_lock);
++
++static bool mtk_eth_is_ppe_active(const struct mtk_eth *eth, u8 ppe_idx)
++{
++	const struct mtk_ppe_registry *r = READ_ONCE(eth->ppe_registry);
++
++	if (!r || ppe_idx >= MTK_PPE_OWNER_MAX)
++		return false;
++	return READ_ONCE(r->ppe[ppe_idx].state) == MTK_PPE_ACTIVE;
++}
+ static atomic64_t mtk_hnat_ser_epoch = ATOMIC64_INIT(1);
+ 
+ u64 mtk_hnat_get_ser_epoch(void)
+@@ -6436,6 +6459,32 @@ int mtk_eth_get_gmac_ppe_idx(int gmac_id)
+ }
+ EXPORT_SYMBOL_GPL(mtk_eth_get_gmac_ppe_idx);
+ 
++bool mtk_eth_is_dma_active(void)
++{
++	struct mtk_eth *eth;
++	bool active = false;
++
++	rcu_read_lock();
++	eth = rcu_dereference(g_eth);
++	if (eth && !test_bit(MTK_REMOVING, &eth->state) &&
++	    !test_bit(MTK_RESETTING, &eth->state))
++		active = refcount_read(&eth->dma_refcnt) > 0;
++	rcu_read_unlock();
++
++	return active;
++}
++EXPORT_SYMBOL_GPL(mtk_eth_is_dma_active);
++
++bool mtk_eth_hnat_tx_dma_active(const struct mtk_eth_hnat_tx *tx)
++{
++	if (!tx || !tx->locked || !tx->eth)
++		return false;
++
++	return !test_bit(MTK_REMOVING, &tx->eth->state) &&
++	       refcount_read(&tx->eth->dma_refcnt) > 0;
++}
++EXPORT_SYMBOL_GPL(mtk_eth_hnat_tx_dma_active);
++
+ static int
+ mtk_eth_hnat_begin_rtnl(struct mtk_eth_hnat_tx *tx,
+ 			bool allow_reset, bool owns_rtnl,
+diff --git a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
+@@ -1171,7 +1171,7 @@ static int mtk_set_wdma_pse_port_state(u32 wdma_idx, bool up)
+ 	return 0;
+ }
+ 
+-void set_gmac_ppe_fwd(int port, int enable)
++static void __set_gmac_ppe_fwd(int port, int enable, bool dma_active)
+ {
+ 	void __iomem *reg;
+ 	int gmac_id, ppe_idx;
+@@ -1200,6 +1200,8 @@ void set_gmac_ppe_fwd(int port, int enable)
+ 		return;
+ 
+ 	if (enable) {
++		if (!dma_active)
++			return;
+ #if defined(CONFIG_MEDIATEK_NETSYS_V2) || defined(CONFIG_MEDIATEK_NETSYS_V3)
+ 		if (CFG_PPE_NUM >= 3 && ppe_idx == 2)
+ 			cr_set_field(reg, GDM_ALL_FRC_MASK,
+@@ -1232,6 +1234,11 @@ void set_gmac_ppe_fwd(int port, int enable)
+ 	}
+ }
+ 
++void set_gmac_ppe_fwd(int port, int enable)
++{
++	__set_gmac_ppe_fwd(port, enable, enable ? mtk_eth_is_dma_active() : false);
++}
++
+ static int entry_mac_cmp(struct foe_entry *entry, const u8 *mac,
+ 			 enum entry_cmp_flags flags)
+ {
+@@ -2453,6 +2460,11 @@ static int hnat_start(void)
+ 	if (err)
+ 		goto err_unwind_started;
+ 
++	if (mtk_eth_hnat_tx_dma_active(&tx)) {
++		__set_gmac_ppe_fwd(NR_GMAC1_PORT, 1, true);
++		__set_gmac_ppe_fwd(NR_GMAC2_PORT, 1, true);
++		__set_gmac_ppe_fwd(NR_GMAC3_PORT, 1, true);
++	}
+ 	mtk_eth_hnat_end(&tx);
+ 	return 0;
+ 
+@@ -2687,6 +2699,29 @@ static void hnat_stop_locked(struct mtk_hnat *h, struct mtk_eth_hnat_tx *tx,
+ 		hnat_retain_unquiesced_ppe_tables(h, tx, ppe_id);
+ }
+ 
++static DEFINE_MUTEX(hnat_ppd_dev_lock);
++
++void hnat_assign_ppd_dev(struct net_device *new_dev)
++{
++	struct net_device *old_dev;
++
++	might_sleep();
++	mutex_lock(&hnat_ppd_dev_lock);
++	old_dev = rcu_dereference_protected(ppd_dev,
++					    lockdep_is_held(&hnat_ppd_dev_lock));
++	if (old_dev == new_dev) {
++		mutex_unlock(&hnat_ppd_dev_lock);
++		return;
++	}
++	if (new_dev)
++		dev_hold(new_dev);
++	rcu_assign_pointer(ppd_dev, new_dev);
++	synchronize_net();
++	if (old_dev)
++		dev_put(old_dev);
++	mutex_unlock(&hnat_ppd_dev_lock);
++}
++
+ static void hnat_release_netdev(void)
+ {
+ 	struct extdev_entry *ext_entry;
+@@ -2710,7 +2745,7 @@ static void hnat_release_netdev(void)
+ 		kfree(ext_entry);
+ 	}
+ 
+-	hnat_assign_held_dev(&ppd_dev, NULL);
++	hnat_assign_ppd_dev(NULL);
+ 	hnat_assign_held_dev(&hnat_priv->g_ppdev, NULL);
+ 	hnat_assign_held_dev(&hnat_priv->g_wandev, NULL);
+ }
+@@ -2975,9 +3010,11 @@ int hnat_warm_init(void)
+ 		}
+ 	}
+ 
+-	set_gmac_ppe_fwd(NR_GMAC1_PORT, 1);
+-	set_gmac_ppe_fwd(NR_GMAC2_PORT, 1);
+-	set_gmac_ppe_fwd(NR_GMAC3_PORT, 1);
++	if (mtk_eth_hnat_tx_dma_active(&tx)) {
++		__set_gmac_ppe_fwd(NR_GMAC1_PORT, 1, true);
++		__set_gmac_ppe_fwd(NR_GMAC2_PORT, 1, true);
++		__set_gmac_ppe_fwd(NR_GMAC3_PORT, 1, true);
++	}
+ 	register_netevent_notifier(&nf_hnat_netevent_nb);
+ 
+ 	hnat_start_ppe_occupancy(hnat_priv);
+diff --git a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
+@@ -875,6 +875,7 @@ struct hnat_ipv6_hnapt {
+ 
+ struct foe_entry {
+ 	union {
++		u32 ib1;
+ 		struct hnat_unbind_info_blk udib1;
+ 		struct hnat_bind_info_blk bfib1;
+ 		struct hnat_ipv4_hnapt ipv4_hnapt;
+@@ -1520,7 +1521,8 @@ static inline void hnat_ext_slot_set_locked(struct mtk_hnat *priv,
+ 
+ extern const struct of_device_id of_hnat_match[];
+ extern struct mtk_hnat *hnat_priv;
+-extern struct net_device *ppd_dev;
++extern struct net_device __rcu *ppd_dev;
++void hnat_assign_ppd_dev(struct net_device *new_dev);
+ 
+ static inline void hnat_assign_held_dev(struct net_device **slot,
+ 					struct net_device *new_dev)
+@@ -1572,6 +1574,17 @@ static inline void hnat_copy_foe_info(struct foe_entry *dst,
+ 	       sizeof(*dst) - offset);
+ }
+ 
++/* Publish IB1 last with WRITE_ONCE after all FOE payload stores. */
++static inline void hnat_commit_entry(struct foe_entry *dst,
++				     const struct foe_entry *src)
++{
++	BUILD_BUG_ON(offsetof(struct foe_entry, ipv6_hnapt.ipv6_sip0) != sizeof(dst->ib1));
++	hnat_copy_foe_info(dst, src);
++	wmb();
++	WRITE_ONCE(dst->ib1, src->ib1);
++	dma_wmb();
++}
++
+ static inline int hnat_entry_vlan_fields(struct foe_entry *entry, u16 **vlan1,
+ 					 u16 **vlan2, u16 **etype)
+ {
+diff --git a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_debugfs.c b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_debugfs.c
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_debugfs.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_debugfs.c
+@@ -15,6 +15,7 @@
+ #include <linux/slab.h>
+ #include <linux/dma-mapping.h>
+ #include <linux/netdevice.h>
++#include <linux/rtnetlink.h>
+ #include <linux/iopoll.h>
+ #include <linux/inet.h>
+ #include <net/ipv6.h>
+@@ -2544,32 +2545,30 @@ static ssize_t hnat_ppd_if_write(struct file *file, const char __user *buffer,
+ 
+ 	tmp = buf;
+ 	p = strsep(&tmp, "\n\r ");
+-	dev = dev_get_by_name(&init_net, p);
+-
++	rtnl_lock();
++	dev = __dev_get_by_name(&init_net, p);
+ 	if (dev) {
+ 		hnat_assign_held_dev(&hnat_priv->g_ppdev, dev);
+-		dev_put(dev);
+-
++		hnat_assign_ppd_dev(dev);
+ 		strscpy(hnat_priv->ppd, p, sizeof(hnat_priv->ppd));
+-		pr_info("hnat_priv ppd = %s\n", hnat_priv->ppd);
+-	} else {
+-		pr_info("no such device!\n");
+ 	}
++	rtnl_unlock();
+ 
+-	return count;
++	return dev ? count : -ENODEV;
+ }
+ 
+ static int hnat_ppd_if_read(struct seq_file *m, void *private)
+ {
+-	pr_info("hnat_priv ppd = %s\n", hnat_priv->ppd);
+-
+-	if (hnat_priv->g_ppdev) {
+-		pr_info("hnat_priv g_ppdev name = %s\n",
+-			hnat_priv->g_ppdev->name);
+-	} else {
+-		pr_info("hnat_priv g_ppdev is null!\n");
+-	}
++	char active[IFNAMSIZ];
++	struct net_device *dev;
+ 
++	rtnl_lock();
++	rcu_read_lock();
++	dev = rcu_dereference(ppd_dev);
++	strscpy(active, dev ? dev->name : "none", sizeof(active));
++	rcu_read_unlock();
++	seq_printf(m, "configured=%s active=%s\n", hnat_priv->ppd, active);
++	rtnl_unlock();
+ 	return 0;
+ }
+ 
+@@ -4027,9 +4026,8 @@ static ssize_t hnat_static_entry_write(struct file *file,
+ 		foe = &hnat_priv->foe_table_cpu[ppe_id][hash];
+ 	}
+ 
+-	/* We must ensure all info has been updated before set to hw */
+-	wmb();
+-	memcpy(foe, &entry, sizeof(entry));
++	/* Publish IB1 last after payload stores */
++	hnat_commit_entry(foe, &entry);
+ 	spin_unlock_bh(&hnat_priv->entry_lock);
+ 
+ 	debug_level = 7;
+diff --git a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_mcast.c b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_mcast.c
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_mcast.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_mcast.c
+@@ -856,11 +856,7 @@ static void hnat_mcast_run_hw_ops(struct list_head *hw_ops)
+ 				u8 orig_state = hw_foe->bfib1.state;
+ 
+ 				hop->new_foe.bfib1.state = orig_state;
+-				hnat_copy_foe_info(hw_foe, &hop->new_foe);
+-				wmb();
+-				memcpy(&hw_foe->bfib1, &hop->new_foe.bfib1,
+-				       sizeof(hop->new_foe.bfib1));
+-				dma_wmb();
++				hnat_commit_entry(hw_foe, &hop->new_foe);
+ 				if (hop->clr_cache && orig_state == BIND)
+ 					need_clr_cache = true;
+ 			}
+diff --git a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
+@@ -249,7 +249,8 @@ int get_index_from_dev(const struct net_device *dev)
+ static inline struct net_device *get_dev_from_index(int index)
+ {
+ 	if (index == 1234)
+-		return READ_ONCE(ppd_dev);
++		return rcu_dereference_check(ppd_dev,
++						     rcu_read_lock_held() || rcu_read_lock_bh_held());
+ 
+ 	if (!hnat_priv || index < HNAT_EXT_SLOT_BASE ||
+ 	    index >= HNAT_EXT_SLOT_BASE + MAX_EXT_DEVS)
+@@ -769,9 +770,9 @@ void ppd_dev_setting(void)
+ 		new_ppdev = new_rxdev;
+ 
+ 	old_rxdev = READ_ONCE(hnat_priv->g_ppdev);
+-	old_ppdev = READ_ONCE(ppd_dev);
++	old_ppdev = rcu_access_pointer(ppd_dev);
+ 	hnat_assign_held_dev(&hnat_priv->g_ppdev, new_rxdev);
+-	hnat_assign_held_dev(&ppd_dev, new_ppdev);
++	hnat_assign_ppd_dev(new_ppdev);
+ 
+ 	if (old_rxdev != new_rxdev || old_ppdev != new_ppdev)
+ 		pr_info("%s : now rx dev: %s, tx dev: %s\n",
+@@ -899,7 +900,7 @@ int nf_hnat_netdevice_event(struct notifier_block *unused, unsigned long event,
+ 		}
+ 
+ 		if (need_rebind || IS_LAN_GRP(dev) || IS_WAN(dev) ||
+-		    IS_PPD(dev) || READ_ONCE(ppd_dev) == dev ||
++		    IS_PPD(dev) || rcu_access_pointer(ppd_dev) == dev ||
+ 		    READ_ONCE(hnat_priv->g_ppdev) == dev)
+ 			foe_clear_all_bind_entries();
+ 
+@@ -907,8 +908,8 @@ int nf_hnat_netdevice_event(struct notifier_block *unused, unsigned long event,
+ 		break;
+ 	}
+ 	case NETDEV_UNREGISTER:
+-		if (READ_ONCE(ppd_dev) == dev)
+-			hnat_assign_held_dev(&ppd_dev, NULL);
++		if (rcu_access_pointer(ppd_dev) == dev)
++			hnat_assign_ppd_dev(NULL);
+ 		if (READ_ONCE(hnat_priv->g_ppdev) == dev)
+ 			hnat_assign_held_dev(&hnat_priv->g_ppdev, NULL);
+ 		if (READ_ONCE(hnat_priv->g_wandev) == dev)
+@@ -2500,7 +2501,7 @@ unsigned int do_hnat_ext_to_ge2(struct sk_buff *skb, const char *func)
+ 		if (IS_BOND(dev) && skb_hnat_is_hashed(skb))
+ 			skb_set_hash(skb, skb_hnat_entry(skb) >> 1, PKT_HASH_TYPE_L4);
+ 
+-		if (dev == READ_ONCE(ppd_dev)) {
++		if (dev == rcu_access_pointer(ppd_dev)) {
+ 			skb->mark = MTK_HNAT_PPD_MARK;
+ 		} else if (unlikely(skb->mark == MTK_HNAT_PPD_MARK)) {
+ 			skb->mark = 0;
+@@ -3278,7 +3279,7 @@ static unsigned int do_hnat_cpu_to_ge(struct sk_buff *skb)
+ 	 */
+ 	need_headroom = FOE_INFO_LEN + ETH_HLEN +
+ 			(skb_vlan_tag_present(skb) ? VLAN_HLEN : 0);
+-        if (unlikely(skb_cow_head(skb, need_headroom)))
++        if (unlikely(skb_shared(skb) || skb_cow_head(skb, need_headroom)))
+                 return -1;
+ 
+ 	memset(skb_hnat_info(skb), 0, FOE_INFO_LEN);
+@@ -6275,10 +6276,7 @@ hnat_skip_fill_inner:
+ 	entry.bfib1.state = BIND;
+ 	hnat_record_foe_nh_meta_locked(skb, &hw_path, &entry);
+ 	wmb();
+-	hnat_copy_foe_info(foe, &entry);
+-	wmb();
+-	memcpy(&foe->bfib1, &entry.bfib1, sizeof(entry.bfib1));
+-	dma_wmb();
++	hnat_commit_entry(foe, &entry);
+ 	hnat_note_ppe_bind_locked(hnat_priv);
+ 	hnat_mib_bind_end(hnat_priv, ppe_id, &guard);
+ 	spin_unlock_bh(&hnat_priv->entry_lock);
+@@ -6929,10 +6927,7 @@ static unsigned int skb_to_hnat_info(struct sk_buff *skb,
+ 	if ((skb_hnat_tops(skb) && (hw_path->flags & BIT(DEV_PATH_TNL))) ||
+ 	    (!skb_hnat_cdrt(skb) && skb_hnat_is_encrypt(skb) &&
+ 	     skb_dst(skb) && dst_xfrm(skb_dst(skb)))) {
+-		hnat_copy_foe_info(foe, &entry);
+-		wmb();
+-		memcpy(&foe->bfib1, &entry.bfib1, sizeof(entry.bfib1));
+-		dma_wmb();
++		hnat_commit_entry(foe, &entry);
+ 		return 0;
+ 	}
+ 
+@@ -7300,12 +7295,7 @@ hnat_entry_bind:
+ 	/* Before entry enter BIND state, write other fields first,
+ 	 * prevent racing with hardware accesses.
+ 	 */
+-	hnat_copy_foe_info(foe, &entry);
+-	/* We must ensure all info has been updated before set to hw */
+-	wmb();
+-	/* After other fields have been written, write info1 to BIND the entry */
+-	memcpy(&foe->bfib1, &entry.bfib1, sizeof(entry.bfib1));
+-	dma_wmb();
++	hnat_commit_entry(foe, &entry);
+ #if defined(CONFIG_MEDIATEK_NETSYS_V3)
+ 	if (!whnat)
+ 		hnat_npu_ack_record_bind_locked(hnat_priv,
+@@ -7746,12 +7736,7 @@ int mtk_sw_nat_hook_tx(struct sk_buff *skb, int gmac_no)
+ 	/* Before entry enter BIND state, write other fields first,
+          * prevent racing with hardware accesses.
+          */
+-	hnat_copy_foe_info(hw_entry, &entry);
+-        /* We must ensure all info has been updated before set to hw */
+-        wmb();
+-        /* After other fields have been writtefn, write info1 to BIND the entry */
+-        memcpy(&hw_entry->bfib1, &entry.bfib1, sizeof(entry.bfib1));
+-        dma_wmb();
++	hnat_commit_entry(hw_entry, &entry);
+ 	hnat_note_ppe_bind_locked(hnat_priv);
+ 	hnat_mib_bind_end(hnat_priv, skb_hnat_ppe(skb), &guard);
+ 	{
+@@ -8629,10 +8614,7 @@ mtk_464xlat_post_process(struct sk_buff *skb, const struct net_device *out)
+ 
+ 	/* We must ensure all info has been updated before set to hw */
+ 	wmb();
+-	hnat_copy_foe_info(foe, &entry);
+-	wmb();
+-	memcpy(&foe->bfib1, &entry.bfib1, sizeof(entry.bfib1));
+-	dma_wmb();
++	hnat_commit_entry(foe, &entry);
+ 	if (!was_bound)
+ 		hnat_note_ppe_bind_locked(hnat_priv);
+ 	hnat_mib_bind_end(hnat_priv, ppe_id, &guard);
+@@ -9215,18 +9197,19 @@ mtk_hnat_br_nf_local_out(void *priv, struct sk_buff *skb,
+ 	    !(IS_SPACE_AVAILABLE_HEAD(skb) && is_magic_tag_valid(skb) &&
+ 	      (FROM_GE_PPD(skb) || FROM_GE_LAN(skb) || FROM_GE_WAN(skb) ||
+ 	       FROM_WED(skb) || FROM_EXT(skb) || FROM_GE_VIRTUAL(skb)))) {
+-		struct net_device *ppd = READ_ONCE(ppd_dev);
++		struct net_device *ppd;
+ 		bool same_br = false;
+ 
++		rcu_read_lock();
++		ppd = rcu_dereference(ppd_dev);
+ 		if (ppd && (ppd->flags & IFF_UP)) {
+ 			struct net_device *ppd_br, *out_br;
+ 
+-			rcu_read_lock();
+ 			ppd_br = netdev_master_upper_dev_get_rcu(ppd);
+ 			out_br = netdev_master_upper_dev_get_rcu((struct net_device *)state->out);
+ 			same_br = (ppd_br && ppd_br == out_br);
+-			rcu_read_unlock();
+ 		}
++		rcu_read_unlock();
+ 		if (same_br && !do_hnat_cpu_to_ge(skb))
+ 			return NF_STOLEN;
+ 	}

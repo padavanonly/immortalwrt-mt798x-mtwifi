@@ -1,0 +1,385 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 12:30:00 +0800
+Subject: [PATCH] mtk_hnat: convert debugfs readers to seq_printf and fix writable modes
+
+Convert cpu_reason, hnat_setting, qos_toggle, and hnat_version debugfs
+readers from pr_info() to seq_printf(). Remove auto-zero from
+cpu_reason_read() and add explicit clear/2 handling in cpu_reason_write().
+Restrict hnat_setting_read() to known-safe hnat_regs[] offsets per PPE
+instead of sweeping across adjacent PPE windows and printing foe_table_dev
+DMA addresses, deduplicate VPM_TPID, return machine-readable qos_toggle
+values, reject invalid write commands with -EINVAL, and set writable
+debugfs nodes to 0644.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+diff --git a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_debugfs.c b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_debugfs.c
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_debugfs.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_debugfs.c
+@@ -1819,7 +1819,7 @@
+ 	line[length] = '\0';
+ 
+ 	if (sscanf(line, "%15s %1d", name, &enable) != 2)
+-		return -EFAULT;
++		return -EINVAL;
+ 
+ 	dev = dev_get_by_name(&init_net, name);
+ 
+@@ -1853,50 +1853,46 @@
+ 
+ int cpu_reason_read(struct seq_file *m, void *private)
+ {
+-	int i;
+-
+-	pr_info("============ CPU REASON =========\n");
+-	pr_info("(2)IPv4(IPv6) TTL(hop limit) = %u\n", dbg_cpu_reason_cnt[0]);
+-	pr_info("(3)Ipv4(IPv6) has option(extension) header = %u\n",
+-		dbg_cpu_reason_cnt[1]);
+-	pr_info("(7)No flow is assigned = %u\n", dbg_cpu_reason_cnt[2]);
+-	pr_info("(8)IPv4 HNAT doesn't support IPv4 /w fragment = %u\n",
+-		dbg_cpu_reason_cnt[3]);
+-	pr_info("(9)IPv4 HNAPT/DS-Lite doesn't support IPv4 /w fragment = %u\n",
+-		dbg_cpu_reason_cnt[4]);
+-	pr_info("(10)IPv4 HNAPT/DS-Lite can't find TCP/UDP sport/dport = %u\n",
+-		dbg_cpu_reason_cnt[5]);
+-	pr_info("(11)IPv6 5T-route/6RD can't find TCP/UDP sport/dport = %u\n",
+-		dbg_cpu_reason_cnt[6]);
+-	pr_info("(12)Ingress packet is TCP fin/syn/rst = %u\n",
+-		dbg_cpu_reason_cnt[7]);
+-	pr_info("(13)FOE Un-hit = %u\n", dbg_cpu_reason_cnt[8]);
+-	pr_info("(14)FOE Hit unbind = %u\n", dbg_cpu_reason_cnt[9]);
+-	pr_info("(15)FOE Hit unbind & rate reach = %u\n",
+-		dbg_cpu_reason_cnt[10]);
+-	pr_info("(16)Hit bind PPE TCP FIN entry = %u\n",
+-		dbg_cpu_reason_cnt[11]);
+-	pr_info("(17)Hit bind PPE entry and TTL(hop limit) = 1 and TTL(hot limit) - 1 = %u\n",
+-		dbg_cpu_reason_cnt[12]);
+-	pr_info("(18)Hit bind and VLAN replacement violation = %u\n",
+-		dbg_cpu_reason_cnt[13]);
+-	pr_info("(19)Hit bind and keep alive with unicast old-header packet = %u\n",
+-		dbg_cpu_reason_cnt[14]);
+-	pr_info("(20)Hit bind and keep alive with multicast new-header packet = %u\n",
+-		dbg_cpu_reason_cnt[15]);
+-	pr_info("(21)Hit bind and keep alive with duplicate old-header packet = %u\n",
+-		dbg_cpu_reason_cnt[16]);
+-	pr_info("(22)FOE Hit bind & force to CPU = %u\n",
+-		dbg_cpu_reason_cnt[17]);
+-	pr_info("(28)Hit bind and exceed MTU =%u\n", dbg_cpu_reason_cnt[18]);
+-	pr_info("(24)Hit bind multicast packet to CPU = %u\n",
+-		dbg_cpu_reason_cnt[19]);
+-	pr_info("(25)Hit bind multicast packet to GMAC & CPU = %u\n",
+-		dbg_cpu_reason_cnt[20]);
+-	pr_info("(26)Pre bind = %u\n", dbg_cpu_reason_cnt[21]);
+-
+-	for (i = 0; i < 22; i++)
+-		dbg_cpu_reason_cnt[i] = 0;
++	seq_puts(m, "============ CPU REASON =========\n");
++	seq_printf(m, "(2)IPv4(IPv6) TTL(hop limit) = %u\n", dbg_cpu_reason_cnt[0]);
++	seq_printf(m, "(3)Ipv4(IPv6) has option(extension) header = %u\n",
++		   dbg_cpu_reason_cnt[1]);
++	seq_printf(m, "(7)No flow is assigned = %u\n", dbg_cpu_reason_cnt[2]);
++	seq_printf(m, "(8)IPv4 HNAT doesn't support IPv4 /w fragment = %u\n",
++		   dbg_cpu_reason_cnt[3]);
++	seq_printf(m, "(9)IPv4 HNAPT/DS-Lite doesn't support IPv4 /w fragment = %u\n",
++		   dbg_cpu_reason_cnt[4]);
++	seq_printf(m, "(10)IPv4 HNAPT/DS-Lite can't find TCP/UDP sport/dport = %u\n",
++		   dbg_cpu_reason_cnt[5]);
++	seq_printf(m, "(11)IPv6 5T-route/6RD can't find TCP/UDP sport/dport = %u\n",
++		   dbg_cpu_reason_cnt[6]);
++	seq_printf(m, "(12)Ingress packet is TCP fin/syn/rst = %u\n",
++		   dbg_cpu_reason_cnt[7]);
++	seq_printf(m, "(13)FOE Un-hit = %u\n", dbg_cpu_reason_cnt[8]);
++	seq_printf(m, "(14)FOE Hit unbind = %u\n", dbg_cpu_reason_cnt[9]);
++	seq_printf(m, "(15)FOE Hit unbind & rate reach = %u\n",
++		   dbg_cpu_reason_cnt[10]);
++	seq_printf(m, "(16)Hit bind PPE TCP FIN entry = %u\n",
++		   dbg_cpu_reason_cnt[11]);
++	seq_printf(m, "(17)Hit bind PPE entry and TTL(hop limit) = 1 and TTL(hot limit) - 1 = %u\n",
++		   dbg_cpu_reason_cnt[12]);
++	seq_printf(m, "(18)Hit bind and VLAN replacement violation = %u\n",
++		   dbg_cpu_reason_cnt[13]);
++	seq_printf(m, "(19)Hit bind and keep alive with unicast old-header packet = %u\n",
++		   dbg_cpu_reason_cnt[14]);
++	seq_printf(m, "(20)Hit bind and keep alive with multicast new-header packet = %u\n",
++		   dbg_cpu_reason_cnt[15]);
++	seq_printf(m, "(21)Hit bind and keep alive with duplicate old-header packet = %u\n",
++		   dbg_cpu_reason_cnt[16]);
++	seq_printf(m, "(22)FOE Hit bind & force to CPU = %u\n",
++		   dbg_cpu_reason_cnt[17]);
++	seq_printf(m, "(28)Hit bind and exceed MTU =%u\n", dbg_cpu_reason_cnt[18]);
++	seq_printf(m, "(24)Hit bind multicast packet to CPU = %u\n",
++		   dbg_cpu_reason_cnt[19]);
++	seq_printf(m, "(25)Hit bind multicast packet to GMAC & CPU = %u\n",
++		   dbg_cpu_reason_cnt[20]);
++	seq_printf(m, "(26)Pre bind = %u\n", dbg_cpu_reason_cnt[21]);
++
+ 	return 0;
+ }
+ 
+@@ -1913,12 +1909,12 @@
+ 	u32 len = count;
+ 	long arg0 = 0, arg1 = 0;
+ 	char *p_token = NULL;
+-	char *p_delimiter = " \t";
++	char *p_delimiter = " \t\r\n";
+ 	int ret;
+ 
+ 	if (len >= sizeof(buf)) {
+ 		pr_info("input handling fail!\n");
+-		return -1;
++		return -EINVAL;
+ 	}
+ 
+ 	if (copy_from_user(buf, buffer, len))
+@@ -1926,27 +1922,43 @@
+ 
+ 	buf[len] = '\0';
+ 
+-	p_buf = buf;
++	p_buf = strim(buf);
++	if (!*p_buf)
++		return len;
++
+ 	p_token = strsep(&p_buf, p_delimiter);
+-	if (!p_token)
+-		arg0 = 0;
+-	else
+-		ret = kstrtol(p_token, 10, &arg0);
++	if (!p_token || !*p_token)
++		return len;
++
++	if (!strcmp(p_token, "clear")) {
++		memset(dbg_cpu_reason_cnt, 0, sizeof(dbg_cpu_reason_cnt));
++		return len;
++	}
++
++	ret = kstrtol(p_token, 10, &arg0);
++	if (ret)
++		return -EINVAL;
+ 
+ 	switch (arg0) {
+ 	case 0:
+ 	case 1:
++		if (p_buf)
++			p_buf = skip_spaces(p_buf);
+ 		p_token = strsep(&p_buf, p_delimiter);
+-		if (!p_token)
++		if (!p_token || !*p_token)
+ 			arg1 = 0;
+-		else
++		else {
+ 			ret = kstrtol(p_token, 10, &arg1);
++			if (ret)
++				return -EINVAL;
++		}
+ 		break;
++	case 2:
++		memset(dbg_cpu_reason_cnt, 0, sizeof(dbg_cpu_reason_cnt));
++		return len;
+ 	default:
+ 		pr_info("no handler defined for command id(0x%08lx)\n\r", arg0);
+-		arg0 = 0;
+-		arg1 = 0;
+-		break;
++		return -EINVAL;
+ 	}
+ 
+ 	(*hnat_set_func[arg0])(arg1);
+@@ -2321,20 +2333,19 @@
+ int __hnat_setting_read(struct seq_file *m, void *private, u32 ppe_id)
+ {
+ 	struct mtk_hnat *h = hnat_priv;
++	const struct debugfs_reg32 *reg;
+ 	int i;
+-	int cr_max;
+-
+-	if (ppe_id >= CFG_PPE_NUM)
+-		return -EINVAL;
+-
+-	cr_max = 319 * 4;
+-	for (i = 0; i < cr_max; i = i + 0x10) {
+-		pr_info("0x%p : 0x%08x 0x%08x 0x%08x 0x%08x\n",
+-			(void *)h->foe_table_dev[ppe_id] + i,
+-			readl(h->ppe_base[ppe_id] + i),
+-			readl(h->ppe_base[ppe_id] + i + 4),
+-			readl(h->ppe_base[ppe_id] + i + 8),
+-			readl(h->ppe_base[ppe_id] + i + 0xc));
++
++	if (!h || ppe_id >= CFG_PPE_NUM || !h->ppe_base[ppe_id] || !h->regset[ppe_id])
++		return 0;
++
++	for (i = 0; i < h->regset[ppe_id]->nregs; i++) {
++		reg = &h->regset[ppe_id]->regs[i];
++		if (reg->offset == PPE_CAH_RDATA)
++			continue;
++		seq_printf(m, "ppe%u +0x%03lx %-12s = 0x%08x\n",
++			   ppe_id, reg->offset, reg->name,
++			   readl(h->ppe_base[ppe_id] + reg->offset));
+ 	}
+ 
+ 	return 0;
+@@ -2363,12 +2374,12 @@
+ 	u32 len = count;
+ 	long arg0 = 0, arg1 = 0;
+ 	char *p_token = NULL;
+-	char *p_delimiter = " \t";
++	char *p_delimiter = " \t\r\n";
+ 	int ret;
+ 
+ 	if (len >= sizeof(buf)) {
+ 		pr_info("input handling fail!\n");
+-		return -1;
++		return -EINVAL;
+ 	}
+ 
+ 	if (copy_from_user(buf, buffer, len))
+@@ -2376,12 +2387,17 @@
+ 
+ 	buf[len] = '\0';
+ 
+-	p_buf = buf;
++	p_buf = strim(buf);
++	if (!*p_buf)
++		return len;
++
+ 	p_token = strsep(&p_buf, p_delimiter);
+-	if (!p_token)
+-		arg0 = 0;
+-	else
+-		ret = kstrtol(p_token, 10, &arg0);
++	if (!p_token || !*p_token)
++		return len;
++
++	ret = kstrtol(p_token, 10, &arg0);
++	if (ret)
++		return -EINVAL;
+ 
+ 	switch (arg0) {
+ 	case 0:
+@@ -2397,17 +2413,20 @@
+ 	case 10:
+ 	case 11:
+ 	case 12:
++		if (p_buf)
++			p_buf = skip_spaces(p_buf);
+ 		p_token = strsep(&p_buf, p_delimiter);
+-		if (!p_token)
++		if (!p_token || !*p_token)
+ 			arg1 = 0;
+-		else
++		else {
+ 			ret = kstrtol(p_token, 10, &arg1);
++			if (ret)
++				return -EINVAL;
++		}
+ 		break;
+ 	default:
+ 		pr_info("no handler defined for command id(0x%08lx)\n\r", arg0);
+-		arg0 = 0;
+-		arg1 = 0;
+-		break;
++		return -EINVAL;
+ 	}
+ 
+ 	(*cr_set_func[arg0])(arg1);
+@@ -3385,15 +3404,18 @@
+ static int hnat_qos_toggle_read(struct seq_file *m, void *private)
+ {
+ 	if (qos_toggle == 0) {
+-		pr_info("HQoS is disabled now!\n");
++		seq_puts(m, "0\n");
+ 	} else if (qos_toggle == 1) {
+-		pr_info("HQoS is enabled now!\n");
+-		pr_info("HQoS uplink is %s now!\n",
+-				qos_ul_toggle ? "enabled" : "disabled");
+-		pr_info("HQoS downlink is %s now!\n",
+-				qos_dl_toggle ? "enabled" : "disabled");
++		if (qos_ul_toggle && qos_dl_toggle)
++			seq_puts(m, "1\n");
++		else if (qos_ul_toggle)
++			seq_puts(m, "1 uplink\n");
++		else if (qos_dl_toggle)
++			seq_puts(m, "1 downlink\n");
++		else
++			seq_puts(m, "0\n");
+ 	} else if (qos_toggle == 2) {
+-		pr_info("Per-port-per-queue mode is enabled!\n");
++		seq_puts(m, "2\n");
+ 	}
+ 
+ 	return 0;
+@@ -3711,7 +3733,11 @@
+ 
+ static int hnat_version_read(struct seq_file *m, void *private)
+ {
+-	pr_info("HNAT SW version : %s\nHNAT HW version : %d\n", HNAT_SW_VER, hnat_priv->data->version);
++	if (!hnat_priv || !hnat_priv->data)
++		return 0;
++
++	seq_printf(m, "HNAT SW version : %s\nHNAT HW version : %d\n",
++		   HNAT_SW_VER, hnat_priv->data->version);
+ 
+ 	return 0;
+ }
+@@ -4129,7 +4155,7 @@
+ 	dump_register(MCAST_L_F),   dump_register(MCAST_H_F),
+ 	dump_register(MTU_DRP),     dump_register(MTU_VLYR_0),
+ 	dump_register(MTU_VLYR_1),  dump_register(MTU_VLYR_2),
+-	dump_register(VPM_TPID),    dump_register(VPM_TPID),
++	dump_register(VPM_TPID),
+ 	dump_register(CAH_CTRL),    dump_register(CAH_TAG_SRH),
+ 	dump_register(CAH_LINE_RW), dump_register(CAH_WDATA),
+ 	dump_register(CAH_RDATA),
+@@ -4175,17 +4201,17 @@
+ 			    &hnat_ext_fops);
+-	debugfs_create_file("whnat_interface", 0444, root, h,
++	debugfs_create_file("whnat_interface", 0644, root, h,
+ 			    &hnat_whnat_fops);
+-	debugfs_create_file("cpu_reason", 0444, root, h,
++	debugfs_create_file("cpu_reason", 0644, root, h,
+ 			    &cpu_reason_fops);
+-	debugfs_create_file("hnat_entry", 0444, root, h,
++	debugfs_create_file("hnat_entry", 0644, root, h,
+ 			    &hnat_entry_fops);
+ 	debugfs_create_file("hnat_stats", 0444, root, h,
+ 			    &hnat_stats_fops);
+-	debugfs_create_file("hnat_setting", 0444, root, h,
++	debugfs_create_file("hnat_setting", 0644, root, h,
+ 			    &hnat_setting_fops);
+ 	debugfs_create_file("mcast_table", 0444, root, h,
+ 			    &hnat_mcast_fops);
+-	debugfs_create_file("hook_toggle", 0444, root, h,
++	debugfs_create_file("hook_toggle", 0644, root, h,
+ 			    &hnat_hook_toggle_fops);
+ 	debugfs_create_file("mcast_hook_toggle", 0644, root, h,
+ 			    &hnat_mcast_hook_toggle_fops);
+@@ -4193,9 +4219,9 @@
+ 			    &hnat_mcast_blist_fops);
+ 	debugfs_create_file("mcast_member", 0444, root, h,
+ 			    &hnat_mcast_member_fops);
+-	debugfs_create_file("mape_toggle", 0444, root, h,
++	debugfs_create_file("mape_toggle", 0644, root, h,
+ 			    &hnat_mape_toggle_fops);
+-	debugfs_create_file("qos_toggle", 0444, root, h,
++	debugfs_create_file("qos_toggle", 0644, root, h,
+ 			    &hnat_qos_toggle_fops);
+ 	debugfs_create_file("sqm_toggle", 0644, root, h,
+ 			    &hnat_sqm_toggle_fops);
+@@ -4208,13 +4234,13 @@
+ 	debugfs_create_bool("qos_ack_prio", 0644, root, &qos_ack_prio);
+ 	debugfs_create_file("hnat_version", 0444, root, h,
+ 			    &hnat_version_fops);
+-	debugfs_create_file("hnat_ppd_if", 0444, root, h,
++	debugfs_create_file("hnat_ppd_if", 0644, root, h,
+ 			    &hnat_ppd_if_fops);
+-	debugfs_create_file("static_entry", 0444, root, h,
++	debugfs_create_file("static_entry", 0644, root, h,
+ 			    &hnat_static_fops);
+-	debugfs_create_file("xlat_toggle", 0444, root, h,
++	debugfs_create_file("xlat_toggle", 0644, root, h,
+ 			    &hnat_xlat_toggle_fops);
+-	debugfs_create_file("xlat_cfg", 0444, root, h,
++	debugfs_create_file("xlat_cfg", 0644, root, h,
+ 			    &hnat_xlat_cfg_fops);
+ 	debugfs_create_file("tnl_toggle", 0644, root, h,
+ 			    &hnat_tnl_toggle_fops);

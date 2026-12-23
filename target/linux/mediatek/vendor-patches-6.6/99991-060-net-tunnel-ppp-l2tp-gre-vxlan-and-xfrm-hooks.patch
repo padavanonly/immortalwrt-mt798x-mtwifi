@@ -1,0 +1,889 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 16:00:00 +0800
+Subject: [PATCH] net: tunnels/ppp/xfrm: add NPU/HNAT offload and XFRM secpath hooks
+
+Consolidate PPP channel/sock helpers, L2TP/PPTP/GRE/IP6GRE/VXLAN offload
+check hooks, TUN support, and XFRM decrypt CDRT/secpath hooks.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+diff --git a/drivers/net/ppp/ppp_generic.c b/drivers/net/ppp/ppp_generic.c
+--- a/drivers/net/ppp/ppp_generic.c
++++ b/drivers/net/ppp/ppp_generic.c
+@@ -39,6 +39,7 @@
+ #include <linux/ip.h>
+ #include <linux/tcp.h>
+ #include <linux/spinlock.h>
++#include <linux/bottom_half.h>
+ #include <linux/rwsem.h>
+ #include <linux/stddef.h>
+ #include <linux/device.h>
+@@ -53,6 +54,7 @@
+ #include <linux/nsproxy.h>
+ #include <net/net_namespace.h>
+ #include <net/netns/generic.h>
++#include <net/sock.h>
+ 
+ #if IS_ENABLED(CONFIG_NF_FLOW_TABLE)
+ #include <linux/netfilter.h>
+@@ -1549,6 +1551,27 @@ ppp_get_stats64(struct net_device *dev, struct rtnl_link_stats64 *stats64)
+ 	dev_fetch_sw_netstats(stats64, dev->tstats);
+ }
+ 
++static int ppp_flow_offload_stats64_add(struct net_device *dev,
++					const struct rtnl_link_stats64 *stats64)
++{
++	struct pcpu_sw_netstats *tstats;
++
++	if (!dev->tstats)
++		return -EINVAL;
++
++	local_bh_disable();
++	tstats = this_cpu_ptr(dev->tstats);
++	u64_stats_update_begin(&tstats->syncp);
++	u64_stats_add(&tstats->rx_packets, stats64->rx_packets);
++	u64_stats_add(&tstats->rx_bytes, stats64->rx_bytes);
++	u64_stats_add(&tstats->tx_packets, stats64->tx_packets);
++	u64_stats_add(&tstats->tx_bytes, stats64->tx_bytes);
++	u64_stats_update_end(&tstats->syncp);
++	local_bh_enable();
++
++	return 0;
++}
++
+ static int ppp_dev_init(struct net_device *dev)
+ {
+ 	struct ppp *ppp;
+@@ -1599,19 +1622,29 @@ static int ppp_flow_offload_check(struct flow_offload_hw_path *path)
+ 	struct ppp *ppp = netdev_priv(path->dev);
+ 	struct ppp_channel *chan;
+ 	struct channel *pch;
++	int ret = -EOPNOTSUPP;
+ 
+ 	if (ppp->flags & SC_MULTILINK)
+ 		return -EOPNOTSUPP;
+ 
+-	if (list_empty(&ppp->channels))
++	rcu_read_lock();
++	pch = list_first_or_null_rcu(&ppp->channels, struct channel, clist);
++	if (!pch) {
++		rcu_read_unlock();
++		return -ENODEV;
++	}
++
++	chan = READ_ONCE(pch->chan);
++	if (!chan) {
++		rcu_read_unlock();
+ 		return -ENODEV;
++	}
+ 
+-	pch = list_first_entry(&ppp->channels, struct channel, clist);
+-	chan = pch->chan;
+-	if (!chan->ops->flow_offload_check)
+-		return -EOPNOTSUPP;
++	if (chan->ops && chan->ops->flow_offload_check)
++		ret = chan->ops->flow_offload_check(chan, path);
++	rcu_read_unlock();
+ 
+-	return chan->ops->flow_offload_check(chan, path);
++	return ret;
+ }
+ #endif /* CONFIG_NF_FLOW_TABLE */
+ 
+@@ -1648,6 +1681,7 @@ static const struct net_device_ops ppp_netdev_ops = {
+ #if IS_ENABLED(CONFIG_NF_FLOW_TABLE)
+ 	.ndo_flow_offload_check = ppp_flow_offload_check,
+ #endif
++	.ndo_flow_offload_stats64_add = ppp_flow_offload_stats64_add,
+ 	.ndo_fill_forward_path = ppp_fill_forward_path,
+ };
+ 
+@@ -1670,8 +1704,8 @@ static void ppp_setup(struct net_device *dev)
+ 	dev->flags = IFF_POINTOPOINT | IFF_NOARP | IFF_MULTICAST;
+ 	dev->priv_destructor = ppp_dev_priv_destructor;
+ 	dev->pcpu_stat_type = NETDEV_PCPU_STAT_TSTATS;
+-	dev->features = NETIF_F_SG | NETIF_F_FRAGLIST;
+-	dev->hw_features = dev->features;
++	dev->hw_features = NETIF_F_SG | NETIF_F_FRAGLIST;
++	dev->features |= dev->hw_features;
+ 	netif_keep_dst(dev);
+ }
+ 
+@@ -1905,6 +1939,39 @@ ppp_send_frame(struct ppp *ppp, struct sk_buff *skb)
+ 	++ppp->dev->stats.tx_errors;
+ }
+ 
++struct sock *ppp_netdev_get_sock(struct net_device *dev)
++{
++	struct channel *pch;
++	struct ppp *ppp;
++	struct sock *sk = ERR_PTR(-EINVAL);
++
++	if (!dev || dev->type != ARPHRD_PPP)
++		return ERR_PTR(-EINVAL);
++
++	ppp = netdev_priv(dev);
++	if (ppp->flags & SC_MULTILINK)
++		return ERR_PTR(-EPERM);
++
++	rcu_read_lock();
++	pch = list_first_or_null_rcu(&ppp->channels, struct channel, clist);
++	if (!pch)
++		goto out_unlock;
++
++	spin_lock_bh(&pch->downl);
++	if (pch->chan && pch->chan->private) {
++		struct sock *cand = (struct sock *)pch->chan->private;
++
++		if (refcount_inc_not_zero(&cand->sk_refcnt))
++			sk = cand;
++	}
++	spin_unlock_bh(&pch->downl);
++
++out_unlock:
++	rcu_read_unlock();
++	return sk;
++}
++EXPORT_SYMBOL(ppp_netdev_get_sock);
++
+ /*
+  * Try to send the frame in xmit_pending.
+  * The caller should have the xmit path locked.
+diff --git a/drivers/net/ppp/pppoe.c b/drivers/net/ppp/pppoe.c
+--- a/drivers/net/ppp/pppoe.c
++++ b/drivers/net/ppp/pppoe.c
+@@ -469,13 +469,15 @@ static void pppoe_unbind_sock_work(struct work_struct *work)
+ 	struct pppox_sock *po = container_of(work, struct pppox_sock,
+ 					     proto.pppoe.padt_work);
+ 	struct sock *sk = sk_pppox(po);
++	struct net_device *dev;
+ 
+ 	lock_sock(sk);
+-	if (po->pppoe_dev) {
+-		dev_put(po->pppoe_dev);
+-		po->pppoe_dev = NULL;
+-	}
++	dev = po->pppoe_dev;
++	/* Unregister the channel and drain readers before dropping this ref. */
+ 	pppox_unbind_sock(sk);
++	po->pppoe_dev = NULL;
++	if (dev)
++		dev_put(dev);
+ 	release_sock(sk);
+ 	sock_put(sk);
+ }
+@@ -574,6 +576,7 @@ static int pppoe_release(struct socket *sock)
+ 	struct sock *sk = sock->sk;
+ 	struct pppox_sock *po;
+ 	struct pppoe_net *pn;
++	struct net_device *dev;
+ 	struct net *net = NULL;
+ 
+ 	if (!sk)
+@@ -586,13 +589,12 @@ static int pppoe_release(struct socket *sock)
+ 	}
+ 
+ 	po = pppox_sk(sk);
+-
+-	if (po->pppoe_dev) {
+-		dev_put(po->pppoe_dev);
+-		po->pppoe_dev = NULL;
+-	}
+-
++	dev = po->pppoe_dev;
++	/* Unregister the channel and drain readers before dropping this ref. */
+ 	pppox_unbind_sock(sk);
++	po->pppoe_dev = NULL;
++	if (dev)
++		dev_put(dev);
+ 
+ 	/* Signal the death of the socket. */
+ 	sk->sk_state = PPPOX_DEAD;
+@@ -697,7 +699,7 @@ static int pppoe_connect(struct socket *sock, struct sockaddr *uservaddr,
+ 			goto err_put;
+ 
+ 		po->chan.hdrlen = (sizeof(struct pppoe_hdr) +
+-				   dev->hard_header_len);
++				   dev->hard_header_len + dev->needed_headroom);
+ 
+ 		po->chan.mtu = dev->mtu - sizeof(struct pppoe_hdr) - 2;
+ 		po->chan.private = sk;
+diff --git a/drivers/net/ppp/pptp.c b/drivers/net/ppp/pptp.c
+--- a/drivers/net/ppp/pptp.c
++++ b/drivers/net/ppp/pptp.c
+@@ -34,6 +34,9 @@
+ #include <net/route.h>
+ #include <net/gre.h>
+ #include <net/pptp.h>
++#if IS_ENABLED(CONFIG_NF_FLOW_TABLE)
++#include <net/netfilter/nf_flow_table.h>
++#endif
+ 
+ #include <linux/uaccess.h>
+ 
+@@ -41,6 +44,9 @@
+ 
+ #define MAX_CALLID 65535
+ 
++int (*mtk_pptp_seq_next)(u16 call_id, u32 *val);
++EXPORT_SYMBOL(mtk_pptp_seq_next);
++
+ static DECLARE_BITMAP(callid_bitmap, MAX_CALLID + 1);
+ static struct pppox_sock __rcu **callid_sock;
+ 
+@@ -146,6 +152,30 @@ static struct rtable *pptp_route_output(const struct pppox_sock *po,
+ 	return ip_route_output_flow(net, fl4, sk);
+ }
+ 
++#if IS_ENABLED(CONFIG_NF_FLOW_TABLE)
++static int pptp_flow_offload_check(struct ppp_channel *chan,
++				   struct flow_offload_hw_path *path)
++{
++	struct sock *sk = (struct sock *)chan->private;
++	struct pppox_sock *po;
++
++	if (path->flags & BIT(DEV_PATH_TNL))
++		return -EEXIST;
++
++	if (!sk)
++		return -EINVAL;
++
++	po = pppox_sk(sk);
++	if (sk_pppox(po)->sk_state & PPPOX_DEAD)
++		return -EINVAL;
++
++	path->flags |= BIT(DEV_PATH_TNL);
++	path->tnl_type = FLOW_OFFLOAD_TNL_PPTP;
++
++	return 0;
++}
++#endif /* CONFIG_NF_FLOW_TABLE */
++
+ static int pptp_xmit(struct ppp_channel *chan, struct sk_buff *skb)
+ {
+ 	struct sock *sk = chan->private;
+@@ -158,6 +188,8 @@ static int pptp_xmit(struct ppp_channel *chan, struct sk_buff *skb)
+ 	int islcp;
+ 	int len;
+ 	unsigned char *data;
++	int (*seq_next)(u16 call_id, u32 *val);
++	u32 seq_sent_hw;
+ 	__u32 seq_recv;
+ 	struct rtable *rt;
+ 	struct net_device *tdev;
+@@ -220,7 +252,13 @@ static int pptp_xmit(struct ppp_channel *chan, struct sk_buff *skb)
+ 	hdr->gre_hd.protocol = GRE_PROTO_PPP;
+ 	hdr->call_id = htons(opt->dst_addr.call_id);
+ 
+-	hdr->seq = htonl(++opt->seq_sent);
++	seq_next = READ_ONCE(mtk_pptp_seq_next);
++	if (seq_next && !seq_next(opt->dst_addr.call_id, &seq_sent_hw)) {
++		opt->seq_sent = seq_sent_hw;
++		hdr->seq = htonl(opt->seq_sent);
++	} else {
++		hdr->seq = htonl(++opt->seq_sent);
++	}
+ 	if (opt->ack_sent != seq_recv)	{
+ 		/* send ack with this message */
+ 		hdr->gre_hd.flags |= GRE_ACK;
+@@ -620,6 +658,9 @@ static int pptp_ppp_ioctl(struct ppp_channel *chan, unsigned int cmd,
+ static const struct ppp_channel_ops pptp_chan_ops = {
+ 	.start_xmit = pptp_xmit,
+ 	.ioctl      = pptp_ppp_ioctl,
++#if IS_ENABLED(CONFIG_NF_FLOW_TABLE)
++	.flow_offload_check = pptp_flow_offload_check,
++#endif /* IS_ENABLED(CONFIG_NF_FLOW_TABLE) */
+ };
+ 
+ static struct proto pptp_sk_proto __read_mostly = {
+diff --git a/drivers/net/tun.c b/drivers/net/tun.c
+--- a/drivers/net/tun.c
++++ b/drivers/net/tun.c
+@@ -1605,7 +1605,8 @@ static void tun_rx_batched(struct tun_struct *tun, struct tun_file *tfile,
+ static bool tun_can_build_skb(struct tun_struct *tun, struct tun_file *tfile,
+ 			      int len, int noblock, bool zerocopy)
+ {
+-	if ((tun->flags & TUN_TYPE_MASK) != IFF_TAP)
++	if ((tun->flags & TUN_TYPE_MASK) != IFF_TAP &&
++	    rcu_access_pointer(tun->xdp_prog))
+ 		return false;
+ 
+ 	if (tfile->socket.sk->sk_sndbuf != INT_MAX)
+@@ -1717,7 +1718,8 @@ static struct sk_buff *tun_build_skb(struct tun_struct *tun,
+ 	 * of xdp_prog above, this should be rare and for simplicity
+ 	 * we do XDP on skb in case the headroom is not enough.
+ 	 */
+-	if (hdr->gso_type || !xdp_prog) {
++	if (hdr->gso_type || !xdp_prog ||
++	    (tun->flags & TUN_TYPE_MASK) != IFF_TAP) {
+ 		*skb_xdp = 1;
+ 		return __tun_build_skb(tfile, alloc_frag, buf, buflen, len,
+ 				       pad);
+diff --git a/drivers/net/vxlan/vxlan_core.c b/drivers/net/vxlan/vxlan_core.c
+--- a/drivers/net/vxlan/vxlan_core.c
++++ b/drivers/net/vxlan/vxlan_core.c
+@@ -24,6 +24,7 @@
+ #include <net/rtnetlink.h>
+ #include <net/inet_ecn.h>
+ #include <net/net_namespace.h>
++#include <net/netfilter/nf_flow_table.h>
+ #include <net/netns/generic.h>
+ #include <net/tun_proto.h>
+ #include <net/vxlan.h>
+@@ -3181,6 +3182,24 @@ static int vxlan_fill_metadata_dst(struct net_device *dev, struct sk_buff *skb)
+ 	return 0;
+ }
+ 
++#if IS_ENABLED(CONFIG_NF_FLOW_TABLE)
++static int vxlan_flow_offload_check(struct flow_offload_hw_path *path)
++{
++	struct net_device *dev = path->dev;
++	struct vxlan_dev *vxlan = netdev_priv(dev);
++
++	if (path->flags & BIT(DEV_PATH_TNL))
++		return -EEXIST;
++
++	path->flags |= BIT(DEV_PATH_TNL);
++	path->tnl_type = FLOW_OFFLOAD_TNL_VXLAN;
++	path->virt_dev = dev;
++	path->dev = vxlan->dev;
++
++	return 0;
++}
++#endif /* CONFIG_NF_FLOW_TABLE */
++
+ static const struct net_device_ops vxlan_netdev_ether_ops = {
+ 	.ndo_init		= vxlan_init,
+ 	.ndo_uninit		= vxlan_uninit,
+@@ -3201,6 +3220,9 @@ static const struct net_device_ops vxlan_netdev_ether_ops = {
+ 	.ndo_mdb_dump		= vxlan_mdb_dump,
+ 	.ndo_mdb_get		= vxlan_mdb_get,
+ 	.ndo_fill_metadata_dst	= vxlan_fill_metadata_dst,
++#if IS_ENABLED(CONFIG_NF_FLOW_TABLE)
++	.ndo_flow_offload_check = vxlan_flow_offload_check,
++#endif
+ };
+ 
+ static const struct net_device_ops vxlan_netdev_raw_ops = {
+diff --git a/include/linux/ppp_channel.h b/include/linux/ppp_channel.h
+--- a/include/linux/ppp_channel.h
++++ b/include/linux/ppp_channel.h
+@@ -23,6 +23,7 @@
+ struct net_device_path;
+ struct net_device_path_ctx;
+ struct ppp_channel;
++struct sock;
+ 
+ struct ppp_channel_ops {
+ 	/* Send a packet (or multilink fragment) on this channel.
+@@ -78,6 +79,9 @@ extern int ppp_unit_number(struct ppp_channel *);
+ /* Get the device name associated with a channel, or NULL if none */
+ extern char *ppp_dev_name(struct ppp_channel *);
+ 
++/* Get the socket structure of a given ppp netdev (caller holds ref via sock_put) */
++extern struct sock *ppp_netdev_get_sock(struct net_device *dev);
++
+ /*
+  * SMP locking notes:
+  * The channel code must ensure that when it calls ppp_unregister_channel,
+diff --git a/include/net/pptp.h b/include/net/pptp.h
+--- a/include/net/pptp.h
++++ b/include/net/pptp.h
+@@ -23,5 +23,7 @@ struct pptp_gre_header {
+ 	__be32 ack;
+ } __packed;
+ 
++/* symbol exported from linux kernel driver/net/ppp/pptp.c */
++extern int (*mtk_pptp_seq_next)(u16 call_id, u32 *val);
+ 
+ #endif
+diff --git a/net/ipv4/ip_gre.c b/net/ipv4/ip_gre.c
+--- a/net/ipv4/ip_gre.c
++++ b/net/ipv4/ip_gre.c
+@@ -39,6 +39,7 @@
+ #include <net/inet_ecn.h>
+ #include <net/xfrm.h>
+ #include <net/net_namespace.h>
++#include <net/netfilter/nf_flow_table.h>
+ #include <net/netns/generic.h>
+ #include <net/rtnetlink.h>
+ #include <net/gre.h>
+@@ -942,6 +943,24 @@ static int ipgre_close(struct net_device *dev)
+ }
+ #endif
+ 
++#if IS_ENABLED(CONFIG_NF_FLOW_TABLE)
++static int gre_dev_flow_offload_check(struct flow_offload_hw_path *path)
++{
++	struct net_device *dev = path->dev;
++	struct ip_tunnel *tunnel = netdev_priv(dev);
++
++	if (path->flags & BIT(DEV_PATH_TNL))
++		return -EEXIST;
++
++	path->flags |= BIT(DEV_PATH_TNL);
++	path->tnl_type = FLOW_OFFLOAD_TNL_GRETAP;
++	path->virt_dev = dev;
++	path->dev = tunnel->dev;
++
++	return 0;
++}
++#endif /* CONFIG_NF_FLOW_TABLE */
++
+ static const struct net_device_ops ipgre_netdev_ops = {
+ 	.ndo_init		= ipgre_tunnel_init,
+ 	.ndo_uninit		= ip_tunnel_uninit,
+@@ -1307,6 +1326,9 @@ static const struct net_device_ops gre_tap_netdev_ops = {
+ 	.ndo_get_stats64	= dev_get_tstats64,
+ 	.ndo_get_iflink		= ip_tunnel_get_iflink,
+ 	.ndo_fill_metadata_dst	= gre_fill_metadata_dst,
++#if IS_ENABLED(CONFIG_NF_FLOW_TABLE)
++	.ndo_flow_offload_check = gre_dev_flow_offload_check,
++#endif
+ };
+ 
+ static int erspan_tunnel_init(struct net_device *dev)
+diff --git a/net/ipv6/ip6_gre.c b/net/ipv6/ip6_gre.c
+--- a/net/ipv6/ip6_gre.c
++++ b/net/ipv6/ip6_gre.c
+@@ -52,6 +52,7 @@
+ #include <net/gre.h>
+ #include <net/erspan.h>
+ #include <net/dst_metadata.h>
++#include <net/netfilter/nf_flow_table.h>
+ 
+ 
+ static bool log_ecn_error = true;
+@@ -1852,6 +1853,33 @@ static int ip6gre_tap_init(struct net_device *dev)
+ 	return 0;
+ }
+ 
++#if IS_ENABLED(CONFIG_NF_FLOW_TABLE)
++static int ip6gre_tap_flow_offload_check(struct flow_offload_hw_path *path)
++{
++	struct net_device *dev = path->dev;
++	struct ip6_tnl *tunnel = netdev_priv(dev);
++
++	if (path->flags & BIT(DEV_PATH_TNL))
++		return -EEXIST;
++
++	/* TOPS HW/FW only supports plain 40B IPv6 (no encaplimit DestOpts)
++	 * + 4B GRE (no key/csum/seq) and non-collect_md, non-FOU tunnels.
++	 */
++	if (!(tunnel->parms.flags & IP6_TNL_F_IGN_ENCAP_LIMIT) ||
++	    tunnel->parms.i_flags || tunnel->parms.o_flags ||
++	    tunnel->parms.collect_md ||
++	    tunnel->encap.type != TUNNEL_ENCAP_NONE)
++		return -EOPNOTSUPP;
++
++	path->flags |= BIT(DEV_PATH_TNL);
++	path->tnl_type = FLOW_OFFLOAD_TNL_GRETAP;
++	path->virt_dev = dev;
++	path->dev = tunnel->dev;
++
++	return 0;
++}
++#endif
++
+ static const struct net_device_ops ip6gre_tap_netdev_ops = {
+ 	.ndo_init = ip6gre_tap_init,
+ 	.ndo_uninit = ip6gre_tunnel_uninit,
+@@ -1861,6 +1889,9 @@ static const struct net_device_ops ip6gre_tap_netdev_ops = {
+ 	.ndo_change_mtu = ip6_tnl_change_mtu,
+ 	.ndo_get_stats64 = dev_get_tstats64,
+ 	.ndo_get_iflink = ip6_tnl_get_iflink,
++#if IS_ENABLED(CONFIG_NF_FLOW_TABLE)
++	.ndo_flow_offload_check = ip6gre_tap_flow_offload_check,
++#endif
+ };
+ 
+ static int ip6erspan_calc_hlen(struct ip6_tnl *tunnel)
+diff --git a/net/ipv6/ip6_tunnel.c b/net/ipv6/ip6_tunnel.c
+--- a/net/ipv6/ip6_tunnel.c
++++ b/net/ipv6/ip6_tunnel.c
+@@ -393,6 +393,16 @@ static struct ip6_tnl *ip6_tnl_locate(struct net *net,
+  *   ip6_tnl_dev_uninit() removes tunnel from its list
+  **/
+ 
++static void ip6_tnl_free_fmrs(struct __ip6_tnl_parm *parms)
++{
++	while (parms->fmrs) {
++		struct __ip6_tnl_fmr *next = parms->fmrs->next;
++
++		kfree(parms->fmrs);
++		parms->fmrs = next;
++	}
++}
++
+ static void
+ ip6_tnl_dev_uninit(struct net_device *dev)
+ {
+@@ -400,11 +410,7 @@ ip6_tnl_dev_uninit(struct net_device *dev)
+ 	struct net *net = t->net;
+ 	struct ip6_tnl_net *ip6n = net_generic(net, ip6_tnl_net_id);
+ 
+-	while (t->parms.fmrs) {
+-		struct __ip6_tnl_fmr *next = t->parms.fmrs->next;
+-		kfree(t->parms.fmrs);
+-		t->parms.fmrs = next;
+-	}
++	ip6_tnl_free_fmrs(&t->parms);
+ 
+ 	if (dev == ip6n->fb_tnl_dev)
+ 		RCU_INIT_POINTER(ip6n->tnls_wc[0], NULL);
+@@ -842,19 +848,24 @@ static void ip4ip6_fmr_calc(struct in6_addr *dest,
+ 	bool use_dest_addr;
+ 	const struct iphdr *dsth = iph;
+ 
+-	if ((u8*)dsth >= end)
++	if (((const u8 *)&dsth[1]) > end || dsth->ihl < 5)
++		return;
++
++	if (fmr->ip6_prefix_len > 128 || fmr->ip4_prefix_len > 32 ||
++	    fmr->ea_len > 48 || fmr->offset > 16 ||
++	    psidlen < 0 || psidlen > 16 || psidlen + fmr->offset > 16)
+ 		return;
+ 
+ 	/* find significant IP header */
+ 	if (iph->protocol == IPPROTO_ICMP) {
+-		struct icmphdr *ih = (struct icmphdr*)(((u8*)dsth) + dsth->ihl * 4);
+-		if (ih && ((u8*)&ih[1]) <= end && (
++		struct icmphdr *ih = (struct icmphdr *)(((u8 *)dsth) + dsth->ihl * 4);
++		if (((u8 *)&ih[1]) <= end && (
+ 			ih->type == ICMP_DEST_UNREACH ||
+ 			ih->type == ICMP_SOURCE_QUENCH ||
+ 			ih->type == ICMP_TIME_EXCEEDED ||
+ 			ih->type == ICMP_PARAMETERPROB ||
+ 			ih->type == ICMP_REDIRECT))
+-				dsth = (const struct iphdr*)&ih[1];
++				dsth = (const struct iphdr *)&ih[1];
+ 	}
+ 
+ 	/* in xmit-path use dest port by default and source port only if
+@@ -862,22 +873,23 @@ static void ip4ip6_fmr_calc(struct in6_addr *dest,
+ 	use_dest_addr = (xmit && dsth == iph) || (!xmit && dsth != iph);
+ 
+ 	/* get dst port */
+-	if (((u8*)&dsth[1]) <= end && (
++	if (((const u8 *)&dsth[1]) <= end && dsth->ihl >= 5 && (
+ 		dsth->protocol == IPPROTO_UDP ||
+ 		dsth->protocol == IPPROTO_TCP ||
+ 		dsth->protocol == IPPROTO_SCTP ||
+ 		dsth->protocol == IPPROTO_DCCP)) {
+ 			/* for UDP, TCP, SCTP and DCCP source and dest port
+ 			follow IPv4 header directly */
+-			portp = ((u8*)dsth) + dsth->ihl * 4;
++			portp = ((u8 *)dsth) + dsth->ihl * 4;
+ 
+ 			if (use_dest_addr)
+ 				portp += sizeof(u16);
+-	} else if (iph->protocol == IPPROTO_ICMP) {
+-		struct icmphdr *ih = (struct icmphdr*)(((u8*)dsth) + dsth->ihl * 4);
++	} else if (iph->protocol == IPPROTO_ICMP &&
++		   ((const u8 *)&dsth[1]) <= end && dsth->ihl >= 5) {
++		struct icmphdr *ih = (struct icmphdr *)(((u8 *)dsth) + dsth->ihl * 4);
+ 
+ 		/* use icmp identifier as port */
+-		if (((u8*)&ih) <= end && (
++		if (((u8 *)&ih[1]) <= end && (
+ 		    (use_dest_addr && (
+ 		    ih->type == ICMP_ECHOREPLY ||
+ 			ih->type == ICMP_TIMESTAMPREPLY ||
+@@ -889,7 +901,7 @@ static void ip4ip6_fmr_calc(struct in6_addr *dest,
+ 			ih->type == ICMP_INFO_REQUEST ||
+ 			ih->type == ICMP_ADDRESS)
+ 			)))
+-				portp = (u8*)&ih->un.echo.id;
++				portp = (u8 *)&ih->un.echo.id;
+ 	}
+ 
+ 	if ((portp && &portp[2] <= end) || psidlen == 0) {
+@@ -897,7 +909,8 @@ static void ip4ip6_fmr_calc(struct in6_addr *dest,
+ 		int fromrem = fmr->ip6_prefix_len % 8;
+ 		int bytes = sizeof(struct in6_addr) - frombyte;
+ 		const u32 *addr = (use_dest_addr) ? &iph->daddr : &iph->saddr;
+-		u64 eabits = ((u64)ntohl(*addr)) << (32 + fmr->ip4_prefix_len);
++		u64 eabits = fmr->ip4_prefix_len < 32 ?
++			((u64)ntohl(*addr)) << (32 + fmr->ip4_prefix_len) : 0;
+ 		u64 t = 0;
+ 
+ 		/* extract PSID from port and add it to eabits */
+@@ -912,17 +925,19 @@ static void ip4ip6_fmr_calc(struct in6_addr *dest,
+ 		/* rewrite destination address */
+ 		*dest = fmr->ip6_prefix;
+ 		memcpy(&dest->s6_addr[10], addr, sizeof(*addr));
+-		dest->s6_addr16[7] = htons(psidbits >> (16 - psidlen));
++		dest->s6_addr16[7] = psidlen > 0 ? htons(psidbits >> (16 - psidlen)) : 0;
+ 
+ 		if (bytes > sizeof(u64))
+ 			bytes = sizeof(u64);
+ 
+ 		/* insert eabits */
+-		memcpy(&t, &dest->s6_addr[frombyte], bytes);
+-		t = be64_to_cpu(t) & ~(((((u64)1) << fmr->ea_len) - 1)
+-			<< (64 - fmr->ea_len - fromrem));
+-		t = cpu_to_be64(t | (eabits >> fromrem));
+-		memcpy(&dest->s6_addr[frombyte], &t, bytes);
++		if (fmr->ea_len > 0 && bytes > 0) {
++			memcpy(&t, &dest->s6_addr[frombyte], bytes);
++			t = be64_to_cpu(t) & ~(((((u64)1) << fmr->ea_len) - 1)
++				<< (64 - fmr->ea_len - fromrem));
++			t = cpu_to_be64(t | (eabits >> fromrem));
++			memcpy(&dest->s6_addr[frombyte], &t, bytes);
++		}
+ 	}
+ }
+ 
+@@ -1543,8 +1558,9 @@ ipxip6_tnl_xmit(struct sk_buff *skb, struct net_device *dev,
+ 
+ 	/* try to find matching FMR */
+ 	for (fmr = t->parms.fmrs; fmr; fmr = fmr->next) {
+-		unsigned mshift = 32 - fmr->ip4_prefix_len;
+-		if (ntohl(fmr->ip4_prefix.s_addr) >> mshift ==
++		unsigned int mshift = 32 - fmr->ip4_prefix_len;
++		if (mshift >= 32 ||
++		    ntohl(fmr->ip4_prefix.s_addr) >> mshift ==
+ 				ntohl(ip_hdr(skb)->daddr) >> mshift)
+ 			break;
+ 	}
+@@ -1710,11 +1726,7 @@ ip6_tnl_change(struct ip6_tnl *t, const struct __ip6_tnl_parm *p)
+ 	t->parms.proto = p->proto;
+ 	t->parms.fwmark = p->fwmark;
+ 
+-	while (t->parms.fmrs) {
+-		struct __ip6_tnl_fmr *next = t->parms.fmrs->next;
+-		kfree(t->parms.fmrs);
+-		t->parms.fmrs = next;
+-	}
++	ip6_tnl_free_fmrs(&t->parms);
+ 	t->parms.fmrs = p->fmrs;
+ 
+ 	dst_cache_reset(&t->dst_cache);
+@@ -2168,13 +2180,15 @@ static const struct nla_policy ip6_tnl_fmr_policy[IFLA_IPTUN_FMR_MAX + 1] = {
+ 	[IFLA_IPTUN_FMR_OFFSET] = { .type = NLA_U8 }
+ };
+ 
+-static void ip6_tnl_netlink_parms(struct nlattr *data[],
+-				  struct __ip6_tnl_parm *parms)
++static int ip6_tnl_netlink_parms(struct nlattr *data[],
++				 struct __ip6_tnl_parm *parms)
+ {
++	int err;
++
+ 	memset(parms, 0, sizeof(*parms));
+ 
+ 	if (!data)
+-		return;
++		return 0;
+ 
+ 	if (data[IFLA_IPTUN_LINK])
+ 		parms->link = nla_get_u32(data[IFLA_IPTUN_LINK]);
+@@ -2207,17 +2221,24 @@ static void ip6_tnl_netlink_parms(struct nlattr *data[],
+ 		parms->fwmark = nla_get_u32(data[IFLA_IPTUN_FWMARK]);
+ 
+ 	if (data[IFLA_IPTUN_FMRS]) {
+-		unsigned rem;
++		unsigned int rem;
+ 		struct nlattr *fmr;
++
+ 		nla_for_each_nested(fmr, data[IFLA_IPTUN_FMRS], rem) {
+ 			struct nlattr *fmrd[IFLA_IPTUN_FMR_MAX + 1], *c;
+ 			struct __ip6_tnl_fmr *nfmr;
++			int psidlen;
+ 
+-			nla_parse_nested(fmrd, IFLA_IPTUN_FMR_MAX,
+-				fmr, ip6_tnl_fmr_policy, NULL);
++			err = nla_parse_nested(fmrd, IFLA_IPTUN_FMR_MAX,
++					       fmr, ip6_tnl_fmr_policy, NULL);
++			if (err)
++				goto err_free_fmrs;
+ 
+-			if (!(nfmr = kzalloc(sizeof(*nfmr), GFP_KERNEL)))
+-				continue;
++			nfmr = kzalloc(sizeof(*nfmr), GFP_KERNEL);
++			if (!nfmr) {
++				err = -ENOMEM;
++				goto err_free_fmrs;
++			}
+ 
+ 			nfmr->offset = 6;
+ 
+@@ -2241,10 +2262,28 @@ static void ip6_tnl_netlink_parms(struct nlattr *data[],
+ 			if ((c = fmrd[IFLA_IPTUN_FMR_OFFSET]))
+ 				nfmr->offset = nla_get_u8(c);
+ 
++			psidlen = (int)nfmr->ea_len - (32 - (int)nfmr->ip4_prefix_len);
++			if (nfmr->ip6_prefix_len > 128 ||
++			    nfmr->ip4_prefix_len > 32 ||
++			    nfmr->ea_len > 48 ||
++			    nfmr->offset > 16 ||
++			    psidlen < 0 || psidlen > 16 ||
++			    psidlen + nfmr->offset > 16) {
++				kfree(nfmr);
++				err = -EINVAL;
++				goto err_free_fmrs;
++			}
++
+ 			nfmr->next = parms->fmrs;
+ 			parms->fmrs = nfmr;
+ 		}
+ 	}
++
++	return 0;
++
++err_free_fmrs:
++	ip6_tnl_free_fmrs(parms);
++	return err;
+ }
+ 
+ static int ip6_tnl_newlink(struct net *src_net, struct net_device *dev,
+@@ -2265,21 +2304,34 @@ static int ip6_tnl_newlink(struct net *src_net, struct net_device *dev,
+ 			return err;
+ 	}
+ 
+-	ip6_tnl_netlink_parms(data, &nt->parms);
++	err = ip6_tnl_netlink_parms(data, &nt->parms);
++	if (err)
++		return err;
+ 
+ 	if (nt->parms.collect_md) {
+-		if (rtnl_dereference(ip6n->collect_md_tun))
+-			return -EEXIST;
++		if (rtnl_dereference(ip6n->collect_md_tun)) {
++			err = -EEXIST;
++			goto err_free_fmrs;
++		}
+ 	} else {
+ 		t = ip6_tnl_locate(net, &nt->parms, 0);
+-		if (!IS_ERR(t))
+-			return -EEXIST;
++		if (!IS_ERR(t)) {
++			err = -EEXIST;
++			goto err_free_fmrs;
++		}
+ 	}
+ 
+ 	err = ip6_tnl_create2(dev);
+-	if (!err && tb[IFLA_MTU])
++	if (err)
++		goto err_free_fmrs;
++
++	if (tb[IFLA_MTU])
+ 		ip6_tnl_change_mtu(dev, nla_get_u32(tb[IFLA_MTU]));
+ 
++	return 0;
++
++err_free_fmrs:
++	ip6_tnl_free_fmrs(&nt->parms);
+ 	return err;
+ }
+ 
+@@ -2305,14 +2357,24 @@ static int ip6_tnl_changelink(struct net_device *dev, struct nlattr *tb[],
+ 		if (err < 0)
+ 			return err;
+ 	}
+-	ip6_tnl_netlink_parms(data, &p);
+-	if (p.collect_md)
++	{
++		int err;
++
++		err = ip6_tnl_netlink_parms(data, &p);
++		if (err)
++			return err;
++	}
++	if (p.collect_md) {
++		ip6_tnl_free_fmrs(&p);
+ 		return -EINVAL;
++	}
+ 
+ 	t = ip6_tnl_locate(net, &p, 0);
+ 	if (!IS_ERR(t)) {
+-		if (t->dev != dev)
++		if (t->dev != dev) {
++			ip6_tnl_free_fmrs(&p);
+ 			return -EEXIST;
++		}
+ 	} else
+ 		t = netdev_priv(dev);
+ 
+diff --git a/net/l2tp/l2tp_core.c b/net/l2tp/l2tp_core.c
+--- a/net/l2tp/l2tp_core.c
++++ b/net/l2tp/l2tp_core.c
+@@ -1028,6 +1028,10 @@ static int l2tp_xmit_core(struct l2tp_session *session, struct sk_buff *skb, uns
+ 	struct inet_sock *inet;
+ 	struct udphdr *uh;
+ 
++#if IS_ENABLED(CONFIG_NF_FLOW_TABLE)
++	skb_reset_inner_headers(skb);
++#endif
++
+ 	if (tunnel->version == L2TP_HDR_VER_2 && !send_seq)
+ 		hdr_len -= 4;
+ 
+diff --git a/net/l2tp/l2tp_ppp.c b/net/l2tp/l2tp_ppp.c
+--- a/net/l2tp/l2tp_ppp.c
++++ b/net/l2tp/l2tp_ppp.c
+@@ -340,6 +340,7 @@ static int l2tp_ppp_flow_offload_check(struct ppp_channel *chan,
+ 		return -EINVAL;
+ 
+ 	path->flags |= BIT(DEV_PATH_TNL);
++	path->tnl_type = FLOW_OFFLOAD_TNL_L2TP_V2;
+ 
+ 	sock_put(sk);
+ 
+diff --git a/net/xfrm/xfrm_device.c b/net/xfrm/xfrm_device.c
+--- a/net/xfrm/xfrm_device.c
++++ b/net/xfrm/xfrm_device.c
+@@ -441,6 +441,13 @@ bool xfrm_dev_offload_ok(struct sk_buff *skb, struct xfrm_state *x)
+ 			goto ok;
+ 	}
+ 
++	if (x->props.family == AF_INET && x->xso.type == XFRM_DEV_OFFLOAD_PACKET) {
++		skb_gso_reset(skb);
++		IPCB(skb)->frag_max_size = mtu;
++		if (!ip_do_fragment(dev_net(skb_dst(skb)->dev), skb->sk, skb, xfrm4_output))
++			return true;
++	}
++
+ 	return false;
+ 
+ ok:
+diff --git a/net/xfrm/xfrm_output.c b/net/xfrm/xfrm_output.c
+--- a/net/xfrm/xfrm_output.c
++++ b/net/xfrm/xfrm_output.c
+@@ -594,7 +594,18 @@ out:
+ 
+ int xfrm_output_resume(struct sock *sk, struct sk_buff *skb, int err)
+ {
+-	struct net *net = xs_net(skb_dst(skb)->xfrm);
++	struct dst_entry *dst = skb_dst(skb);
++	struct net *net = NULL;
++
++	/* If an IPsec tunnel is HW offloaded, all packets should send to eip.
++	 * However, eip cannot fragment packets, so we perform ip_do_fragment()
++	 * in xfrm_dev_offload_ok(). If ip_do_fragment() failed, the original skb
++	 * will reach here and need to be returned.
++	 */
++	if (unlikely(!dst || !(dst->xfrm)))
++		return -EINVAL;
++
++	net = xs_net(dst->xfrm);
+ 
+ 	while (likely((err = xfrm_output_one(skb, err)) == 0)) {
+ 		nf_reset_ct(skb);
+@@ -772,6 +783,15 @@ int xfrm_output(struct sock *sk, struct sk_buff *skb)
+ 			return -EHOSTUNREACH;
+ 		}
+ 
++		if (skb->inner_protocol == IPPROTO_RSVP) {
++			XFRM_INC_STATS(net, LINUX_MIB_XFRMOUTERROR);
++			kfree_skb(skb);
++			return -EHOSTUNREACH;
++		}
++
++		if (skb->inner_protocol == IPPROTO_ESP)
++			return 0;
++
+ 		/* Exclusive direct xmit for tunnel mode, as
+ 		 * some filtering or matching rules may apply
+ 		 * in transport mode.

@@ -1,0 +1,415 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 12:30:00 +0800
+Subject: [PATCH] netfilter/mtk_hnat: guard HW-fail backoff, skip bridge masters, and expose skip counters
+
+Avoid extending hw_retry_ts, inflating hw_fail_cnt, or double-counting
+hw_fail_backoffs when slow-path packets revisit nf_flow_multitier_note_hw_fail()
+while a flow is already inside its backoff window, and align
+nf_flow_offload_add() on the same single-field hw_retry_ts check.
+
+Add an optional skip_stats_show hook to mtk_flow_multitier_ops and publish
+per-reason skip counters in /proc/net/stat/mtk_flow_multitier. Exempt
+bridge masters (including VLAN-over-bridge where hw_path.dev is the
+bridge) from HNAT_SKIP_VIRT_DEV at L3 post-routing so bridge hooks evaluate
+the actual member port, mark bridged overlay members in
+mtk_hnat_br_nf_local_out() without double-counting under bridge-nf, and
+guard the HNAT_SKIP_PERM_VIRT counter with IS_SPACE_AVAILABLE_HEAD() and
+skb_hnat_reason_ready_bind() while keeping bind_skipped=2 unconditional.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+diff --git a/include/net/netfilter/nf_flow_table.h b/include/net/netfilter/nf_flow_table.h
+--- a/include/net/netfilter/nf_flow_table.h
++++ b/include/net/netfilter/nf_flow_table.h
+@@ -472,6 +472,7 @@
+ 
+ struct mtk_roam_batch;
+ struct mtk_roam_stats;
++struct seq_file;
+ 
+ struct mtk_flow_multitier_ops {
+ 	void (*get_ppe_occupancy)(u32 *bound, u32 *total);
+@@ -486,6 +487,7 @@
+ 	void (*refresh_ppe_occupancy)(void);
+ 	u32 (*roam_flush_batch)(const struct mtk_roam_batch *batch);
+ 	void (*roam_stats)(struct mtk_roam_stats *stats);
++	void (*skip_stats_show)(struct seq_file *seq);
+ };
+ 
+ #if IS_REACHABLE(CONFIG_NF_FLOW_TABLE)
+diff --git a/net/netfilter/nf_flow_table_core.c b/net/netfilter/nf_flow_table_core.c
+--- a/net/netfilter/nf_flow_table_core.c
++++ b/net/netfilter/nf_flow_table_core.c
+@@ -44,6 +44,7 @@
+ static atomic64_t mtk_flow_tier2_sw_flows = ATOMIC64_INIT(0);
+ static atomic64_t mtk_flow_watermark_defers = ATOMIC64_INIT(0);
+ static atomic64_t mtk_flow_hw_fail_backoffs = ATOMIC64_INIT(0);
++static atomic64_t mtk_flow_hw_fail_in_backoff_suppressed = ATOMIC64_INIT(0);
+ static atomic64_t mtk_flow_roam_flushes = ATOMIC64_INIT(0);
+ 
+ static void nf_flow_ct_ht_insert(struct flow_offload *flow)
+@@ -1167,12 +1168,13 @@
+ 	const struct mtk_flow_multitier_ops *ops;
+ 	bool promote = false;
+ 	bool pass = false;
++	unsigned long retry_ts;
+ 
+ 	if (!flow)
+ 		return false;
+ 
+-	if (READ_ONCE(flow->hw_fail_cnt) &&
+-	    time_before(jiffies, READ_ONCE(flow->hw_retry_ts)))
++	retry_ts = READ_ONCE(flow->hw_retry_ts);
++	if (retry_ts && time_before(jiffies, retry_ts))
+ 		return false;
+ 
+ 	rcu_read_lock();
+@@ -1209,19 +1211,41 @@
+ void nf_flow_multitier_note_hw_fail(struct flow_offload *flow,
+ 				    bool count_metric)
+ {
++	unsigned long now = jiffies;
++	unsigned long old_ts;
++	unsigned long backoff, new_ts;
+ 	u8 cnt, shift;
+-	unsigned long backoff;
+ 
+ 	if (!flow)
+ 		return;
+ 
++	old_ts = READ_ONCE(flow->hw_retry_ts);
++	if (old_ts && time_before(now, old_ts)) {
++		if (count_metric)
++			atomic64_inc(&mtk_flow_hw_fail_in_backoff_suppressed);
++		return;
++	}
++
+ 	cnt = READ_ONCE(flow->hw_fail_cnt);
+ 	shift = min_t(u8, cnt, 6);
+ 	backoff = min_t(unsigned long, (unsigned long)HZ << shift, 60UL * HZ);
++	new_ts = now + backoff;
++	if (!new_ts)
++		new_ts = 1;
++	if (new_ts == old_ts) {
++		new_ts++;
++		if (!new_ts)
++			new_ts = 1;
++	}
++
++	if (!try_cmpxchg(&flow->hw_retry_ts, &old_ts, new_ts)) {
++		if (count_metric)
++			atomic64_inc(&mtk_flow_hw_fail_in_backoff_suppressed);
++		return;
++	}
+ 
+ 	if (cnt < U8_MAX)
+ 		WRITE_ONCE(flow->hw_fail_cnt, cnt + 1);
+-	WRITE_ONCE(flow->hw_retry_ts, jiffies + backoff);
+ 	if (count_metric)
+ 		nf_flow_multitier_inc_hw_fail_backoff();
+ }
+@@ -1509,6 +1533,8 @@
+ 	seq_printf(seq, "tier2_sw_bytes %llu\n", tier2_bytes);
+ 	seq_printf(seq, "watermark_defers %llu\n", defers);
+ 	seq_printf(seq, "hw_fail_backoffs %llu\n", backoffs);
++	seq_printf(seq, "hw_fail_in_backoff_suppressed %llu\n",
++		   (u64)atomic64_read(&mtk_flow_hw_fail_in_backoff_suppressed));
+ 	seq_printf(seq, "roam_flushes %llu\n", roams);
+ 	seq_printf(seq, "ser_epoch %llu\n", ser_epoch);
+ 	mtk_roam_show(seq, "roam_add", &sw);
+@@ -1529,6 +1555,12 @@
+ 		seq_printf(seq, "roam_add_hw_skipped_unavailable %llu\n", hw.add_skipped_unavailable);
+ 		seq_printf(seq, "roam_add_hw_skipped_occupancy %llu\n", hw.add_skipped_occupancy);
+ 	}
++	mutex_lock(&mtk_flow_multitier_ops_lock);
++	ops = rcu_dereference_protected(mtk_flow_multitier_ops_ptr,
++					lockdep_is_held(&mtk_flow_multitier_ops_lock));
++	if (ops && ops->skip_stats_show)
++		ops->skip_stats_show(seq);
++	mutex_unlock(&mtk_flow_multitier_ops_lock);
+ 	return 0;
+ }
+ 
+diff --git a/net/netfilter/nf_flow_table_offload.c b/net/netfilter/nf_flow_table_offload.c
+--- a/net/netfilter/nf_flow_table_offload.c
++++ b/net/netfilter/nf_flow_table_offload.c
+@@ -979,10 +979,11 @@
+ {
+ 	struct nf_flow_rule *flow_rule[FLOW_OFFLOAD_DIR_MAX];
+ 	struct flow_offload *flow = offload->flow;
++	unsigned long retry_ts;
+ 	int err;
+ 
+-	if (READ_ONCE(flow->hw_fail_cnt) &&
+-	    time_before(jiffies, READ_ONCE(flow->hw_retry_ts))) {
++	retry_ts = READ_ONCE(flow->hw_retry_ts);
++	if (retry_ts && time_before(jiffies, retry_ts)) {
+ 		nf_flow_multitier_inc_hw_fail_backoff();
+ 		return;
+ 	}
+@@ -1006,6 +1007,7 @@
+ 	}
+ 
+ 	WRITE_ONCE(flow->hw_fail_cnt, 0);
++	smp_wmb();
+ 	WRITE_ONCE(flow->hw_retry_ts, 0);
+ 	set_bit(IPS_HW_OFFLOAD_BIT, &flow->ct->status);
+ 	return;
+@@ -1132,9 +1134,10 @@
+ 			 struct flow_offload *flow)
+ {
+ 	struct flow_offload_work *offload;
++	unsigned long retry_ts;
+ 
+-	if (READ_ONCE(flow->hw_fail_cnt) &&
+-	    time_before(jiffies, READ_ONCE(flow->hw_retry_ts))) {
++	retry_ts = READ_ONCE(flow->hw_retry_ts);
++	if (retry_ts && time_before(jiffies, retry_ts)) {
+ 		nf_flow_multitier_inc_hw_fail_backoff();
+ 		return;
+ 	}
+diff --git a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
+@@ -7328,7 +7328,59 @@
+ #endif
+ }
+ 
+-static void hnat_multitier_on_post_routing_skip(const struct sk_buff *skb)
++enum hnat_multitier_skip_reason {
++	HNAT_SKIP_TX_MCAST_DISABLED,
++	HNAT_SKIP_TX_VLAN,
++	HNAT_SKIP_TX_MCAST_BIND,
++	HNAT_SKIP_TX_MIB_BUSY,
++	HNAT_SKIP_OUT_NULL,
++	HNAT_SKIP_FLOW_PATH_ERR,
++	HNAT_SKIP_OUT_NULL_POST_CHECK,
++	HNAT_SKIP_VIRT_DEV,
++	HNAT_SKIP_NON_WHNAT_EXT,
++	HNAT_SKIP_DSA_RTL8_4,
++	HNAT_SKIP_NON_ACCEL_TYPE,
++	HNAT_SKIP_ARP_NEIGH,
++	HNAT_SKIP_TNL_ENCAP,
++	HNAT_SKIP_SKB_TO_HNAT,
++	HNAT_SKIP_PERM_VIRT,
++	HNAT_SKIP_WATERMARK_DEFER,
++	HNAT_SKIP_MAX,
++};
++
++static const char *const hnat_multitier_skip_names[HNAT_SKIP_MAX] = {
++	[HNAT_SKIP_TX_MCAST_DISABLED] = "tx_mcast_disabled",
++	[HNAT_SKIP_TX_VLAN] = "tx_vlan",
++	[HNAT_SKIP_TX_MCAST_BIND] = "tx_mcast_bind",
++	[HNAT_SKIP_TX_MIB_BUSY] = "tx_mib_busy",
++	[HNAT_SKIP_OUT_NULL] = "out_null",
++	[HNAT_SKIP_FLOW_PATH_ERR] = "flow_path_err",
++	[HNAT_SKIP_OUT_NULL_POST_CHECK] = "out_null_post_check",
++	[HNAT_SKIP_VIRT_DEV] = "virt_dev",
++	[HNAT_SKIP_NON_WHNAT_EXT] = "non_whnat_ext",
++	[HNAT_SKIP_DSA_RTL8_4] = "dsa_rtl8_4",
++	[HNAT_SKIP_NON_ACCEL_TYPE] = "non_accel_type",
++	[HNAT_SKIP_ARP_NEIGH] = "arp_neigh",
++	[HNAT_SKIP_TNL_ENCAP] = "tnl_encap",
++	[HNAT_SKIP_SKB_TO_HNAT] = "skb_to_hnat",
++	[HNAT_SKIP_PERM_VIRT] = "perm_virt",
++	[HNAT_SKIP_WATERMARK_DEFER] = "watermark_defer",
++};
++
++static atomic64_t hnat_multitier_skip_cnt[HNAT_SKIP_MAX];
++
++static void hnat_multitier_skip_stats_show(struct seq_file *seq)
++{
++	int i;
++
++	for (i = 0; i < HNAT_SKIP_MAX; i++)
++		seq_printf(seq, "hw_skip_%s %llu\n",
++			   hnat_multitier_skip_names[i],
++			   (u64)atomic64_read(&hnat_multitier_skip_cnt[i]));
++}
++
++static void hnat_multitier_on_post_routing_skip(const struct sk_buff *skb,
++						enum hnat_multitier_skip_reason reason)
+ {
+ 	enum ip_conntrack_info ctinfo;
+ 	struct flow_offload *flow;
+@@ -7343,6 +7395,9 @@
+ 	if (!ct)
+ 		return;
+ 
++	if (reason < HNAT_SKIP_MAX)
++		atomic64_inc(&hnat_multitier_skip_cnt[reason]);
++
+ 	prev = hnat_ct_get_bind_skipped(ct);
+ 	if (!prev)
+ 		hnat_ct_set_bind_skipped(ct, 1);
+@@ -7364,6 +7419,10 @@
+ 	if (!ct)
+ 		return;
+ 
++	if (IS_SPACE_AVAILABLE_HEAD(skb) && is_magic_tag_valid(skb) &&
++	    skb_hnat_reason_ready_bind(skb))
++		atomic64_inc(&hnat_multitier_skip_cnt[HNAT_SKIP_PERM_VIRT]);
++
+ 	if (hnat_ct_get_bind_skipped(ct) != 2)
+ 		hnat_ct_set_bind_skipped(ct, 2);
+ 
+@@ -7422,7 +7481,7 @@
+ 	if (!hnat_mcast_enabled() &&
+ 	    (is_multicast_ether_addr(eth->h_dest) ||
+ 	     hnat_skb_is_l3_mcast(skb, eth->h_proto))) {
+-		hnat_multitier_on_post_routing_skip(skb);
++		hnat_multitier_on_post_routing_skip(skb, HNAT_SKIP_TX_MCAST_DISABLED);
+ 		return NF_ACCEPT;
+ 	}
+ 
+@@ -7472,7 +7531,7 @@
+ 		if (debug_level >= 7)
+ 			pr_warn_ratelimited("Unsupported PPE VLAN layer in WiFiTx\n");
+ 		spin_unlock_bh(&hnat_priv->entry_lock);
+-		hnat_multitier_on_post_routing_skip(skb);
++		hnat_multitier_on_post_routing_skip(skb, HNAT_SKIP_TX_VLAN);
+ 		return NF_ACCEPT;
+ 	}
+ 
+@@ -7705,7 +7764,7 @@
+ 				skip_bind = true;
+ 		}
+ 		if (skip_bind) {
+-			hnat_multitier_on_post_routing_skip(skb);
++			hnat_multitier_on_post_routing_skip(skb, HNAT_SKIP_TX_MCAST_BIND);
+ 			return NF_ACCEPT;
+ 		}
+ 
+@@ -7724,7 +7783,7 @@
+ 	if (!hnat_mib_bind_begin(hnat_priv, skb_hnat_ppe(skb),
+ 				 skb_hnat_entry(skb), &guard)) {
+ 		spin_unlock_bh(&hnat_priv->entry_lock);
+-		hnat_multitier_on_post_routing_skip(skb);
++		hnat_multitier_on_post_routing_skip(skb, HNAT_SKIP_TX_MIB_BUSY);
+ 		return NF_ACCEPT;
+ 	}
+ 
+@@ -8641,7 +8700,7 @@
+ 	bool is_virt_dev = false;
+ 
+ 	if (!out) {
+-		hnat_multitier_on_post_routing_skip(skb);
++		hnat_multitier_on_post_routing_skip(skb, HNAT_SKIP_OUT_NULL);
+ 		return 0;
+ 	}
+ 
+@@ -8681,7 +8740,7 @@
+ 
+ 		if (hnat_flow_path_error_is_fatal(out, &hw_path, path_ret) ||
+ 		    !hnat_hw_path_vlans_valid(&hw_path)) {
+-			hnat_multitier_on_post_routing_skip(skb);
++			hnat_multitier_on_post_routing_skip(skb, HNAT_SKIP_FLOW_PATH_ERR);
+ 			return 0;
+ 		}
+ 		out = (IS_GMAC1_MODE) ? hw_path.virt_dev : hw_path.dev;
+@@ -8714,7 +8773,7 @@
+ 	}
+ 
+ 	if (!out) {
+-		hnat_multitier_on_post_routing_skip(skb);
++		hnat_multitier_on_post_routing_skip(skb, HNAT_SKIP_OUT_NULL_POST_CHECK);
+ 		return 0;
+ 	}
+ 
+@@ -8729,16 +8788,15 @@
+ 	if (is_virt_dev &&
+ 	    !(skb_hnat_tops(skb) && skb_hnat_is_encap(skb) &&
+ 	      (hw_path.flags & BIT(DEV_PATH_TNL)))) {
+-		if (hnat_dev_is_perm_virt(out))
+-			hnat_multitier_on_post_routing_perm_virt(skb);
+-		else
+-			hnat_multitier_on_post_routing_skip(skb);
++		if (!netif_is_bridge_master(out) &&
++		    !(hw_path.dev && netif_is_bridge_master(hw_path.dev)))
++			hnat_multitier_on_post_routing_skip(skb, HNAT_SKIP_VIRT_DEV);
+ 		return 0;
+ 	}
+ 
+ #if !defined(CONFIG_MEDIATEK_NETSYS_V2) && !defined(CONFIG_MEDIATEK_NETSYS_V3)
+ 	if (!IS_WHNAT(out) && IS_EXT(out) && FROM_WED(skb)) {
+-		hnat_multitier_on_post_routing_skip(skb);
++		hnat_multitier_on_post_routing_skip(skb, HNAT_SKIP_NON_WHNAT_EXT);
+ 		return 0;
+ 	}
+ #endif
+@@ -8750,7 +8808,7 @@
+ 		if (!IS_ERR(dp) && dp->cpu_dp && dp->cpu_dp->tag_ops &&
+ 		    (dp->cpu_dp->tag_ops->proto == DSA_TAG_PROTO_RTL8_4 ||
+ 		     dp->cpu_dp->tag_ops->proto == DSA_TAG_PROTO_RTL8_4T)) {
+-			hnat_multitier_on_post_routing_skip(skb);
++			hnat_multitier_on_post_routing_skip(skb, HNAT_SKIP_DSA_RTL8_4);
+ 			return 0;
+ 		}
+ 	}
+@@ -8819,6 +8877,7 @@
+ 				rcu_read_lock();
+ 				flow = nf_flow_table_lookup_by_ct_rcu(ct);
+ 				if (flow) {
++					atomic64_inc(&hnat_multitier_skip_cnt[HNAT_SKIP_WATERMARK_DEFER]);
+ 					nf_flow_multitier_inc_watermark_defer();
+ 					nf_flow_multitier_note_hw_fail(flow, false);
+ 				}
+@@ -8828,7 +8887,7 @@
+ 		}
+ 
+ 		if (fn && !mtk_hnat_accel_type(skb)) {
+-			hnat_multitier_on_post_routing_skip(skb);
++			hnat_multitier_on_post_routing_skip(skb, HNAT_SKIP_NON_ACCEL_TYPE);
+ 			break;
+ 		}
+ 
+@@ -8843,7 +8902,7 @@
+ 			memset(hw_path.eth_dest, 0, ETH_ALEN);
+ 			memset(hw_path.eth_src, 0, ETH_ALEN);
+ 		} else if (fn(skb, arp_dev, &hw_path)) {
+-			hnat_multitier_on_post_routing_skip(skb);
++			hnat_multitier_on_post_routing_skip(skb, HNAT_SKIP_ARP_NEIGH);
+ 			break;
+ 		}
+ 
+@@ -8862,7 +8921,7 @@
+ 			encap_fn = READ_ONCE(mtk_tnl_encap_offload);
+ 			if (skb_hnat_is_encap(skb) && !is_virt_dev &&
+ 			    encap_fn && encap_fn(skb, &eth)) {
+-				hnat_multitier_on_post_routing_skip(skb);
++				hnat_multitier_on_post_routing_skip(skb, HNAT_SKIP_TNL_ENCAP);
+ 				break;
+ 			}
+ 			if (skb_hnat_is_decap(skb))
+@@ -8892,7 +8951,7 @@
+ 					nf_flow_table_flush_by_ct(ct);
+ 				}
+ 			} else if (!pre_filled_now) {
+-				hnat_multitier_on_post_routing_skip(skb);
++				hnat_multitier_on_post_routing_skip(skb, HNAT_SKIP_SKB_TO_HNAT);
+ 			}
+ 		}
+ 		break;
+@@ -9192,9 +9251,15 @@
+ 		br_fwd_bypass = true;
+ 	}
+ 
+-	if (!state->out || hnat_dev_is_overlay_virtual(state->out))
++	if (!state->out)
+ 		return NF_ACCEPT;
+ 
++	if (hnat_dev_is_overlay_virtual(state->out)) {
++		if (!nf_bridge_info_exists(skb))
++			hnat_multitier_on_post_routing_perm_virt(skb);
++		return NF_ACCEPT;
++	}
++
+ 	if (!br_fwd_bypass && !strncmp(state->out->name, "ra", 2) &&
+ 	    !is_from_extge(skb) &&
+ 	    !hnat_skb_is_mcast(skb) &&
+@@ -9968,4 +10033,5 @@
+ 	.defer_sw_admit = hnat_multitier_defer_sw_admit,
+ 	.ct_hw_impossible = hnat_multitier_ct_hw_impossible,
+ 	.refresh_ppe_occupancy = hnat_multitier_refresh_ppe_occupancy,
++	.skip_stats_show = hnat_multitier_skip_stats_show,
+ };

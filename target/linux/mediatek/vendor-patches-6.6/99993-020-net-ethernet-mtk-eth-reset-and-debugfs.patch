@@ -1,0 +1,968 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 16:00:00 +0800
+Subject: [PATCH] net: ethernet: mtk_eth: consolidate reset helpers and debugfs updates
+
+Consolidate mtk_eth_reset flag cleanup and mtk_eth_dbg debugfs/GDM-PPE
+diagnostic updates.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+diff --git a/drivers/net/ethernet/mediatek/mtk_eth_dbg.c b/drivers/net/ethernet/mediatek/mtk_eth_dbg.c
+--- a/drivers/net/ethernet/mediatek/mtk_eth_dbg.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_dbg.c
+@@ -23,6 +23,8 @@
+ #include <linux/netdevice.h>
+ #include <linux/ctype.h>
+ #include <linux/debugfs.h>
++#include <linux/rcupdate.h>
++#include <linux/rtnetlink.h>
+ #include <linux/of_mdio.h>
+ #include <linux/of_address.h>
+ #include <net/dsa.h>
+@@ -69,6 +71,7 @@ static int qdma_pppq_show(struct seq_file *m, void *v)
+ {
+ 	struct mtk_eth *eth = m->private;
+ 	struct net_device *pppq_map[MTK_QDMA_NUM_QUEUES] = { NULL };
++	bool pppq_is_ack[MTK_QDMA_NUM_QUEUES] = { false };
+ 	struct net_device *ndev;
+ 	struct mtk_mac *mac;
+ 	int i;
+@@ -108,9 +111,11 @@ static int qdma_pppq_show(struct seq_file *m, void *v)
+ 
+ 				qid = MTK_MAX_DEVS + pppq_ofs + mac->dsa_user_idx[dp->index];
+ 				pppq_map[qid % MTK_QDMA_NUM_QUEUES] = dp->slave;
++				pppq_is_ack[qid % MTK_QDMA_NUM_QUEUES] = false;
+ 				/* TCP ACK use high priority queue in HNAT */
+ 				qid += eth->pppq_ofs[MTK_MAX_DEVS];
+ 				pppq_map[qid % MTK_QDMA_NUM_QUEUES] = dp->slave;
++				pppq_is_ack[qid % MTK_QDMA_NUM_QUEUES] = true;
+ 			}
+ 		}
+ 	}
+@@ -118,8 +123,10 @@ static int qdma_pppq_show(struct seq_file *m, void *v)
+ 	seq_puts(m, "Usage of the QDMA PPPQ for the HW path:\n");
+ 	for (i = 0; i < MTK_QDMA_NUM_QUEUES; i++) {
+ 		if (pppq_map[i])
+-			seq_printf(m, "qdma_txq%d:	%8s	%5d Mbps %8d refcnt\n",
+-				   i, pppq_map[i]->name, eth->qdma_shaper.speed[i],
++			seq_printf(m, "qdma_txq%d:\t%8s%s\t%5d Mbps %8d refcnt\n",
++				   i, pppq_map[i]->name,
++				   pppq_is_ack[i] ? " (ack)" : "",
++				   eth->qdma_shaper.speed[i],
+ 				   atomic_read(&eth->qdma_shaper.refcnt[i]));
+ 	}
+ 
+@@ -137,15 +144,20 @@ static ssize_t qdma_pppq_write(struct file *file, const char __user *buffer,
+ 	struct mtk_eth *eth = file_inode(file)->i_private;
+ 	char buf[8] = {0};
+ 	u32 threshold;
+-	int len = count;
++	size_t len = count;
+ 
+-	if ((len > 8) || copy_from_user(buf, buffer, len))
++	if (!len || len >= sizeof(buf))
++		return -EINVAL;
++
++	if (copy_from_user(buf, buffer, len))
+ 		return -EFAULT;
+ 
+-	if (sscanf(buf, "%6d", &threshold) != 1)
++	buf[len] = '\0';
++
++	if (sscanf(buf, "%6u", &threshold) != 1)
+ 		return -EFAULT;
+ 
+-	if (threshold > 10000 || threshold < 0) {
++	if (threshold > 10000) {
+ 		pr_warn("Threshold must be between 0 and 10000 Mbps\n");
+ 		return -EINVAL;
+ 	}
+@@ -200,9 +212,13 @@ static ssize_t qdma_sched_show(struct file *file, char __user *user_buf,
+ 			 (scheduling == 1) ? "WRR" : "SP", max_rate);
+ 
+ 	for (i = 0; i < 64; i++) {
+-		mtk_w32(eth, (i / MTK_QTX_PER_PAGE), soc->reg_map->qdma.page);
++		void __iomem *page_reg = eth->base + soc->reg_map->qdma.page;
++		struct mtk_qdma_page page;
++
++		mtk_qdma_select_page(&page, page_reg, i / MTK_QTX_PER_PAGE);
+ 		sch_reg = mtk_r32(eth, soc->reg_map->qdma.qtx_sch +
+ 				       (i % MTK_QTX_PER_PAGE) * MTK_QTX_OFFSET);
++		mtk_qdma_restore_page(&page, page_reg);
+ 		if (mtk_is_netsys_v2_or_greater(eth))
+ 			scheduler = FIELD_GET(MTK_QTX_SCH_TX_SEL_V2, sch_reg);
+ 		else
+@@ -231,6 +247,7 @@ static ssize_t qdma_sched_write(struct file *file, const char __user *buf,
+ 	char line[64] = {0}, scheduling[32];
+ 	int enable, rate, exp = 0, shift = 0;
+ 	size_t size;
++	unsigned long flags;
+ 	u32 qdma_tx_sch, val = 0;
+ 
+ 	if (length >= sizeof(line))
+@@ -239,12 +256,17 @@ static ssize_t qdma_sched_write(struct file *file, const char __user *buf,
+ 	if (copy_from_user(line, buf, length))
+ 		return -EFAULT;
+ 
++	line[length] = '\0';
++
+ 	if (sscanf(line, "%1d %3s %9d", &enable, scheduling, &rate) != 3)
+ 		return -EFAULT;
+ 
+ 	if (mtk_is_netsys_v3_or_greater(eth)) {
+ 		if (rate > 10000000 || rate < 0)
+ 			return -EINVAL;
++	} else if (mtk_is_netsys_v2_or_greater(eth)) {
++		if (rate > 2500000 || rate < 0)
++			return -EINVAL;
+ 	} else {
+ 		if (rate > 1000000 || rate < 0)
+ 			return -EINVAL;
+@@ -266,6 +288,7 @@ static ssize_t qdma_sched_write(struct file *file, const char __user *buf,
+ 	if (id & 0x1)
+ 		shift = 16;
+ 
++	spin_lock_irqsave(&mtk_qdma_window_lock, flags);
+ 	if (mtk_is_netsys_v2_or_greater(eth))
+ 		qdma_tx_sch = mtk_r32(eth, soc->reg_map->qdma.tx_sch_rate + (id >> 1) * 0x4);
+ 	else
+@@ -277,6 +300,7 @@ static ssize_t qdma_sched_write(struct file *file, const char __user *buf,
+ 		mtk_w32(eth, qdma_tx_sch, soc->reg_map->qdma.tx_sch_rate + (id >> 1) * 0x4);
+ 	else
+ 		mtk_w32(eth, qdma_tx_sch, soc->reg_map->qdma.tx_sch_rate);
++	spin_unlock_irqrestore(&mtk_qdma_window_lock, flags);
+ 
+ 	size = strlen(line);
+ 	*offset += size;
+@@ -296,10 +320,14 @@ static ssize_t qdma_queue_show(struct file *file, char __user *user_buf,
+ {
+ 	struct mtk_eth *eth = g_eth;
+ 	const struct mtk_soc_data *soc = eth->soc;
++	void __iomem *page_reg = eth->base + soc->reg_map->qdma.page;
++	struct mtk_qdma_page page;
+ 	long id = (long)file->private_data;
+ 	char *buf;
+ 	unsigned int len = 0, buf_len = 1500;
+-	u32 qtx_sch, qtx_cfg;
++	u32 qtx_sch, qtx_cfg, packets = 0, drops = 0;
++	u32 ofs = (id % MTK_QTX_PER_PAGE) * MTK_QTX_OFFSET;
++	bool has_mib = mtk_is_netsys_v2_or_greater(eth);
+ 	int scheduler;
+ 	int min_rate_en, min_rate, min_rate_exp;
+ 	int max_rate_en, max_weight, max_rate, max_rate_exp;
+@@ -309,12 +337,23 @@ static ssize_t qdma_queue_show(struct file *file, char __user *user_buf,
+ 	if (!buf)
+ 		return -ENOMEM;
+ 
+-	mtk_w32(eth, (id / MTK_QTX_PER_PAGE), soc->reg_map->qdma.page);
+-	qtx_cfg = mtk_r32(eth, soc->reg_map->qdma.qtx_cfg +
+-			       (id % MTK_QTX_PER_PAGE) * MTK_QTX_OFFSET);
+-	qtx_sch = mtk_r32(eth, soc->reg_map->qdma.qtx_sch +
+-			       (id % MTK_QTX_PER_PAGE) * MTK_QTX_OFFSET);
+-	if (mtk_is_netsys_v2_or_greater(eth))
++	mtk_qdma_select_page(&page, page_reg, id / MTK_QTX_PER_PAGE);
++	qtx_cfg = mtk_r32(eth, soc->reg_map->qdma.qtx_cfg + ofs);
++	qtx_sch = mtk_r32(eth, soc->reg_map->qdma.qtx_sch + ofs);
++	if (has_mib) {
++		u32 mib_if = soc->reg_map->qdma.qtx_mib_if;
++		u32 mib_prev = mtk_r32(eth, mib_if);
++
++		mtk_m32(eth, MTK_MIB_ON_QTX_CFG, MTK_MIB_ON_QTX_CFG, mib_if);
++		mtk_m32(eth, MTK_VQTX_MIB_EN, MTK_VQTX_MIB_EN, mib_if);
++		packets = mtk_r32(eth, soc->reg_map->qdma.qtx_cfg + ofs);
++		drops = mtk_r32(eth, soc->reg_map->qdma.qtx_sch + ofs);
++		mtk_m32(eth, MTK_MIB_ON_QTX_CFG, mib_prev & MTK_MIB_ON_QTX_CFG, mib_if);
++		mtk_m32(eth, MTK_VQTX_MIB_EN, mib_prev & MTK_VQTX_MIB_EN, mib_if);
++	}
++	mtk_qdma_restore_page(&page, page_reg);
++
++	if (has_mib)
+ 		scheduler = FIELD_GET(MTK_QTX_SCH_TX_SEL_V2, qtx_sch);
+ 	else
+ 		scheduler = FIELD_GET(MTK_QTX_SCH_TX_SEL, qtx_sch);
+@@ -346,22 +385,11 @@ static ssize_t qdma_queue_show(struct file *file, char __user *user_buf,
+ 			 "scheduler: %d\nhw resv: %d\nsw resv: %d\n", scheduler,
+ 			 (qtx_cfg >> 8) & 0xff, qtx_cfg & 0xff);
+ 
+-	if (mtk_is_netsys_v2_or_greater(eth)) {
+-		/* Switch to debug mode */
+-		mtk_m32(eth, MTK_MIB_ON_QTX_CFG, MTK_MIB_ON_QTX_CFG, soc->reg_map->qdma.qtx_mib_if);
+-		mtk_m32(eth, MTK_VQTX_MIB_EN, MTK_VQTX_MIB_EN, soc->reg_map->qdma.qtx_mib_if);
+-		qtx_cfg = mtk_r32(eth, soc->reg_map->qdma.qtx_cfg +
+-				       (id % MTK_QTX_PER_PAGE) * MTK_QTX_OFFSET);
+-		qtx_sch = mtk_r32(eth, soc->reg_map->qdma.qtx_sch +
+-				       (id % MTK_QTX_PER_PAGE) * MTK_QTX_OFFSET);
++	if (has_mib) {
+ 		len += scnprintf(buf + len, buf_len - len,
+-				 "packet count: %u\n", qtx_cfg);
++				 "packet count: %u\n", packets);
+ 		len += scnprintf(buf + len, buf_len - len,
+-				 "packet drop: %u\n\n", qtx_sch);
+-
+-		/* Recover to normal mode */
+-		mtk_m32(eth, MTK_MIB_ON_QTX_CFG, 0, soc->reg_map->qdma.qtx_mib_if);
+-		mtk_m32(eth, MTK_VQTX_MIB_EN, 0, soc->reg_map->qdma.qtx_mib_if);
++				 "packet drop: %u\n\n", drops);
+ 	}
+ 
+ 	len += scnprintf(buf + len, buf_len - len,
+@@ -388,6 +416,8 @@ static ssize_t qdma_queue_write(struct file *file, const char __user *buf,
+ {
+ 	struct mtk_eth *eth = g_eth;
+ 	const struct mtk_soc_data *soc = eth->soc;
++	void __iomem *page_reg = eth->base + soc->reg_map->qdma.page;
++	struct mtk_qdma_page page;
+ 	long id = (long)file->private_data;
+ 	char line[64] = {0};
+ 	int max_enable, max_rate, max_exp = 0;
+@@ -396,25 +426,29 @@ static ssize_t qdma_queue_write(struct file *file, const char __user *buf,
+ 	int resv;
+ 	int scheduler;
+ 	size_t size;
+-	u32 qtx_sch = 0, qtx_cfg = 0;
++	u32 qtx_sch = 0, qtx_cfg;
++	u32 ofs = (id % MTK_QTX_PER_PAGE) * MTK_QTX_OFFSET;
+ 
+-	mtk_w32(eth, (id / MTK_QTX_PER_PAGE), soc->reg_map->qdma.page);
+ 	if (length >= sizeof(line))
+ 		return -EINVAL;
+ 
+ 	if (copy_from_user(line, buf, length))
+ 		return -EFAULT;
+ 
++	line[length] = '\0';
++
+ 	if (sscanf(line, "%d %d %d %d %d %d %d", &scheduler, &min_enable, &min_rate,
+ 		   &max_enable, &max_rate, &weight, &resv) != 7)
+ 		return -EFAULT;
+ 
+-	line[length] = '\0';
+-
+ 	if (mtk_is_netsys_v3_or_greater(eth)) {
+ 		if (max_rate > 10000000 || max_rate < 0 ||
+ 		    min_rate > 10000000 || min_rate < 0)
+ 			return -EINVAL;
++	} else if (mtk_is_netsys_v2_or_greater(eth)) {
++		if (max_rate > 2500000 || max_rate < 0 ||
++		    min_rate > 2500000 || min_rate < 0)
++			return -EINVAL;
+ 	} else {
+ 		if (max_rate > 1000000 || max_rate < 0 ||
+ 		    min_rate > 1000000 || min_rate < 0)
+@@ -457,16 +491,15 @@ static ssize_t qdma_queue_write(struct file *file, const char __user *buf,
+ 		qtx_sch |= FIELD_PREP(MTK_QTX_SCH_MAX_RATE_MAN, max_rate);
+ 		qtx_sch |= FIELD_PREP(MTK_QTX_SCH_MAX_RATE_EXP, max_exp);
+ 	}
+-	mtk_w32(eth, qtx_sch, soc->reg_map->qdma.qtx_sch +
+-			      (id % MTK_QTX_PER_PAGE) * MTK_QTX_OFFSET);
++	mtk_qdma_select_page(&page, page_reg, id / MTK_QTX_PER_PAGE);
++	mtk_w32(eth, qtx_sch, soc->reg_map->qdma.qtx_sch + ofs);
+ 
+-	qtx_cfg = mtk_r32(eth, soc->reg_map->qdma.qtx_cfg +
+-			       (id % MTK_QTX_PER_PAGE) * MTK_QTX_OFFSET);
++	qtx_cfg = mtk_r32(eth, soc->reg_map->qdma.qtx_cfg + ofs);
+ 	qtx_cfg &= 0xffff0000;
+ 	qtx_cfg |= FIELD_PREP(MTK_QTX_CFG_HW_RESV, resv);
+ 	qtx_cfg |= FIELD_PREP(MTK_QTX_CFG_SW_RESV, resv);
+-	mtk_w32(eth, qtx_cfg, soc->reg_map->qdma.qtx_cfg +
+-			      (id % MTK_QTX_PER_PAGE) * MTK_QTX_OFFSET);
++	mtk_w32(eth, qtx_cfg, soc->reg_map->qdma.qtx_cfg + ofs);
++	mtk_qdma_restore_page(&page, page_reg);
+ 
+ 	size = strlen(line);
+ 	*offset += size;
+@@ -826,6 +859,7 @@ static ssize_t mtketh_debugfs_reset(struct file *file, const char __user *ptr,
+ {
+ 	struct mtk_eth *eth = file->private_data;
+ 	unsigned long dbg_level = 0;
++	unsigned long flags;
+ 	char buf[8] = "";
+ 	int count = len;
+ 
+@@ -842,23 +876,26 @@ static ssize_t mtketh_debugfs_reset(struct file *file, const char __user *ptr,
+ 		atomic_set(&eth->reset.force, 0);
+ 		break;
+ 	case 1:
+-		if (atomic_read(&eth->reset.force) && !test_bit(MTK_RESETTING, &eth->state))
+-		{
+-			eth->reset.event = MTK_FE_START_RESET;
+-			schedule_work(&eth->pending_work);
+-		}
+-		else
++		if (atomic_read(&eth->reset.force)) {
++			if (!mtk_eth_queue_reset(eth, MTK_FE_START_RESET))
++				pr_info(" stat:disable\n");
++		} else {
+ 			pr_info(" stat:disable\n");
++		}
+ 		break;
+ 	case 2:
+-		atomic_set(&eth->reset.force, 1);
++		spin_lock_irqsave(&eth->reset.lock, flags);
++		if (!test_bit(MTK_REMOVING, &eth->state))
++			atomic_set(&eth->reset.force, 1);
++		spin_unlock_irqrestore(&eth->reset.lock, flags);
+ 		break;
+ 	case 3:
+-		if (atomic_read(&eth->reset.force) && !test_bit(MTK_RESETTING, &eth->state)) {
+-			eth->reset.event = MTK_FE_STOP_TRAFFIC;
+-			schedule_work(&eth->pending_work);
+-		} else
++		if (atomic_read(&eth->reset.force)) {
++			if (!mtk_eth_queue_reset(eth, MTK_FE_STOP_TRAFFIC))
++				pr_info(" stat:disable\n");
++		} else {
+ 			pr_info(" stat:disable\n");
++		}
+ 		break;
+ 	default:
+ 		pr_info("Usage: echo [level] > /sys/kernel/debug/mtketh/reset\n");
+@@ -918,9 +955,174 @@ static const struct file_operations fops_tx_full_cnt = {
+ 	.release = single_release,
+ };
+ 
++static ssize_t mtketh_ser_dump_regs_read(struct file *file, char __user *user_buf,
++					 size_t count, loff_t *ppos)
++{
++	char buf[8];
++	int len;
++
++	len = scnprintf(buf, sizeof(buf), "%d\n", READ_ONCE(mtk_ser_dump_regs));
++	return simple_read_from_buffer(user_buf, count, ppos, buf, len);
++}
++
++static ssize_t mtketh_ser_dump_regs_write(struct file *file,
++					  const char __user *ptr,
++					  size_t len, loff_t *off)
++{
++	char buf[16];
++	size_t n = min(len, sizeof(buf) - 1);
++	int val;
++
++	if (copy_from_user(buf, ptr, n))
++		return -EFAULT;
++
++	buf[n] = '\0';
++	if (kstrtoint(strim(buf), 0, &val))
++		return -EINVAL;
++
++	WRITE_ONCE(mtk_ser_dump_regs, !!val);
++	return len;
++}
++
++static const struct file_operations fops_ser_dump_regs = {
++	.owner = THIS_MODULE,
++	.open = simple_open,
++	.read = mtketh_ser_dump_regs_read,
++	.write = mtketh_ser_dump_regs_write,
++	.llseek = default_llseek,
++};
++
++static int mtk_gdm_ppe_cfg_show(struct seq_file *m, void *v)
++{
++	struct mtk_eth *eth = m->private;
++	struct mtk_mac *mac;
++	int i;
++
++	seq_puts(m, "gmac\tppe\n");
++	rtnl_lock();
++	if (!test_bit(MTK_REMOVING, &eth->state)) {
++		for (i = 0; i < MTK_MAX_DEVS; i++) {
++			mac = eth->mac[i];
++			if (!mac)
++				continue;
++
++			seq_printf(m, "%4d\t%3u\n", mac->id,
++				   READ_ONCE(mac->ppe_idx));
++		}
++	}
++	rtnl_unlock();
++
++	return 0;
++}
++
++static int mtk_gdm_ppe_cfg_open(struct inode *inode, struct file *file)
++{
++	return single_open(file, mtk_gdm_ppe_cfg_show, inode->i_private);
++}
++
++static ssize_t mtk_gdm_ppe_cfg_write(struct file *file, const char __user *buffer,
++				     size_t count, loff_t *data)
++{
++	struct seq_file *m = file->private_data;
++	struct mtk_eth *eth = m->private;
++	const u32 *gdma_to_ppe = eth->soc->reg_map->gdma_to_ppe;
++	unsigned int nr_ppe = min_t(unsigned int, eth->soc->ppe_num,
++				    ARRAY_SIZE(eth->soc->reg_map->gdma_to_ppe));
++	bool parsed_hex_only = false;
++	struct mtk_mac *mac;
++	char val_str[16] = { 0 };
++	char buf[32] = { 0 };
++	unsigned int gmac_id, i;
++	u32 val;
++
++	if (count >= sizeof(buf))
++		return -EINVAL;
++
++	if (copy_from_user(buf, buffer, count))
++		return -EFAULT;
++
++	buf[count] = '\0';
++
++	/* Accepted forms:
++	 *   "<gmac_id> <ppe_idx>"   e.g. "0 1"
++	 *   "<gmac_id> 0xVVVV"      raw gdma_to_ppe[] value, hex with 0x prefix
++	 *   "<gmac_id> VVVV"        raw gdma_to_ppe[] value, hex without 0x (e.g. "3333")
++	 */
++	if (sscanf(buf, "%u %15s", &gmac_id, val_str) != 2) {
++		pr_warn("usage: echo <gmac_id> <ppe_idx> > gdm_ppe_cfg\n");
++		return -EINVAL;
++	}
++
++	if (!eth->soc->offload_version || !nr_ppe) {
++		pr_warn("SoC has no PPE offload support\n");
++		return -EINVAL;
++	}
++
++	if (kstrtou32(val_str, 0, &val)) {
++		if (kstrtou32(val_str, 16, &val)) {
++			pr_warn("invalid value %s\n", val_str);
++			return -EINVAL;
++		}
++		parsed_hex_only = true;
++	}
++
++	/* If val isn't a valid ppe_idx, treat it as a raw gdma_to_ppe[]
++	 * entry. Re-parse as hex when the 0x prefix was omitted.
++	 */
++	if (parsed_hex_only || val >= nr_ppe || !gdma_to_ppe[val]) {
++		if (!parsed_hex_only && strncasecmp(val_str, "0x", 2) &&
++		    kstrtou32(val_str, 16, &val)) {
++			pr_warn("invalid value %s\n", val_str);
++			return -EINVAL;
++		}
++
++		for (i = 0; i < nr_ppe; i++) {
++			if (gdma_to_ppe[i] && val == gdma_to_ppe[i])
++				break;
++		}
++
++		if (i == nr_ppe) {
++			pr_warn("0x%x does not map to any PPE\n", val);
++			return -EINVAL;
++		}
++		val = i;
++	}
++
++	rtnl_lock();
++	if (test_bit(MTK_REMOVING, &eth->state)) {
++		rtnl_unlock();
++		return -ENODEV;
++	}
++
++	if (gmac_id >= MTK_MAX_DEVS || !eth->mac[gmac_id]) {
++		rtnl_unlock();
++		pr_warn("invalid gmac_id %u\n", gmac_id);
++		return -EINVAL;
++	}
++
++	mac = eth->mac[gmac_id];
++	WRITE_ONCE(mac->ppe_idx, val);
++	if (refcount_read(&eth->dma_refcnt) > 0)
++		mtk_m32(eth, 0xffff, gdma_to_ppe[val],
++			MTK_GDMA_FWD_CFG(mac->id));
++	rtnl_unlock();
++
++	return count;
++}
++
++static const struct file_operations fops_gdm_ppe_cfg = {
++	.owner = THIS_MODULE,
++	.open = mtk_gdm_ppe_cfg_open,
++	.read = seq_read,
++	.write = mtk_gdm_ppe_cfg_write,
++	.llseek = seq_lseek,
++	.release = single_release,
++};
++
+ void mtketh_debugfs_exit(struct mtk_eth *eth)
+ {
+ 	debugfs_remove_recursive(eth_debug.root);
++	eth_debug.root = NULL;
+ }
+ 
+ int mtketh_debugfs_init(struct mtk_eth *eth)
+@@ -942,6 +1144,10 @@ int mtketh_debugfs_init(struct mtk_eth *eth)
+ 			    eth_debug.root, eth, &fops_eth_reset);
+ 	debugfs_create_file("tx_full_cnt", 0444,
+ 			    eth_debug.root, eth, &fops_tx_full_cnt);
++	debugfs_create_file("ser_dump_regs", 0644,
++			    eth_debug.root, eth, &fops_ser_dump_regs);
++	debugfs_create_file("gdm_ppe_cfg", 0644,
++			    eth_debug.root, eth, &fops_gdm_ppe_cfg);
+ 	if (mt7530_exist(eth)) {
+ 		debugfs_create_file("mt7530sw_regs", 0444,
+ 				    eth_debug.root, eth,
+@@ -1608,7 +1814,7 @@ int dbg_regs_read(struct seq_file *seq, void *v)
+ 					   i * MTK_QRX_OFFSET));
+ 		}
+ 	}
+-	if (MTK_HAS_CAPS(eth->soc->caps, MTK_HWLRO)) {
++	if (eth->hwlro) {
+ 		for (i = 0; i < MTK_HW_LRO_RING_NUM; i++) {
+ 			seq_printf(seq, "| PDMA_CRX_IDX%d	: %08x |\n",
+ 				   MTK_HW_LRO_RING(i),
+@@ -2129,17 +2335,26 @@ ssize_t hw_lro_auto_tlb_write(struct file *file, const char __user *buffer,
+ 
+ 	p_buf = buf;
+ 	p_token = strsep(&p_buf, p_delimiter);
+-	if (!p_token)
++	if (!p_token || !*p_token) {
+ 		x = 0;
+-	else
++	} else {
+ 		ret = kstrtol(p_token, 10, &x);
++		if (ret)
++			return ret;
++	}
+ 
+ 	p_token = strsep(&p_buf, "\t\n ");
+-	if (p_token)
++	if (p_token && *p_token) {
+ 		ret = kstrtol(p_token, 10, &y);
++		if (ret)
++			return ret;
++	}
+ 
+-	if (lro_dbg_func[x] && (ARRAY_SIZE(lro_dbg_func) > x))
+-		(*lro_dbg_func[x]) (y);
++	if (x < 0 || (size_t)x >= ARRAY_SIZE(lro_dbg_func) ||
++	    !lro_dbg_func[x])
++		return -EINVAL;
++
++	(*lro_dbg_func[x])(y);
+ 
+ 	return count;
+ }
+@@ -2463,8 +2678,6 @@ static struct proc_dir_entry *proc_esw_cnt, *proc_mac_cnt, *proc_xfi_cnt,
+ 
+ int debug_proc_init(struct mtk_eth *eth)
+ {
+-	g_eth = eth;
+-
+ 	if (!proc_reg_dir)
+ 		proc_reg_dir = proc_mkdir(PROCREG_DIR, NULL);
+ 
+@@ -2488,7 +2701,7 @@ int debug_proc_init(struct mtk_eth *eth)
+ 	if (!proc_esw_cnt)
+ 		pr_notice("!! FAIL to create %s PROC !!\n", PROCREG_ESW_CNT);
+ 
+-	if (mtk_is_netsys_v3_or_greater(g_eth)) {
++	if (mtk_is_netsys_v3_or_greater(eth)) {
+ 		proc_mac_cnt =
+ 		    proc_create(PROCREG_MAC_CNT, 0,
+ 				proc_reg_dir, &mac_count_fops);
+@@ -2509,7 +2722,7 @@ int debug_proc_init(struct mtk_eth *eth)
+ 	if (!proc_dbg_regs)
+ 		pr_notice("!! FAIL to create %s PROC !!\n", PROCREG_DBG_REGS);
+ 
+-	if (g_eth->hwlro) {
++	if (eth->hwlro) {
+ 		proc_hw_lro_stats =
+ 			proc_create(PROCREG_HW_LRO_STATS, 0, proc_reg_dir,
+ 				    &hw_lro_stats_fops);
+@@ -2531,38 +2744,17 @@ int debug_proc_init(struct mtk_eth *eth)
+ 
+ void debug_proc_exit(void)
+ {
+-	if (proc_tx_ring)
+-		remove_proc_entry(PROCREG_TXRING, proc_reg_dir);
+-
+-	if (proc_hwtx_ring)
+-		remove_proc_entry(PROCREG_HWTXRING, proc_reg_dir);
+-
+-	if (proc_rx_ring)
+-		remove_proc_entry(PROCREG_RXRING, proc_reg_dir);
+-
+-	if (proc_esw_cnt)
+-		remove_proc_entry(PROCREG_ESW_CNT, proc_reg_dir);
+-
+-	if (proc_mac_cnt)
+-		remove_proc_entry(PROCREG_MAC_CNT, proc_reg_dir);
+-
+-	if (proc_xfi_cnt)
+-		remove_proc_entry(PROCREG_XFI_CNT, proc_reg_dir);
+-
+-	if (proc_reg_dir)
+-		remove_proc_entry(PROCREG_DIR, 0);
+-
+-	if (proc_dbg_regs)
+-		remove_proc_entry(PROCREG_DBG_REGS, proc_reg_dir);
+-
+-	if (g_eth->hwlro) {
+-		if (proc_hw_lro_stats)
+-			remove_proc_entry(PROCREG_HW_LRO_STATS, proc_reg_dir);
+-
+-		if (proc_hw_lro_auto_tlb)
+-			remove_proc_entry(PROCREG_HW_LRO_AUTO_TLB, proc_reg_dir);
+-	}
+-
+-	if (proc_reset_event)
+-		remove_proc_entry(PROCREG_RESET_EVENT, proc_reg_dir);
++	/* proc_remove() recursively unlinks and drains every child reader. */
++	proc_remove(proc_reg_dir);
++	proc_reg_dir = NULL;
++	proc_tx_ring = NULL;
++	proc_hwtx_ring = NULL;
++	proc_rx_ring = NULL;
++	proc_esw_cnt = NULL;
++	proc_mac_cnt = NULL;
++	proc_xfi_cnt = NULL;
++	proc_dbg_regs = NULL;
++	proc_hw_lro_stats = NULL;
++	proc_hw_lro_auto_tlb = NULL;
++	proc_reset_event = NULL;
+ }
+diff --git a/drivers/net/ethernet/mediatek/mtk_eth_dbg.h b/drivers/net/ethernet/mediatek/mtk_eth_dbg.h
+--- a/drivers/net/ethernet/mediatek/mtk_eth_dbg.h
++++ b/drivers/net/ethernet/mediatek/mtk_eth_dbg.h
+@@ -415,6 +415,7 @@ extern int _mtk_mdio_read_c22(struct mtk_eth *eth, u32 phy_addr, u32 phy_reg);
+ extern int _mtk_mdio_read_c45(struct mtk_eth *eth, u32 phy_addr,
+ 			      u32 devad, u32 phy_reg);
+ 
++extern struct mtk_eth *g_eth;
+ int debug_proc_init(struct mtk_eth *eth);
+ void debug_proc_exit(void);
+ 
+diff --git a/drivers/net/ethernet/mediatek/mtk_eth_reset.c b/drivers/net/ethernet/mediatek/mtk_eth_reset.c
+--- a/drivers/net/ethernet/mediatek/mtk_eth_reset.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_reset.c
+@@ -5,80 +5,164 @@
+  */
+ 
+ #include <linux/regmap.h>
++#include <linux/rcupdate.h>
+ #include "mtk_eth_soc.h"
+ #include "mtk_eth_reset.h"
+ 
+ extern struct mtk_eth *g_eth;
+ 
++static DEFINE_SPINLOCK(mtk_ser_lock);
+ static int mtk_rest_cnt;
++static int mtk_ack_cnt;
++static int mtk_tops_num;
+ int mtk_wifi_num;
+-u32 mtk_reset_flag = MTK_FE_START_RESET;
+ bool mtk_stop_fail;
+ 
+ DECLARE_COMPLETION(wait_ack_done);
+ DECLARE_COMPLETION(wait_ser_done);
+ DECLARE_COMPLETION(wait_tops_done);
+ 
++int mtk_eth_ser_prepare_wait(bool clear_stop_fail)
++{
++	unsigned long flags;
++	int wifi_num;
++
++	spin_lock_irqsave(&mtk_ser_lock, flags);
++	if (mtk_wifi_num < 0)
++		mtk_wifi_num = 0;
++	wifi_num = mtk_wifi_num;
++	mtk_rest_cnt = wifi_num;
++	mtk_ack_cnt = wifi_num;
++	if (clear_stop_fail)
++		mtk_stop_fail = false;
++	reinit_completion(&wait_ser_done);
++	reinit_completion(&wait_ack_done);
++	spin_unlock_irqrestore(&mtk_ser_lock, flags);
++
++	return wifi_num;
++}
++
++bool mtk_eth_ser_take_stop_fail(void)
++{
++	unsigned long flags;
++	bool stop_fail;
++
++	spin_lock_irqsave(&mtk_ser_lock, flags);
++	stop_fail = mtk_stop_fail;
++	mtk_stop_fail = false;
++	spin_unlock_irqrestore(&mtk_ser_lock, flags);
++
++	return stop_fail;
++}
++
++bool mtk_eth_tops_active(void)
++{
++	unsigned long flags;
++	bool active;
++
++	spin_lock_irqsave(&mtk_ser_lock, flags);
++	active = mtk_tops_num > 0;
++	spin_unlock_irqrestore(&mtk_ser_lock, flags);
++
++	return active;
++}
++
+ bool (*mtk_check_wifi_busy)(u32 wdma_idx) = NULL;
+ EXPORT_SYMBOL(mtk_check_wifi_busy);
+ 
+ void mtk_set_pse_drop(u32 config)
+ {
+-	struct mtk_eth *eth = g_eth;
++	struct mtk_eth *eth;
++	unsigned long flags;
+ 
+-	if (!eth || mtk_is_netsys_v1(eth))
+-		return;
+-
+-	mtk_w32(eth, config, PSE_PPE_DROP(0));
+-	if (MTK_HAS_CAPS(eth->soc->caps, MTK_RSTCTRL_PPE1))
+-		mtk_w32(eth, config, PSE_PPE_DROP(1));
+-	if (MTK_HAS_CAPS(eth->soc->caps, MTK_RSTCTRL_PPE2))
+-		mtk_w32(eth, config, PSE_PPE_DROP(2));
++	rcu_read_lock();
++	eth = rcu_dereference(g_eth);
++	if (eth && !mtk_is_netsys_v1(eth)) {
++		spin_lock_irqsave(&eth->ppe_cfg_lock, flags);
++		mtk_ppe_set_drop_locked(eth, 0, config);
++		mtk_ppe_set_drop_locked(eth, 1, config);
++		mtk_ppe_set_drop_locked(eth, 2, config);
++		spin_unlock_irqrestore(&eth->ppe_cfg_lock, flags);
++	}
++	rcu_read_unlock();
+ }
+ EXPORT_SYMBOL(mtk_set_pse_drop);
+ 
+ int mtk_eth_netdevice_event(struct notifier_block *n, unsigned long event, void *ptr)
+ {
+ 	struct mtk_eth *eth = container_of(n, struct mtk_eth, reset.netdevice_notifier);
++	unsigned long flags;
+ 
+ 	switch (event) {
+ 	case MTK_TOPS_DUMP_DONE:
+ 		complete(&wait_tops_done);
+ 		break;
++	case MTK_TOPS_ONLINE:
++		spin_lock_irqsave(&mtk_ser_lock, flags);
++		mtk_tops_num++;
++		spin_unlock_irqrestore(&mtk_ser_lock, flags);
++		break;
++	case MTK_TOPS_OFFLINE:
++		spin_lock_irqsave(&mtk_ser_lock, flags);
++		if (mtk_tops_num > 0)
++			mtk_tops_num--;
++		if (mtk_tops_num == 0)
++			complete(&wait_tops_done);
++		spin_unlock_irqrestore(&mtk_ser_lock, flags);
++		break;
+ 	case MTK_WIFI_RESET_DONE:
+ 	case MTK_FE_STOP_TRAFFIC_DONE:
+ 		pr_info("%s rcv done event:%lx\n", __func__, event);
+-		mtk_rest_cnt--;
+-		if (!mtk_rest_cnt) {
++		spin_lock_irqsave(&mtk_ser_lock, flags);
++		if (mtk_rest_cnt > 0 && --mtk_rest_cnt == 0) {
+ 			complete(&wait_ser_done);
+ 			mtk_rest_cnt = mtk_wifi_num;
+ 		}
++		spin_unlock_irqrestore(&mtk_ser_lock, flags);
+ 		break;
+ 	case MTK_WIFI_CHIP_ONLINE:
++		spin_lock_irqsave(&mtk_ser_lock, flags);
+ 		mtk_wifi_num++;
+-		mtk_rest_cnt = mtk_wifi_num;
++		if (mtk_rest_cnt <= 0)
++			mtk_rest_cnt = mtk_wifi_num;
++		if (mtk_ack_cnt <= 0)
++			mtk_ack_cnt = mtk_wifi_num;
++		spin_unlock_irqrestore(&mtk_ser_lock, flags);
+ 		break;
+ 	case MTK_WIFI_CHIP_OFFLINE:
+-		mtk_wifi_num--;
+-		mtk_rest_cnt = mtk_wifi_num;
++		spin_lock_irqsave(&mtk_ser_lock, flags);
++		if (mtk_wifi_num > 0)
++			mtk_wifi_num--;
++		if (mtk_rest_cnt > mtk_wifi_num)
++			mtk_rest_cnt = mtk_wifi_num;
++		if (mtk_ack_cnt > mtk_wifi_num)
++			mtk_ack_cnt = mtk_wifi_num;
++		if (mtk_wifi_num == 0) {
++			complete(&wait_ser_done);
++			complete(&wait_ack_done);
++		}
++		spin_unlock_irqrestore(&mtk_ser_lock, flags);
+ 		break;
+ 	case MTK_FE_STOP_TRAFFIC_DONE_FAIL:
+-		mtk_stop_fail = true;
+-		mtk_reset_flag = MTK_FE_START_RESET;
+ 		pr_info("%s rcv done event:%lx\n", __func__, event);
++		spin_lock_irqsave(&mtk_ser_lock, flags);
++		mtk_stop_fail = true;
++		mtk_rest_cnt = 0;
+ 		complete(&wait_ser_done);
+-		mtk_rest_cnt = mtk_wifi_num;
++		spin_unlock_irqrestore(&mtk_ser_lock, flags);
+ 		break;
+ 	case MTK_FE_START_RESET_INIT:
+ 		pr_info("%s rcv fe start reset init event:%lx\n", __func__, event);
+-		if (!test_bit(MTK_RESETTING, &eth->state)) {
+-			mtk_reset_flag = MTK_FE_START_RESET;
+-			schedule_work(&eth->pending_work);
+-		}
++		mtk_eth_queue_reset(eth, MTK_FE_START_RESET);
+ 		break;
+ 	case MTK_WIFI_L1SER_DONE:
+ 		pr_info("%s rcv wifi done ack :%lx\n", __func__, event);
+-		complete(&wait_ack_done);
++		spin_lock_irqsave(&mtk_ser_lock, flags);
++		if (mtk_ack_cnt > 0 && --mtk_ack_cnt == 0) {
++			complete(&wait_ack_done);
++			mtk_ack_cnt = mtk_wifi_num;
++		}
++		spin_unlock_irqrestore(&mtk_ser_lock, flags);
+ 		break;
+ 	default:
+ 		break;
+@@ -89,10 +173,23 @@ int mtk_eth_netdevice_event(struct notifier_block *n, unsigned long event, void
+ 
+ int mtk_eth_netdevice_event_init(struct mtk_eth *eth)
+ {
+-	g_eth = eth;
++	int err;
++
++	mtk_stop_fail = false;
++	init_completion(&wait_ser_done);
++	init_completion(&wait_ack_done);
++	init_completion(&wait_tops_done);
+ 
+ 	eth->reset.netdevice_notifier.notifier_call = mtk_eth_netdevice_event;
+-	register_netdevice_notifier(&eth->reset.netdevice_notifier);
++	err = register_netdevice_notifier(&eth->reset.netdevice_notifier);
++	if (err)
++		return err;
++
++	err = mtk_eth_provider_online(eth);
++	if (err) {
++		unregister_netdevice_notifier(&eth->reset.netdevice_notifier);
++		return err;
++	}
+ 
+ 	return 0;
+ }
+diff --git a/drivers/net/ethernet/mediatek/mtk_eth_reset.h b/drivers/net/ethernet/mediatek/mtk_eth_reset.h
+--- a/drivers/net/ethernet/mediatek/mtk_eth_reset.h
++++ b/drivers/net/ethernet/mediatek/mtk_eth_reset.h
+@@ -7,6 +7,12 @@
+ #ifndef MTK_ETH_RESET_H
+ #define MTK_ETH_RESET_H
+ 
++#include <linux/bits.h>
++#include <linux/jiffies.h>
++#include <linux/types.h>
++
++struct device;
++
+ /* Frame Engine Reset FSM */
+ #define MTK_FE_START_RESET		(0x2000)
+ #define MTK_FE_RESET_DONE		(0x2001)
+@@ -20,15 +26,97 @@
+ #define MTK_FE_START_RESET_INIT		(0x2009)
+ #define MTK_WIFI_L1SER_DONE		(0x200a)
+ #define MTK_TOPS_DUMP_DONE		(0x3001)
++#define MTK_TOPS_ONLINE			(0x3002)
++#define MTK_TOPS_OFFLINE		(0x3003)
+ #define MTK_FE_RESET_NAT_DONE		(0x4001)
++#define MTK_SER_WAIT_TIMEOUT		msecs_to_jiffies(5000)
+ 
+ extern struct completion wait_ser_done;
+ extern struct completion wait_ack_done;
+ extern struct completion wait_tops_done;
+ extern int mtk_wifi_num;
+-extern u32 mtk_reset_flag;
+ extern bool mtk_stop_fail;
+ 
+ void mtk_set_pse_drop(u32 config);
+ int mtk_eth_netdevice_event_init(struct mtk_eth *eth);
++bool mtk_eth_queue_reset(struct mtk_eth *eth, u32 event);
++int mtk_eth_ser_prepare_wait(bool clear_stop_fail);
++bool mtk_eth_ser_take_stop_fail(void);
++bool mtk_eth_tops_active(void);
++
++#define MTK_PPE_OWNER_MAX 3
++
++enum mtk_ppe_owner_state {
++	MTK_PPE_EMPTY = 0,
++	MTK_PPE_ACTIVE,
++	MTK_PPE_QUIESCED,
++	MTK_PPE_FAULTED,
++};
++
++struct mtk_ppe_dma_hold {
++	struct device *dma_dev;
++	void *foe_cpu;
++	dma_addr_t foe_dma;
++	size_t foe_bytes;
++	void *mib_cpu;
++	dma_addr_t mib_dma;
++	size_t mib_bytes;
++};
++
++struct mtk_eth;
++struct mtk_ppe_registry;
++
++struct mtk_eth_hnat_tx {
++	struct mtk_eth *eth;
++	struct mtk_ppe_registry *provider;
++	bool locked;
++	bool owns_rtnl;
++};
++
++int mtk_eth_provider_online(struct mtk_eth *eth);
++void mtk_eth_provider_offline(struct mtk_eth *eth);
++int mtk_eth_hnat_get_supplier(struct device **out);
++
++int mtk_eth_hnat_begin(struct mtk_eth_hnat_tx *tx);
++/* Nonblocking RTNL/provider transaction; success pairs with end(). */
++int mtk_eth_hnat_try_begin(struct mtk_eth_hnat_tx *tx);
++int mtk_eth_hnat_begin_teardown(struct mtk_eth_hnat_tx *tx);
++int mtk_eth_hnat_begin_reset(struct mtk_eth_hnat_tx *tx);
++void mtk_eth_hnat_end(struct mtk_eth_hnat_tx *tx);
++
++int mtk_eth_claim_ppes_locked(struct mtk_eth_hnat_tx *tx, u32 mask);
++int mtk_eth_register_ppes_locked(struct mtk_eth_hnat_tx *tx, u32 mask,
++				 const struct mtk_ppe_dma_hold desc[MTK_PPE_OWNER_MAX]);
++void mtk_eth_abort_claim_locked(struct mtk_eth_hnat_tx *tx, u32 mask);
++int mtk_eth_can_warm_init_ppes_locked(struct mtk_eth_hnat_tx *tx, u32 mask);
++
++int mtk_eth_mark_ppe_quiesced_locked(struct mtk_eth_hnat_tx *tx, u32 id);
++int mtk_eth_free_ppe_dma_locked(struct mtk_eth_hnat_tx *tx, u32 id);
++void mtk_eth_fault_ppe_locked(struct mtk_ppe_registry *r, u32 id);
++void mtk_eth_fault_ppe(struct mtk_ppe_registry *r, u32 id);
++void mtk_eth_detach_ppe_consumer_locked(struct mtk_ppe_registry *r, u32 id);
++void mtk_eth_detach_ppe_consumer(struct mtk_ppe_registry *r, u32 id);
++u64 mtk_hnat_get_ser_epoch(void);
++
++int mtk_eth_quiesce_ppe_locked(struct mtk_eth_hnat_tx *tx, u32 ppe_id);
++int mtk_eth_resume_ppe_locked(struct mtk_eth_hnat_tx *tx, u32 ppe_mask);
++int mtk_eth_quiesce_ppe_sync(u32 ppe_id);
++int mtk_eth_resume_ppe_sync(u32 ppe_id);
++void mtk_eth_set_pse_port_link_down(u32 port, bool link_down);
++
++struct net_device;
++struct sk_buff;
++
++bool mtk_eth_is_gmac_dev(const struct net_device *dev);
++int mtk_eth_get_gmac_ppe_idx(int gmac_id);
++
++typedef bool (*mtk_eth_hnat_hqos_ext_rxd_fn)(u32 rxd5);
++typedef bool (*mtk_eth_hnat_hqos_ext_skb_fn)(struct sk_buff *skb);
++typedef bool (*mtk_eth_hnat_rx_fastpath_fn)(struct sk_buff *skb);
++
++void mtk_eth_hnat_register_hqos_ext_rx(mtk_eth_hnat_hqos_ext_rxd_fn rxd_fn,
++				       mtk_eth_hnat_hqos_ext_skb_fn skb_fn);
++void mtk_eth_hnat_unregister_hqos_ext_rx(void);
++void mtk_eth_hnat_register_rx_fastpath(mtk_eth_hnat_rx_fastpath_fn fn);
++void mtk_eth_hnat_unregister_rx_fastpath(void);
+ #endif		/* MTK_ETH_RESET_H */
