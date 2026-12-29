@@ -1,0 +1,384 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 16:00:00 +0800
+Subject: [PATCH] net: dsa: harden mt7530 and tag_mtk netlink and FDB/VLAN state
+
+Consolidate MT7530 netlink/FDB/VLAN command error handling, CPU port VLAN
+reset fixes, and MediaTek DSA tag hardening.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+diff --git a/drivers/net/dsa/mt7530-mdio.c b/drivers/net/dsa/mt7530-mdio.c
+--- a/drivers/net/dsa/mt7530-mdio.c
++++ b/drivers/net/dsa/mt7530-mdio.c
+@@ -250,8 +250,8 @@ mt7530_remove(struct mdio_device *mdiodev)
+ 				ret);
+ 	}
+ 
+-	mt7530_remove_common(priv);
+ 	mt7530_nl_exit();
++	mt7530_remove_common(priv);
+ 
+ 	for (i = 0; i < 2; ++i)
+ 		mtk_pcs_lynxi_destroy(priv->ports[5 + i].sgmii_pcs);
+diff --git a/drivers/net/dsa/mt7530-mmio.c b/drivers/net/dsa/mt7530-mmio.c
+--- a/drivers/net/dsa/mt7530-mmio.c
++++ b/drivers/net/dsa/mt7530-mmio.c
+@@ -81,10 +81,10 @@ static void mt7988_remove(struct platform_device *pdev)
+ {
+ 	struct mt7530_priv *priv = platform_get_drvdata(pdev);
+ 
++	mt7530_nl_exit();
++
+ 	if (priv)
+ 		mt7530_remove_common(priv);
+-
+-	mt7530_nl_exit();
+ }
+ 
+ static void mt7988_shutdown(struct platform_device *pdev)
+diff --git a/drivers/net/dsa/mt7530.c b/drivers/net/dsa/mt7530.c
+--- a/drivers/net/dsa/mt7530.c
++++ b/drivers/net/dsa/mt7530.c
+@@ -268,15 +268,25 @@ mt7530_fdb_cmd(struct mt7530_priv *priv, enum mt7530_fdb_cmd cmd, u32 *rsp)
+ {
+ 	u32 val;
+ 	int ret;
+-	struct mt7530_dummy_poll p;
+ 
+ 	/* Set the command operating upon the MAC address entries */
+ 	val = ATC_BUSY | ATC_MAT(0) | cmd;
+-	mt7530_write(priv, MT7530_ATC, val);
+ 
+-	INIT_MT7530_DUMMY_POLL(&p, priv, MT7530_ATC);
+-	ret = readx_poll_timeout(_mt7530_read, &p, val,
+-				 !(val & ATC_BUSY), 20, 20000);
++	mt7530_mutex_lock(priv);
++
++	ret = mt7530_mii_write(priv, MT7530_ATC, val);
++	if (ret) {
++		mt7530_mutex_unlock(priv);
++		return ret;
++	}
++
++	ret = regmap_read_poll_timeout(priv->regmap, MT7530_ATC, val,
++				       !(val & ATC_BUSY), 20, 20000);
++	if (!ret)
++		ret = regmap_read(priv->regmap, MT7530_ATC, &val);
++
++	mt7530_mutex_unlock(priv);
++
+ 	if (ret < 0) {
+ 		dev_err(priv->dev, "reset timeout\n");
+ 		return ret;
+@@ -285,7 +295,6 @@ mt7530_fdb_cmd(struct mt7530_priv *priv, enum mt7530_fdb_cmd cmd, u32 *rsp)
+ 	/* Additional sanity for read command if the specified
+ 	 * entry is invalid
+ 	 */
+-	val = mt7530_read(priv, MT7530_ATC);
+ 	if ((cmd == MT7530_FDB_READ) && (val & ATC_INVALID))
+ 		return -EINVAL;
+ 
+@@ -812,13 +821,15 @@ mt7530_set_ageing_time(struct dsa_switch *ds, unsigned int msecs)
+ 	struct mt7530_priv *priv = ds->priv;
+ 	unsigned int secs = msecs / 1000;
+ 	unsigned int age_count;
+-	const unsigned int age_unit = 1;
++	const unsigned int age_unit = secs < 4 ? 0 : 1;
+ 
+-	/* Applied timer is (AGE_CNT + 1) * (AGE_UNIT + 1) seconds, and force AGE_UNIT to 1 sec */
+-	if (secs < 1 || secs > (AGE_CNT_MAX + 1) * 2)
++	/* AGE_CNT=0 disables ageing. Use the one-second unit below four
++	 * seconds; retain MediaTek's two-second unit for longer periods.
++	 */
++	if (secs < 2 || secs > (AGE_CNT_MAX + 1) * 2)
+ 		return -ERANGE;
+ 
+-	age_count = (secs / 2) - 1;
++	age_count = secs / (age_unit + 1) - 1;
+ 
+ 	mt7530_write(priv, MT7530_AAC, AGE_CNT(age_count) | AGE_UNIT(age_unit));
+ 
+@@ -1390,6 +1401,58 @@ mt7530_port_bridge_join(struct dsa_switch *ds, int port,
+ 	return 0;
+ }
+ 
++static int
++mt7530_vlan_cmd(struct mt7530_priv *priv, enum mt7530_vlan_cmd cmd, u16 vid)
++{
++	u32 val;
++	int ret;
++
++	val = VTCR_BUSY | VTCR_FUNC(cmd) | vid;
++
++	mt7530_mutex_lock(priv);
++
++	ret = mt7530_mii_write(priv, MT7530_VTCR, val);
++	if (ret) {
++		mt7530_mutex_unlock(priv);
++		return ret;
++	}
++
++	ret = regmap_read_poll_timeout(priv->regmap, MT7530_VTCR, val,
++				       !(val & VTCR_BUSY), 20, 20000);
++	if (!ret)
++		ret = regmap_read(priv->regmap, MT7530_VTCR, &val);
++
++	mt7530_mutex_unlock(priv);
++
++	if (ret < 0) {
++		dev_err(priv->dev, "poll timeout\n");
++		return ret;
++	}
++
++	if (val & VTCR_INVALID) {
++		dev_err(priv->dev, "read VTCR invalid\n");
++		return -EINVAL;
++	}
++
++	return 0;
++}
++
++static int
++mt7530_setup_vlan0(struct mt7530_priv *priv)
++{
++	u32 val;
++
++	/* Validate the entry with independent learning, keep the original
++	 * ingress tag attribute.
++	 */
++	val = IVL_MAC | EG_CON | PORT_MEM(MT7530_ALL_MEMBERS) | FID(FID_BRIDGED) |
++	      VLAN_VALID;
++	mt7530_write(priv, MT7530_VAWD1, val);
++	mt7530_write(priv, MT7530_VAWD2, 0);
++
++	return mt7530_vlan_cmd(priv, MT7530_VTCR_WR_VID, 0);
++}
++
+ static void
+ mt7530_port_set_vlan_unaware(struct dsa_switch *ds, int port)
+ {
+@@ -1415,6 +1478,8 @@ mt7530_port_set_vlan_unaware(struct dsa_switch *ds, int port)
+ 		   G0_PORT_VID_DEF);
+ 
+ 	for (i = 0; i < priv->ds->num_ports; i++) {
++		if (i == port)
++			continue;
+ 		if (dsa_is_user_port(ds, i) &&
+ 		    dsa_port_is_vlan_filtering(dsa_to_port(ds, i))) {
+ 			all_user_ports_removed = false;
+@@ -1426,13 +1491,9 @@ mt7530_port_set_vlan_unaware(struct dsa_switch *ds, int port)
+ 	 * the CPU port get out of VLAN filtering mode.
+ 	 */
+ 	if (all_user_ports_removed) {
+-		struct dsa_port *dp = dsa_to_port(ds, port);
+-		struct dsa_port *cpu_dp = dp->cpu_dp;
+-
+-		mt7530_write(priv, MT7530_PCR_P(cpu_dp->index),
+-			     PCR_MATRIX(dsa_user_ports(priv->ds)));
+-		mt7530_write(priv, MT7530_PVC_P(cpu_dp->index), PORT_SPEC_TAG
+-			     | PVC_EG_TAG(MT7530_VLAN_EG_CONSISTENT));
++		mutex_lock(&priv->reg_mutex);
++		mt7530_setup_vlan0(priv);
++		mutex_unlock(&priv->reg_mutex);
+ 	}
+ }
+ 
+@@ -1625,32 +1686,6 @@ mt7530_port_mdb_del(struct dsa_switch *ds, int port,
+ 	return ret;
+ }
+ 
+-static int
+-mt7530_vlan_cmd(struct mt7530_priv *priv, enum mt7530_vlan_cmd cmd, u16 vid)
+-{
+-	struct mt7530_dummy_poll p;
+-	u32 val;
+-	int ret;
+-
+-	val = VTCR_BUSY | VTCR_FUNC(cmd) | vid;
+-	mt7530_write(priv, MT7530_VTCR, val);
+-
+-	INIT_MT7530_DUMMY_POLL(&p, priv, MT7530_VTCR);
+-	ret = readx_poll_timeout(_mt7530_read, &p, val,
+-				 !(val & VTCR_BUSY), 20, 20000);
+-	if (ret < 0) {
+-		dev_err(priv->dev, "poll timeout\n");
+-		return ret;
+-	}
+-
+-	val = mt7530_read(priv, MT7530_VTCR);
+-	if (val & VTCR_INVALID) {
+-		dev_err(priv->dev, "read VTCR invalid\n");
+-		return -EINVAL;
+-	}
+-
+-	return 0;
+-}
+ 
+ static int
+ mt7530_port_vlan_filtering(struct dsa_switch *ds, int port, bool vlan_filtering,
+@@ -1756,20 +1791,6 @@ mt7530_hw_vlan_update(struct mt7530_priv *priv, u16 vid,
+ 	mt7530_vlan_cmd(priv, MT7530_VTCR_WR_VID, vid);
+ }
+ 
+-static int
+-mt7530_setup_vlan0(struct mt7530_priv *priv)
+-{
+-	u32 val;
+-
+-	/* Validate the entry with independent learning, keep the original
+-	 * ingress tag attribute.
+-	 */
+-	val = IVL_MAC | EG_CON | PORT_MEM(MT7530_ALL_MEMBERS) | FID(FID_BRIDGED) |
+-	      VLAN_VALID;
+-	mt7530_write(priv, MT7530_VAWD1, val);
+-
+-	return mt7530_vlan_cmd(priv, MT7530_VTCR_WR_VID, 0);
+-}
+ 
+ static int
+ mt7530_port_vlan_add(struct dsa_switch *ds, int port,
+@@ -1783,9 +1804,18 @@ mt7530_port_vlan_add(struct dsa_switch *ds, int port,
+ 
+ 	mutex_lock(&priv->reg_mutex);
+ 
++	/* VID 0 is managed exclusively by mt7530_setup_vlan0() for
++	 * VLAN-unaware bridge operation. Don't let the bridge overwrite
++	 * its EG_CON flag with VTAG_EN and corrupt PORT_MEM.
++	 */
++	if (vlan->vid == 0)
++		goto skip_vlan_table;
++
+ 	mt7530_hw_vlan_entry_init(&new_entry, port, untagged);
+ 	mt7530_hw_vlan_update(priv, vlan->vid, &new_entry, mt7530_hw_vlan_add);
+ 
++skip_vlan_table:
++
+ 	if (pvid) {
+ 		priv->ports[port].pvid = vlan->vid;
+ 
+@@ -1825,10 +1855,16 @@ mt7530_port_vlan_del(struct dsa_switch *ds, int port,
+ 
+ 	mutex_lock(&priv->reg_mutex);
+ 
++	/* VID 0 is managed exclusively by mt7530_setup_vlan0(). */
++	if (vlan->vid == 0)
++		goto skip_vlan_table;
++
+ 	mt7530_hw_vlan_entry_init(&target_entry, port, 0);
+ 	mt7530_hw_vlan_update(priv, vlan->vid, &target_entry,
+ 			      mt7530_hw_vlan_del);
+ 
++skip_vlan_table:
++
+ 	/* PVID is being restored to the default whenever the PVID port
+ 	 * is being removed from the VLAN.
+ 	 */
+@@ -2328,7 +2364,7 @@ mt7530_setup(struct dsa_switch *ds)
+ 	ds->assisted_learning_on_cpu_port = true;
+ 	ds->mtu_enforcement_ingress = true;
+ 	ds->ageing_time_min = 2 * 1000;
+-	ds->ageing_time_max = (AGE_CNT_MAX + 1) * (AGE_UNIT_MAX + 1) * 1000;
++	ds->ageing_time_max = (AGE_CNT_MAX + 1) * 2 * 1000;
+ 
+ 	if (priv->id == ID_MT7530) {
+ 		regulator_set_voltage(priv->core_pwr, 1000000, 1000000);
+@@ -2521,7 +2557,7 @@ mt7531_setup_common(struct dsa_switch *ds)
+ 	ds->assisted_learning_on_cpu_port = true;
+ 	ds->mtu_enforcement_ingress = true;
+ 	ds->ageing_time_min = 2 * 1000;
+-	ds->ageing_time_max = (AGE_CNT_MAX + 1) * (AGE_UNIT_MAX + 1) * 1000;
++	ds->ageing_time_max = (AGE_CNT_MAX + 1) * 2 * 1000;
+ 
+ 	mt753x_trap_frames(priv);
+ 
+diff --git a/drivers/net/dsa/mt7530_nl.c b/drivers/net/dsa/mt7530_nl.c
+--- a/drivers/net/dsa/mt7530_nl.c
++++ b/drivers/net/dsa/mt7530_nl.c
+@@ -28,12 +28,12 @@ struct mt7530_priv *sw_priv;
+ 
+ static DEFINE_MUTEX(mt7530_devs_lock);
+ 
+-void mt7530_put(void)
++static void mt7530_put(void)
+ {
+ 	mutex_unlock(&mt7530_devs_lock);
+ }
+ 
+-void mt7530_lock(void)
++static void mt7530_lock(void)
+ {
+ 	mutex_lock(&mt7530_devs_lock);
+ }
+@@ -149,8 +149,10 @@ static int mt7530_nl_reply_read(struct genl_info *info)
+ 	devad = mt7530_nl_get_s32(info, MT7530_ATTR_TYPE_DEVAD, -1);
+ 	reg = mt7530_nl_get_s32(info, MT7530_ATTR_TYPE_REG, -1);
+ 
+-	if (reg < 0)
++	if (reg < 0) {
++		ret = -EINVAL;
+ 		goto err;
++	}
+ 
+ 	ret = mt7530_nl_prepare_reply(info, MT7530_CMD_READ, &rep_skb);
+ 	if (ret < 0)
+@@ -192,11 +194,10 @@ static int mt7530_nl_reply_write(struct genl_info *info)
+ 	devad = mt7530_nl_get_s32(info, MT7530_ATTR_TYPE_DEVAD, -1);
+ 	reg = mt7530_nl_get_s32(info, MT7530_ATTR_TYPE_REG, -1);
+ 
+-	if (mt7530_nl_get_u32(info, MT7530_ATTR_TYPE_VAL, &value))
+-		goto err;
+-
+-	if (reg < 0)
++	if (mt7530_nl_get_u32(info, MT7530_ATTR_TYPE_VAL, &value) || reg < 0) {
++		ret = -EINVAL;
+ 		goto err;
++	}
+ 
+ 	ret = mt7530_nl_prepare_reply(info, MT7530_CMD_WRITE, &rep_skb);
+ 	if (ret < 0)
+@@ -282,8 +283,12 @@ static int mt7530_nl_response(struct sk_buff *skb, struct genl_info *info)
+ 		return -EINVAL;
+ 	}
+ 
++	mt7530_lock();
++	if (!sw_priv) {
++		mt7530_put();
++		return -ENODEV;
++	}
+ 	ret = cmditem->process(info);
+-
+ 	mt7530_put();
+ 
+ 	return ret;
+@@ -298,14 +303,17 @@ int mt7530_nl_init(struct mt7530_priv **priv)
+ 	sw_priv = *priv;
+ 	ret = genl_register_family(&mt7530_nl_family);
+ 	if (ret) {
++		sw_priv = NULL;
+ 		return ret;
+ 	}
+ 
+ 	return 0;
+ }
+ 
+-void mt7530_nl_exit()
++void mt7530_nl_exit(void)
+ {
++	mt7530_lock();
+ 	sw_priv = NULL;
++	mt7530_put();
+ 	genl_unregister_family(&mt7530_nl_family);
+ }
+diff --git a/net/dsa/tag_mtk.c b/net/dsa/tag_mtk.c
+--- a/net/dsa/tag_mtk.c
++++ b/net/dsa/tag_mtk.c
+@@ -34,7 +34,8 @@ static struct sk_buff *mtk_tag_xmit(struct sk_buff *skb,
+ 	 * corrupted. With tags enabled, we need to make sure that packets are
+ 	 * at least 68 bytes (including FCS and tag).
+ 	 */
+-	eth_skb_pad(skb);
++	if (__skb_put_padto(skb, ETH_ZLEN, false))
++		return NULL;
+ 
+ 	/* Build the special tag after the MAC Source Address. If VLAN header
+ 	 * is present, it's required that VLAN header and special tag is

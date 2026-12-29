@@ -1,0 +1,995 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 16:00:00 +0800
+Subject: [PATCH] block/mtd/spi: harden fitblk bounds and SPI calibration paths
+
+Consolidate fitblk FIT image bounds checks, SPI calibration return checks
+and tick-delay placement, and SPI-NAND/SPI-NOR core bounds fixes.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+diff --git a/drivers/block/fitblk.c b/drivers/block/fitblk.c
+--- a/drivers/block/fitblk.c
++++ b/drivers/block/fitblk.c
+@@ -119,7 +119,7 @@ static int fitblk_open(struct gendisk *disk, fmode_t mode)
+ {
+ 	struct fitblk *fitblk = disk->private_data;
+ 
+-	if (fitblk->dead)
++	if (READ_ONCE(fitblk->dead))
+ 		return -ENOENT;
+ 
+ 	return 0;
+@@ -135,8 +135,16 @@ static void fitblk_submit_bio(struct bio *orig_bio)
+ 	struct bio *bio = orig_bio;
+ 	struct fitblk *fitblk = bio->bi_bdev->bd_disk->private_data;
+ 
+-	if (fitblk->dead)
++	if (READ_ONCE(fitblk->dead)) {
++		while (bio) {
++			struct bio *next = bio->bi_next;
++
++			bio->bi_next = NULL;
++			bio_io_error(bio);
++			bio = next;
++		}
+ 		return;
++	}
+ 
+ 	/* mangle bio and re-submit */
+ 	while (bio) {
+@@ -149,13 +157,19 @@ static void fitblk_submit_bio(struct bio *orig_bio)
+ 
+ static void fitblk_remove(struct fitblk *fitblk)
+ {
++	bool do_remove = false;
++
+ 	blk_mark_disk_dead(fitblk->disk);
+ 	mutex_lock(&devices_mutex);
+-	fitblk->dead = true;
+-	list_del(&fitblk->list);
++	if (!fitblk->dead) {
++		WRITE_ONCE(fitblk->dead, true);
++		list_del_init(&fitblk->list);
++		do_remove = true;
++	}
+ 	mutex_unlock(&devices_mutex);
+ 
+-	schedule_work(&fitblk->remove_work);
++	if (do_remove)
++		schedule_work(&fitblk->remove_work);
+ }
+ 
+ static int fitblk_ioctl(struct block_device *bdev, fmode_t mode,
+@@ -166,7 +180,7 @@ static int fitblk_ioctl(struct block_device *bdev, fmode_t mode,
+ 	if (!capable(CAP_SYS_ADMIN))
+ 		return -EACCES;
+ 
+-	if (fitblk->dead)
++	if (READ_ONCE(fitblk->dead))
+ 		return -ENOENT;
+ 
+ 	switch (cmd) {
+@@ -180,29 +194,40 @@ static int fitblk_ioctl(struct block_device *bdev, fmode_t mode,
+ 	return 0;
+ }
+ 
++static void fitblk_free_disk(struct gendisk *disk)
++{
++	struct fitblk *fitblk = disk->private_data;
++
++	kfree(fitblk);
++}
++
+ static const struct block_device_operations fitblk_fops = {
+ 	.owner		= THIS_MODULE,
+ 	.ioctl		= fitblk_ioctl,
+ 	.open		= fitblk_open,
+ 	.release	= fitblk_release,
+ 	.submit_bio	= fitblk_submit_bio,
++	.free_disk	= fitblk_free_disk,
+ };
+ 
+ static void fitblk_purge(struct work_struct *work)
+ {
+ 	struct fitblk *fitblk = container_of(work, struct fitblk, remove_work);
++	struct block_device *lower_bdev = fitblk->lower_bdev;
+ 
+-	//del_gendisk(fitblk->disk); // causes crash, not doing it doesn't matter
+-	refcount_dec(&num_devs);
++	del_gendisk(fitblk->disk);
+ 	platform_device_del(fitblk->pdev);
+ 	platform_device_put(fitblk->pdev);
+ 
++	mutex_lock(&devices_mutex);
++	refcount_dec(&num_devs);
+ 	if (refcount_dec_if_one(&num_devs)) {
+ 		sysfs_remove_link(&pdev->dev.kobj, "lower_dev");
+-		blkdev_put(fitblk->lower_bdev, &_fitblk_claim_ptr);
++		blkdev_put(lower_bdev, &_fitblk_claim_ptr);
+ 	}
++	mutex_unlock(&devices_mutex);
+ 
+-	kfree(fitblk);
++	put_disk(fitblk->disk);
+ }
+ 
+ static int add_fit_subimage_device(struct block_device *lower_bdev,
+@@ -214,8 +239,10 @@ static int add_fit_subimage_device(struct block_device *lower_bdev,
+ 	int err;
+ 
+ 	mutex_lock(&devices_mutex);
+-	if (!refcount_inc_not_zero(&num_devs))
++	if (!refcount_inc_not_zero(&num_devs)) {
++		mutex_unlock(&devices_mutex);
+ 		return -EBADF;
++	}
+ 
+ 	fitblk = kzalloc(sizeof(struct fitblk), GFP_KERNEL);
+ 	if (!fitblk) {
+@@ -300,8 +327,11 @@ static void fitblk_mark_dead(struct block_device *bdev, bool surprise)
+ 		if (fitblk->lower_bdev != bdev)
+ 			continue;
+ 
+-		fitblk->dead = true;
+-		list_del(&fitblk->list);
++		if (fitblk->dead)
++			continue;
++
++		WRITE_ONCE(fitblk->dead, true);
++		list_del_init(&fitblk->list);
+ 		/* removal needs to be deferred to avoid deadlock */
+ 		schedule_work(&fitblk->remove_work);
+ 	}
+@@ -403,8 +433,8 @@ static int parse_fit_on_dev(struct device *dev)
+ 			folio = read_mapping_folio(mapping, f_index++, NULL);
+ 			if (IS_ERR(folio)) {
+ 				ret = PTR_ERR(folio);
+-				goto out_blkdev;
+-			};
++				goto out_bootconf;
++			}
+ 			pre_fit = folio_address(folio) + offset_in_folio(folio, 0);
+ 		}
+ 	}
+@@ -416,6 +446,7 @@ static int parse_fit_on_dev(struct device *dev)
+ 		bootconf_c = of_get_property(np, "u-boot,bootconf", &bootconf_len);
+ 		if (bootconf_c && bootconf_len)
+ 			bootconf = kmemdup_nul(bootconf_c, bootconf_len, GFP_KERNEL);
++		of_node_put(np);
+ 	}
+ 
+ 	if (bootconf) {
+@@ -575,7 +606,18 @@ static int parse_fit_on_dev(struct device *dev)
+ 			ret = 0;
+ 		}
+ 
+-		add_fit_subimage_device(bdev, slot++, start_sect, nr_sects, true);
++		ret = add_fit_subimage_device(bdev, slot, start_sect, nr_sects, true);
++		if (ret) {
++			if (!slot) {
++				sysfs_remove_link(&pdev->dev.kobj, "lower_dev");
++				goto out_bootconf;
++			}
++			dev_warn(dev, "FIT: failed to map sub-image %.*s as slot %u (%d)\n",
++				 (int)image_name_len, image_name, slot, ret);
++			ret = 0;
++			goto out_bootconf;
++		}
++		slot++;
+ 	}
+ 
+ 	if (!slot)
+@@ -587,15 +629,25 @@ static int parse_fit_on_dev(struct device *dev)
+ 
+ 	np = of_find_node_by_path("/");
+ 	if (np) {
+-		if (of_property_read_bool(np, "mediatek,no-split-fitrw"))
++		bool no_split_fitrw = of_property_read_bool(np, "mediatek,no-split-fitrw");
++
++		of_node_put(np);
++		if (no_split_fitrw)
+ 			goto out_bootconf;
+ 	}
+ 
+ 	/* in case uImage.FIT is stored in a partition, map the remaining space */
+ 	if (!bdev->bd_read_only && bdev_is_partition(bdev) &&
+ 	    (imgmaxsect + MIN_FREE_SECT) < dsectors) {
+-		add_fit_subimage_device(bdev, slot++, imgmaxsect,
+-					dsectors - imgmaxsect, false);
++		ret = add_fit_subimage_device(bdev, slot, imgmaxsect,
++					      dsectors - imgmaxsect, false);
++		if (ret) {
++			dev_warn(dev, "FIT: failed to map remaining space as /dev/fitrw (%d)\n",
++				 ret);
++			ret = 0;
++			goto out_bootconf;
++		}
++		slot++;
+ 		dev_info(dev, "mapped remaining space as /dev/fitrw\n");
+ 	}
+ 
+@@ -630,12 +682,16 @@ static int fitblk_match_of_node(struct device *dev, const void *np)
+ static int fitblk_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev;
++	int ret;
+ 
+ 	dev = class_find_device(&block_class, NULL, rootdisk, fitblk_match_of_node);
+ 	if (!dev)
+ 		return -EPROBE_DEFER;
+ 
+-	return parse_fit_on_dev(dev);
++	ret = parse_fit_on_dev(dev);
++	put_device(dev);
++
++	return ret;
+ }
+ 
+ static struct platform_driver fitblk_driver = {
+@@ -657,13 +713,23 @@ static int __init fitblk_init(void)
+ 	if (!rootdisk)
+ 		return 0;
+ 
+-	if (platform_driver_register(&fitblk_driver))
++	if (platform_driver_register(&fitblk_driver)) {
++		of_node_put(rootdisk);
++		rootdisk = NULL;
+ 		return -ENODEV;
++	}
+ 
+ 	refcount_set(&num_devs, 1);
+ 	pdev = platform_device_register_simple("fitblk", -1, NULL, 0);
+-	if (IS_ERR(pdev))
+-		return PTR_ERR(pdev);
++	if (IS_ERR(pdev)) {
++		int err = PTR_ERR(pdev);
++
++		pdev = NULL;
++		platform_driver_unregister(&fitblk_driver);
++		of_node_put(rootdisk);
++		rootdisk = NULL;
++		return err;
++	}
+ 
+ 	return 0;
+ }
+diff --git a/drivers/mtd/nand/spi/core.c b/drivers/mtd/nand/spi/core.c
+--- a/drivers/mtd/nand/spi/core.c
++++ b/drivers/mtd/nand/spi/core.c
+@@ -238,13 +238,16 @@ static void spinand_read_adv_ecc(struct spinand_device *spinand,
+ 				 u8 pre_op, u8 pre_mask)
+ {
+ 	u8 *p = spinand->scratchbuf;
++	int ret;
+ 
+-	spi_mem_exec_op(spinand->spimem, ops);
++	ret = spi_mem_exec_op(spinand->spimem, ops);
++	if (ret)
++		return;
+ 
+ 	if (likely(mask <= 0xff))
+ 		*eccsr += (*p & mask) >> shift;
+ 	else
+-		*eccsr += (((*p << 8) | (*p+1)) & mask) >> shift;
++		*eccsr += (((*p << 8) | *(p + 1)) & mask) >> shift;
+ 
+ 	*eccsr = spinand->eccsr_math_op[pre_op](*eccsr, pre_mask);
+ }
+@@ -1119,7 +1122,7 @@ int spinand_cal_read(void *priv, u32 *addr, int addrlen, u8 *buf, int readlen) {
+ 
+ 	ret = spi_mem_exec_op(spinand->spimem, &op);
+ 
+-	return 0;
++	return ret;
+ }
+ 
+ static int spinand_check_casn_validity(struct spinand_device *spinand,
+@@ -1231,7 +1234,7 @@ static int spinand_check_casn(struct spinand_device *spinand,
+ 			struct nand_casn *casn, unsigned int *sel)
+ {
+ 	struct device *dev = &spinand->spimem->spi->dev;
+-	uint16_t crc = be16_to_cpu(casn->crc);
++	uint16_t crc = 0;
+ 	uint16_t crc_compute;
+ 	int ret = 0;
+ 	int i;
+@@ -1244,6 +1247,7 @@ static int spinand_check_casn(struct spinand_device *spinand,
+ 			ret = -EINVAL;
+ 			continue;
+ 		}
++		crc = be16_to_cpu(casn[i].crc);
+ 		crc_compute = nanddev_crc16(CASN_CRC_BASE, (u8 *)(casn + i),
+ 					    SPINAND_CASN_V1_CRC_OFS);
+ 		dev_dbg(dev, "CASN COPY %d CRC read: 0x%x, compute: 0x%x\n",
+@@ -1268,13 +1272,14 @@ static int spinand_check_casn(struct spinand_device *spinand,
+ 		dev_info(dev, "Couldn't find a valid CASN page, try bitwise majority to recover it\n");
+ 		nanddev_bit_wise_majority(srcbufs, CASN_PAGE_V1_COPIES, casn,
+ 					  sizeof(*casn));
++		crc = be16_to_cpu(casn->crc);
+ 		crc_compute = nanddev_crc16(CASN_CRC_BASE, (uint8_t *)casn,
+ 					    SPINAND_CASN_V1_CRC_OFS);
+ 		if (crc_compute != crc) {
+ 			dev_err(dev, "CASN page recovery failed, aborting\n");
+ 			return -EBADMSG;
+ 		}
+-		ret = spinand_check_casn_validity(spinand, casn + i);
++		ret = spinand_check_casn_validity(spinand, casn);
+ 		if (ret < 0)
+ 			return ret;
+ 		dev_info(dev, "CASN page recovery succeeded\n");
+@@ -1347,10 +1352,9 @@ finish:
+ 	if (final_ret)
+ 		return final_ret;
+ 
+-	if (check_ret) {
+-		dev_err(dev, "CASN page check failed\n");
++	/* CASN page check failed, try other ways. */
++	if (check_ret)
+ 		return check_ret;
+-	}
+ 
+ 	if (ret)
+ 		dev_err(dev, "CASN page read failed\n");
+@@ -1389,7 +1393,8 @@ static int spinand_id_detect(struct spinand_device *spinand)
+ 
+ static int spinand_manufacturer_init(struct spinand_device *spinand)
+ {
+-	if (!spinand->use_casn && spinand->manufacturer->ops->init)
++	if (spinand->manufacturer && spinand->manufacturer->ops &&
++	    spinand->manufacturer->ops->init)
+ 		return spinand->manufacturer->ops->init(spinand);
+ 
+ 	return 0;
+@@ -1398,7 +1403,8 @@ static int spinand_manufacturer_init(struct spinand_device *spinand)
+ static void spinand_manufacturer_cleanup(struct spinand_device *spinand)
+ {
+ 	/* Release manufacturer private data */
+-	if (!spinand->use_casn && spinand->manufacturer->ops->cleanup)
++	if (spinand->manufacturer && spinand->manufacturer->ops &&
++	    spinand->manufacturer->ops->cleanup)
+ 		return spinand->manufacturer->ops->cleanup(spinand);
+ }
+ 
+@@ -1472,30 +1478,32 @@ int spinand_match_and_init(struct spinand_device *spinand,
+ 		if (memcmp(id + 1, info->devid.id, info->devid.len))
+ 			continue;
+ 
+-		nand->memorg = table[i].memorg;
+-		nanddev_set_ecc_requirements(nand, &table[i].eccreq);
+-		spinand->eccinfo = table[i].eccinfo;
+-		spinand->flags = table[i].flags;
+-		spinand->id.len = 1 + table[i].devid.len;
+-		spinand->select_target = table[i].select_target;
++		if (!spinand->use_casn) {
++			nand->memorg = table[i].memorg;
++			nanddev_set_ecc_requirements(nand, &table[i].eccreq);
++			spinand->eccinfo = table[i].eccinfo;
++			spinand->flags = table[i].flags;
++			spinand->id.len = 1 + table[i].devid.len;
++			spinand->select_target = table[i].select_target;
+ 
+-		op = spinand_select_op_variant(spinand,
+-					       info->op_variants.read_cache);
+-		if (!op)
+-			return -ENOTSUPP;
++			op = spinand_select_op_variant(spinand,
++						       info->op_variants.read_cache);
++			if (!op)
++				return -ENOTSUPP;
+ 
+-		spinand->op_templates.read_cache = op;
++			spinand->op_templates.read_cache = op;
+ 
+-		op = spinand_select_op_variant(spinand,
+-					       info->op_variants.write_cache);
+-		if (!op)
+-			return -ENOTSUPP;
++			op = spinand_select_op_variant(spinand,
++						       info->op_variants.write_cache);
++			if (!op)
++				return -ENOTSUPP;
+ 
+-		spinand->op_templates.write_cache = op;
++			spinand->op_templates.write_cache = op;
+ 
+-		op = spinand_select_op_variant(spinand,
+-					       info->op_variants.update_cache);
+-		spinand->op_templates.update_cache = op;
++			op = spinand_select_op_variant(spinand,
++						       info->op_variants.update_cache);
++			spinand->op_templates.update_cache = op;
++		}
+ 
+ 		return 0;
+ 	}
+@@ -1903,6 +1911,16 @@ static int spinand_detect(struct spinand_device *spinand)
+ 	if (!casn)
+ 		return -ENOMEM;
+ 
++	/*
++	 * Three initialization paths:
++	 * 1. CASN page + ID probe
++	 *    - CASN provides: memorg, eccreq, eccinfo, flags, select_target
++	 *    - ID probe adds: manufacturer ops, OTP, read_retries, continuous read
++	 * 2. Pure CASN page
++	 *    - Only CASN info, manufacturer-specific fields remain NULL/0
++	 * 3. Pure ID probe
++	 *    - Traditional detection, all fields from manufacturer table
++	 */
+ 	ret = spinand_casn_detect(spinand, casn, &sel);
+ 	if (!ret) {
+ 		spinand->use_casn = true;
+@@ -1914,24 +1932,25 @@ static int spinand_detect(struct spinand_device *spinand)
+ 		spinand_dump_casn(spinand, casn + sel);
+ 
+ 		ret = spinand_init_via_casn(spinand, casn + sel);
+-		if (ret)
+-			dev_err(dev, "Initilize spinand via CASN failed: %d\n", ret);
+-	}
+-
+-	if (ret < 0) {
+-		dev_warn(dev, "Fallback to read ID\n");
+-
+-		ret = spinand_reset_op(spinand);
+-		if (ret)
+-			goto free_casn;
+-		ret = spinand_id_detect(spinand);
+ 		if (ret) {
+-			dev_err(dev, "unknown raw ID %*phN\n", SPINAND_MAX_ID_LEN,
+-				spinand->id.data);
++			dev_err(dev, "Initialize spinand via CASN failed: %d\n", ret);
+ 			goto free_casn;
+ 		}
+ 	}
+ 
++	ret = spinand_reset_op(spinand);
++	if (ret)
++		goto free_casn;
++
++	ret = spinand_id_detect(spinand);
++	if (ret && !spinand->use_casn) {
++		dev_err(dev, "CASN page doesn't exist and unknown raw ID %*phN\n",
++			SPINAND_MAX_ID_LEN, spinand->id.data);
++		goto free_casn;
++	}
++
++	/* Since spinand_id_detect returns unsupported if ID probe fails, reset ret. */
++	ret = 0;
+ 	if (nand->memorg.ntargets > 1 && !spinand->select_target) {
+ 		dev_err(dev,
+ 			"SPI NANDs with more than one die must implement ->select_target()\n");
+@@ -1940,11 +1959,19 @@ static int spinand_detect(struct spinand_device *spinand)
+ 	}
+ 
+ 	if (spinand->use_casn) {
+-		dev_info(&spinand->spimem->spi->dev,
+-			 "%s %s SPI NAND was found.\n", manufacturer, model);
++		if (spinand->manufacturer) {
++			/* Path 1: CASN page + ID probe */
++			dev_info(dev, "%s %s SPI NAND was found by CASN page v%u.%02u and ID probe\n",
++				 manufacturer, model, casn[sel].version >> 4, casn[sel].version & 0xf);
++		} else {
++			/* Path 2: Pure CASN page */
++			dev_info(dev, "%s %s SPI NAND was found by pure CASN page v%u.%02u\n",
++				 manufacturer, model, casn[sel].version >> 4, casn[sel].version & 0xf);
++		}
+ 	} else {
+-		dev_info(&spinand->spimem->spi->dev,
+-			 "%s SPI NAND was found.\n", spinand->manufacturer->name);
++		/* Path 3: Pure ID probe */
++		dev_info(dev, "%s SPI NAND was found by ID probe.\n",
++			 spinand->manufacturer->name);
+ 	}
+ 
+ 	dev_info(&spinand->spimem->spi->dev,
+diff --git a/drivers/mtd/spi-nor/core.c b/drivers/mtd/spi-nor/core.c
+--- a/drivers/mtd/spi-nor/core.c
++++ b/drivers/mtd/spi-nor/core.c
+@@ -3531,19 +3531,24 @@ static const struct flash_info *spi_nor_match_name(struct spi_nor *nor,
+ static int spi_nor_cal_read(void *priv, u32 *addr, int addrlen, u8 *buf, int readlen)
+ {
+ 	struct spi_nor *nor = (struct spi_nor *)priv;
++	ssize_t ret;
+ 
+ 	nor->reg_proto = SNOR_PROTO_1_1_1;
+ 	nor->read_proto = SNOR_PROTO_1_1_1;
+ 	nor->read_opcode = SPINOR_OP_READ;
+ 	nor->read_dummy = 0;
+ 
+-	return spi_nor_read_data(nor, *addr, readlen, buf);
++	ret = spi_nor_read_data(nor, *addr, readlen, buf);
++	if (ret < 0)
++		return ret;
++	return ret == readlen ? 0 : -EIO;
+ }
+ 
+ static int spi_nor_cal_read_4B(void *priv, u32 *addr, int addrlen, u8 *buf,
+ 			    int readlen)
+ {
+ 	struct spi_nor *nor = (struct spi_nor *)priv;
++	ssize_t ret;
+ 
+ 	nor->reg_proto = SNOR_PROTO_1_1_1;
+ 	nor->read_proto = SNOR_PROTO_1_1_1;
+@@ -3551,7 +3556,10 @@ static int spi_nor_cal_read_4B(void *priv, u32 *addr, int addrlen, u8 *buf,
+ 	nor->addr_nbytes = 4;
+ 	nor->read_dummy = 0;
+ 
+-	return spi_nor_read_data(nor, *addr, readlen, buf);
++	ret = spi_nor_read_data(nor, *addr, readlen, buf);
++	if (ret < 0)
++		return ret;
++	return ret == readlen ? 0 : -EIO;
+ }
+ 
+ static const struct flash_info *spi_nor_get_flash_info(struct spi_nor *nor,
+diff --git a/drivers/spi/spi-mt65xx.c b/drivers/spi/spi-mt65xx.c
+--- a/drivers/spi/spi-mt65xx.c
++++ b/drivers/spi/spi-mt65xx.c
+@@ -4,6 +4,7 @@
+  * Author: Leilk Liu <leilk.liu@mediatek.com>
+  */
+ 
++#include <linux/bitfield.h>
+ #include <linux/clk.h>
+ #include <linux/device.h>
+ #include <linux/err.h>
+@@ -78,6 +79,7 @@
+ #define SPI_CMD_IPM_GET_TICKDLY_OFFSET	22
+ 
+ #define SPI_CMD_IPM_GET_TICKDLY_MASK	GENMASK(24, 22)
++#define SPI_CMD_IPM_V59_GET_TICKDLY_MASK	GENMASK(28, 22)
+ 
+ #define PIN_MODE_CFG(x)	((x) / 2)
+ 
+@@ -117,6 +119,8 @@
+  * @dma_ext:		DMA address extension supported
+  * @no_need_unprepare:	Don't unprepare the SPI clk during runtime
+  * @ipm_design:		Adjust/extend registers to support IPM design IP features
++ * @tick_dly:		Delay affected data read timing
++ * @tick_dly_mask:	Tick delay field of SPI_CMD_REG / SPI_CFG1_REG
+  */
+ struct mtk_spi_compatible {
+ 	bool need_pad_sel;
+@@ -125,6 +129,8 @@ struct mtk_spi_compatible {
+ 	bool dma_ext;
+ 	bool no_need_unprepare;
+ 	bool ipm_design;
++	u32 tick_dly;
++	u32 tick_dly_mask;
+ };
+ 
+ /**
+@@ -174,16 +180,31 @@ struct mtk_spi {
+ 	u32 get_tick_dly;
+ };
+ 
+-static const struct mtk_spi_compatible mtk_common_compat;
++static const struct mtk_spi_compatible mtk_common_compat = {
++	.tick_dly = 2,
++	.tick_dly_mask = SPI_CFG1_GET_TICK_DLY_MASK_V1,
++};
+ 
+ static const struct mtk_spi_compatible mt2712_compat = {
+ 	.must_tx = true,
++	.tick_dly = 2,
++	.tick_dly_mask = SPI_CFG1_GET_TICK_DLY_MASK_V1,
+ };
+ 
+-static const struct mtk_spi_compatible mtk_ipm_compat = {
++static const struct mtk_spi_compatible mt7986_compat = {
+ 	.enhance_timing = true,
+ 	.dma_ext = true,
+ 	.ipm_design = true,
++	.tick_dly = 2,
++	.tick_dly_mask = SPI_CMD_IPM_GET_TICKDLY_MASK,
++};
++
++static const struct mtk_spi_compatible mt7987_compat = {
++	.enhance_timing = true,
++	.dma_ext = true,
++	.ipm_design = true,
++	.tick_dly = 2,
++	.tick_dly_mask = SPI_CMD_IPM_V59_GET_TICKDLY_MASK,
+ };
+ 
+ static const struct mtk_spi_compatible mt6765_compat = {
+@@ -191,22 +212,30 @@ static const struct mtk_spi_compatible mt6765_compat = {
+ 	.must_tx = true,
+ 	.enhance_timing = true,
+ 	.dma_ext = true,
++	.tick_dly = 2,
++	.tick_dly_mask = SPI_CFG1_GET_TICK_DLY_MASK,
+ };
+ 
+ static const struct mtk_spi_compatible mt7622_compat = {
+ 	.must_tx = true,
+ 	.enhance_timing = true,
++	.tick_dly = 2,
++	.tick_dly_mask = SPI_CFG1_GET_TICK_DLY_MASK,
+ };
+ 
+ static const struct mtk_spi_compatible mt8173_compat = {
+ 	.need_pad_sel = true,
+ 	.must_tx = true,
++	.tick_dly = 2,
++	.tick_dly_mask = SPI_CFG1_GET_TICK_DLY_MASK_V1,
+ };
+ 
+ static const struct mtk_spi_compatible mt8183_compat = {
+ 	.need_pad_sel = true,
+ 	.must_tx = true,
+ 	.enhance_timing = true,
++	.tick_dly = 2,
++	.tick_dly_mask = SPI_CFG1_GET_TICK_DLY_MASK,
+ };
+ 
+ static const struct mtk_spi_compatible mt6893_compat = {
+@@ -215,12 +244,11 @@ static const struct mtk_spi_compatible mt6893_compat = {
+ 	.enhance_timing = true,
+ 	.dma_ext = true,
+ 	.no_need_unprepare = true,
++	.tick_dly = 2,
++	.tick_dly_mask = SPI_CFG1_GET_TICK_DLY_MASK,
+ };
+ 
+ static const struct of_device_id mtk_spi_of_match[] = {
+-	{ .compatible = "mediatek,spi-ipm",
+-		.data = (void *)&mtk_ipm_compat,
+-	},
+ 	{ .compatible = "mediatek,mt2701-spi",
+ 		.data = (void *)&mtk_common_compat,
+ 	},
+@@ -239,6 +267,18 @@ static const struct of_device_id mtk_spi_of_match[] = {
+ 	{ .compatible = "mediatek,mt7629-spi",
+ 		.data = (void *)&mt7622_compat,
+ 	},
++	{ .compatible = "mediatek,mt7981-spi",
++		.data = (void *)&mt7986_compat,
++	},
++	{ .compatible = "mediatek,mt7986-spi",
++		.data = (void *)&mt7986_compat,
++	},
++	{ .compatible = "mediatek,mt7987-spi",
++		.data = (void *)&mt7987_compat,
++	},
++	{ .compatible = "mediatek,mt7988-spi",
++		.data = (void *)&mt7986_compat,
++	},
+ 	{ .compatible = "mediatek,mt8135-spi",
+ 		.data = (void *)&mtk_common_compat,
+ 	},
+@@ -254,6 +294,9 @@ static const struct of_device_id mtk_spi_of_match[] = {
+ 	{ .compatible = "mediatek,mt6893-spi",
+ 		.data = (void *)&mt6893_compat,
+ 	},
++	{ .compatible = "mediatek,spi-ipm",
++		.data = (void *)&mt7986_compat,
++	},
+ 	{}
+ };
+ MODULE_DEVICE_TABLE(of, mtk_spi_of_match);
+@@ -342,8 +385,8 @@ static int mtk_spi_set_hw_cs_timing(struct spi_device *spi)
+ static int mtk_spi_hw_init(struct spi_master *master,
+ 			   struct spi_device *spi)
+ {
++	u32 reg_val, tickdly, tickdly_mask, tickdly_reg;
+ 	u16 cpha, cpol;
+-	u32 reg_val;
+ 	struct mtk_spi *mdata = spi_master_get_devdata(master);
+ 
+ 	cpha = spi->mode & SPI_CPHA ? 1 : 0;
+@@ -416,27 +459,14 @@ static int mtk_spi_hw_init(struct spi_master *master,
+ 		       mdata->base + SPI_PAD_SEL_REG);
+ 
+ 	/* tick delay */
+-	if (mdata->dev_comp->enhance_timing) {
+-		if (mdata->dev_comp->ipm_design) {
+-			reg_val = readl(mdata->base + SPI_CMD_REG);
+-			reg_val &= ~SPI_CMD_IPM_GET_TICKDLY_MASK;
+-			reg_val |= ((mdata->get_tick_dly & 0x7)
+-				    << SPI_CMD_IPM_GET_TICKDLY_OFFSET);
+-			writel(reg_val, mdata->base + SPI_CMD_REG);
+-		} else {
+-			reg_val = readl(mdata->base + SPI_CFG1_REG);
+-			reg_val &= ~SPI_CFG1_GET_TICK_DLY_MASK;
+-			reg_val |= ((mdata->get_tick_dly & 0x7)
+-				    << SPI_CFG1_GET_TICK_DLY_OFFSET);
+-			writel(reg_val, mdata->base + SPI_CFG1_REG);
+-		}
+-	} else {
+-		reg_val = readl(mdata->base + SPI_CFG1_REG);
+-		reg_val &= ~SPI_CFG1_GET_TICK_DLY_MASK_V1;
+-		reg_val |= ((mdata->get_tick_dly & 0x3)
+-			    << SPI_CFG1_GET_TICK_DLY_OFFSET_V1);
+-		writel(reg_val, mdata->base + SPI_CFG1_REG);
+-	}
++	tickdly = mdata->get_tick_dly;
++	tickdly_mask = mdata->dev_comp->tick_dly_mask;
++	tickdly_reg = mdata->dev_comp->ipm_design ? SPI_CMD_REG : SPI_CFG1_REG;
++
++	reg_val = readl(mdata->base + tickdly_reg);
++	reg_val &= ~tickdly_mask;
++	reg_val |= field_prep(tickdly_mask, tickdly);
++	writel(reg_val, mdata->base + tickdly_reg);
+ 
+ 	/* set hw cs timing */
+ 	mtk_spi_set_hw_cs_timing(spi);
+@@ -858,12 +888,23 @@ static irqreturn_t mtk_spi_interrupt(int irq, void *dev_id)
+ 
+ static int mtk_spi_append_caldata(struct spi_controller *ctlr)
+ {
+-	struct spi_cal_target *cal_target = kmalloc(sizeof(*cal_target), GFP_KERNEL);
+ 	struct mtk_spi *mdata = spi_master_get_devdata(ctlr);
++	struct spi_cal_target *cal_target;
++	u32 mask;
++
++	list_for_each_entry(cal_target, ctlr->cal_target, list) {
++		if (cal_target->cal_item == &mdata->get_tick_dly)
++			return 0;
++	}
++
++	cal_target = kmalloc(sizeof(*cal_target), GFP_KERNEL);
++	if (!cal_target)
++		return -ENOMEM;
+ 
++	mask = mdata->dev_comp->tick_dly_mask;
+ 	cal_target->cal_item = &mdata->get_tick_dly;
+ 	cal_target->cal_min = 0;
+-	cal_target->cal_max = 7;
++	cal_target->cal_max = (mask >> __ffs(mask));
+ 	cal_target->step = 1;
+ 
+ 	list_add(&cal_target->list, ctlr->cal_target);
+@@ -1168,7 +1209,7 @@ static int mtk_spi_probe(struct platform_device *pdev)
+ 
+ 	/* Set device configs to default first. Calibrate it later. */
+ 	mdata->sample_sel = 0;
+-	mdata->get_tick_dly = 2;
++	mdata->get_tick_dly = mdata->dev_comp->tick_dly;
+ 
+ 	if (mdata->dev_comp->enhance_timing)
+ 		master->mode_bits |= SPI_CS_HIGH;
+@@ -1274,14 +1315,18 @@ static int mtk_spi_probe(struct platform_device *pdev)
+ 	}
+ 
+ 	if (mdata->dev_comp->need_pad_sel) {
+-		if (mdata->pad_num != master->num_chipselect)
+-			return dev_err_probe(dev, -EINVAL,
++		if (mdata->pad_num != master->num_chipselect) {
++			ret = dev_err_probe(dev, -EINVAL,
+ 				"pad_num does not match num_chipselect(%d != %d)\n",
+ 				mdata->pad_num, master->num_chipselect);
++			goto err_disable_sel_clk;
++		}
+ 
+-		if (!master->cs_gpiods && master->num_chipselect > 1)
+-			return dev_err_probe(dev, -EINVAL,
++		if (!master->cs_gpiods && master->num_chipselect > 1) {
++			ret = dev_err_probe(dev, -EINVAL,
+ 				"cs_gpios not specified and num_chipselect > 1\n");
++			goto err_disable_sel_clk;
++		}
+ 	}
+ 
+ 	if (mdata->dev_comp->dma_ext)
+@@ -1295,18 +1340,25 @@ static int mtk_spi_probe(struct platform_device *pdev)
+ 
+ 	ret = devm_request_irq(dev, irq, mtk_spi_interrupt,
+ 			       IRQF_TRIGGER_NONE, dev_name(dev), master);
+-	if (ret)
+-		return dev_err_probe(dev, ret, "failed to register irq\n");
++	if (ret) {
++		dev_err_probe(dev, ret, "failed to register irq\n");
++		goto err_disable_sel_clk;
++	}
+ 
+ 	pm_runtime_enable(dev);
+ 
+ 	ret = devm_spi_register_master(dev, master);
+ 	if (ret) {
+ 		pm_runtime_disable(dev);
+-		return dev_err_probe(dev, ret, "failed to register master\n");
++		dev_err_probe(dev, ret, "failed to register master\n");
++		goto err_disable_sel_clk;
+ 	}
+ 
+ 	return 0;
++
++err_disable_sel_clk:
++	clk_disable_unprepare(mdata->sel_clk);
++	return ret;
+ }
+ 
+ static void mtk_spi_remove(struct platform_device *pdev)
+@@ -1337,6 +1389,7 @@ static void mtk_spi_remove(struct platform_device *pdev)
+ 
+ 	pm_runtime_put_noidle(&pdev->dev);
+ 	pm_runtime_disable(&pdev->dev);
++	clk_disable_unprepare(mdata->sel_clk);
+ }
+ 
+ #ifdef CONFIG_PM_SLEEP
+diff --git a/drivers/spi/spi.c b/drivers/spi/spi.c
+--- a/drivers/spi/spi.c
++++ b/drivers/spi/spi.c
+@@ -1384,8 +1384,7 @@ static int spi_transfer_wait(struct spi_controller *ctlr,
+ int spi_do_calibration(struct spi_controller *ctlr, struct spi_device *spi,
+ 	int (*cal_read)(void *priv, u32 *addr, int addrlen, u8 *buf, int readlen), void *drv_priv)
+ {
+-	int datalen = ctlr->cal_rule->datalen;
+-	int addrlen = ctlr->cal_rule->addrlen;
++	int datalen, addrlen;
+ 	u8 *buf;
+ 	int ret;
+ 	int i;
+@@ -1400,6 +1399,8 @@ int spi_do_calibration(struct spi_controller *ctlr, struct spi_device *spi,
+ 	if(!ctlr->cal_target || !ctlr->cal_rule || !ctlr->append_caldata)
+ 		return 0;
+ 
++	datalen = ctlr->cal_rule->datalen;
++	addrlen = ctlr->cal_rule->addrlen;
+ 	buf = kzalloc(datalen * sizeof(u8), GFP_KERNEL);
+ 	if(!buf)
+ 		return -ENOMEM;
+@@ -1417,10 +1418,10 @@ int spi_do_calibration(struct spi_controller *ctlr, struct spi_device *spi,
+ 		total_hit = 0;
+ 		origin = *target->cal_item;
+ 
+-		for(i=target->cal_min; i<=target->cal_max; i+=target->step) {
++		for (i = target->cal_min; i <= target->cal_max; i += target->step) {
+ 			*target->cal_item = i;
+ 			ret = (*cal_read)(drv_priv, ctlr->cal_rule->addr, addrlen, buf, datalen);
+-			if(ret)
++			if (ret < 0)
+ 				break;
+ 			dev_dbg(&spi->dev, "controller cal item value: 0x%x\n", i);
+ 			if(memcmp(ctlr->cal_rule->match_data, buf, datalen * sizeof(u8)) == 0) {
+@@ -1430,7 +1431,7 @@ int spi_do_calibration(struct spi_controller *ctlr, struct spi_device *spi,
+ 				dev_dbg(&spi->dev, "golden data matches data read!\n");
+ 			}
+ 		}
+-		if(hit) {
++		if (hit) {
+ 			*target->cal_item = DIV_ROUND_CLOSEST(hit_val, total_hit);
+ 			dev_info(&spi->dev, "calibration result: 0x%x", *target->cal_item);
+ 		} else {
+@@ -2288,17 +2289,35 @@ void spi_flush_queue(struct spi_controller *ctlr)
+ /*-------------------------------------------------------------------------*/
+ 
+ #if defined(CONFIG_OF)
+-static inline void alloc_cal_data(struct list_head **cal_target,
++static inline int alloc_cal_data(struct list_head **cal_target,
+ 	struct spi_cal_rule **cal_rule, bool enable)
+ {
+-	if(enable) {
+-		*cal_target = kmalloc(sizeof(struct list_head), GFP_KERNEL);
++	if (enable) {
++		*cal_target = kzalloc(sizeof(struct list_head), GFP_KERNEL);
++		if (!*cal_target)
++			return -ENOMEM;
++
++		*cal_rule = kzalloc(sizeof(struct spi_cal_rule), GFP_KERNEL);
++		if (!*cal_rule) {
++			kfree(*cal_target);
++			*cal_target = NULL;
++			return -ENOMEM;
++		}
++
+ 		INIT_LIST_HEAD(*cal_target);
+-		*cal_rule = kmalloc(sizeof(struct spi_cal_rule), GFP_KERNEL);
+-	} else {
+-		kfree(*cal_target);
+-		kfree(*cal_rule);
++		return 0;
+ 	}
++
++	if (*cal_rule) {
++		kfree((*cal_rule)->match_data);
++		kfree((*cal_rule)->addr);
++	}
++	kfree(*cal_target);
++	kfree(*cal_rule);
++	*cal_target = NULL;
++	*cal_rule = NULL;
++
++	return 0;
+ }
+ 
+ static int of_spi_parse_cal_dt(struct spi_controller *ctlr, struct spi_device *spi,
+@@ -2308,53 +2327,71 @@ static int of_spi_parse_cal_dt(struct spi_controller *ctlr, struct spi_device *s
+ 	int rc;
+ 	const char *cal_mode;
+ 
+-	rc = of_property_read_bool(nc, "spi-cal-enable");
+-	if (rc)
+-		alloc_cal_data(&ctlr->cal_target, &ctlr->cal_rule, true);
+-	else
++	if (!of_property_read_bool(nc, "spi-cal-enable"))
+ 		return 0;
+ 
++	rc = alloc_cal_data(&ctlr->cal_target, &ctlr->cal_rule, true);
++	if (rc)
++		return rc;
++
+ 	rc = of_property_read_string(nc, "spi-cal-mode", &cal_mode);
+-	if(!rc) {
+-		if(strcmp("read-data", cal_mode) == 0){
+-			ctlr->cal_rule->mode = SPI_CAL_READ_DATA;
+-		} else if(strcmp("read-pp", cal_mode) == 0) {
+-			ctlr->cal_rule->mode = SPI_CAL_READ_PP;
+-			return 0;
+-		} else if(strcmp("read-sfdp", cal_mode) == 0){
+-			ctlr->cal_rule->mode = SPI_CAL_READ_SFDP;
+-			return 0;
+-		}
+-	} else
++	if (rc)
+ 		goto err;
+ 
++	if (strcmp("read-data", cal_mode) == 0) {
++		ctlr->cal_rule->mode = SPI_CAL_READ_DATA;
++	} else if (strcmp("read-pp", cal_mode) == 0) {
++		ctlr->cal_rule->mode = SPI_CAL_READ_PP;
++		return 0;
++	} else if (strcmp("read-sfdp", cal_mode) == 0) {
++		ctlr->cal_rule->mode = SPI_CAL_READ_SFDP;
++		return 0;
++	} else {
++		rc = -EINVAL;
++		goto err;
++	}
++
+ 	ctlr->cal_rule->datalen = 0;
+ 	rc = of_property_read_u32(nc, "spi-cal-datalen", &value);
+-	if(!rc && value > 0) {
+-		ctlr->cal_rule->datalen = value;
+-
++	if (!rc && value > 0) {
+ 		ctlr->cal_rule->match_data = kzalloc(value * sizeof(u8), GFP_KERNEL);
++		if (!ctlr->cal_rule->match_data) {
++			rc = -ENOMEM;
++			goto err;
++		}
++		ctlr->cal_rule->datalen = value;
+ 		rc = of_property_read_u8_array(nc, "spi-cal-data",
+ 				ctlr->cal_rule->match_data, value);
+-		if(rc)
++		if (rc) {
+ 			kfree(ctlr->cal_rule->match_data);
++			ctlr->cal_rule->match_data = NULL;
++			ctlr->cal_rule->datalen = 0;
++			goto err;
++		}
+ 	}
+ 
+ 	rc = of_property_read_u32(nc, "spi-cal-addrlen", &value);
+-	if(!rc && value > 0) {
+-		ctlr->cal_rule->addrlen = value;
+-
++	if (!rc && value > 0) {
+ 		ctlr->cal_rule->addr = kzalloc(value * sizeof(u32), GFP_KERNEL);
++		if (!ctlr->cal_rule->addr) {
++			rc = -ENOMEM;
++			goto err;
++		}
++		ctlr->cal_rule->addrlen = value;
+ 		rc = of_property_read_u32_array(nc, "spi-cal-addr",
+ 				ctlr->cal_rule->addr, value);
+-		if(rc)
++		if (rc) {
+ 			kfree(ctlr->cal_rule->addr);
++			ctlr->cal_rule->addr = NULL;
++			ctlr->cal_rule->addrlen = 0;
++			goto err;
++		}
+ 	}
+ 	return 0;
+ 
+ err:
+ 	alloc_cal_data(&ctlr->cal_target, &ctlr->cal_rule, false);
+-	return 0;
++	return rc;
+ }
+ 
+ static void of_spi_parse_dt_cs_delay(struct device_node *nc,
