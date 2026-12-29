@@ -1,4 +1,4 @@
-# SPDX-Liscense-Identifier: GPL-2.0-or-later
+# SPDX-License-Identifier: GPL-2.0-or-later
 #
 # Copyright (C) 2023 MediaTek Inc.
 #
@@ -10,6 +10,15 @@ include $(INCLUDE_DIR)/kernel.mk
 
 PKG_NAME:=crypto-eip
 PKG_RELEASE:=1
+PKG_CONFIG_DEPENDS:= \
+	CONFIG_CRYPTO_EIP_COEXIST_SAFEXCEL \
+	CONFIG_CRYPTO_OFFLOAD_INLINE \
+	CONFIG_CRYPTO_MTK_DDK_LOOKASIDE \
+	CONFIG_CRYPTO_XFRM_OFFLOAD_MTK_PCE \
+	CONFIG_MTK_TOPS_CAPWAP_DTLS \
+	CONFIG_CRYPTO_OFFLOAD_INLINE_FLOWBLOCK \
+	CONFIG_PACKAGE_kmod-crypto-hw-safexcel \
+	CONFIG_PACKAGE_kmod-crypto-eip-autoload
 
 include $(INCLUDE_DIR)/package.mk
 include $(INCLUDE_DIR)/package-defaults.mk
@@ -29,13 +38,15 @@ EXTRA_CFLAGS+=	-Wall -Werror
 
 define Build/Prepare
 	mkdir -p $(PKG_BUILD_DIR)/firmware
-	$(CP) -r `find ./firmware -maxdepth 1 | grep -v ".git"` $(PKG_BUILD_DIR)/firmware/
-	$(CP) -r `find ./src -maxdepth 1 | grep -v ".git"` $(PKG_BUILD_DIR)/
+	$(CP) -r ./firmware/* $(PKG_BUILD_DIR)/firmware/
+	$(CP) -r ./src/* $(PKG_BUILD_DIR)/
+	$(Build/Patch)
 endef
 
 define Build/Compile
-	$(MAKE) -C "$(LINUX_DIR)" \
+	+$(MAKE) -C "$(LINUX_DIR)" \
 		$(KERNEL_MAKE_FLAGS) \
+		$(PKG_JOBS) \
 		M="$(PKG_BUILD_DIR)" \
 		EXTRA_CFLAGS="$(EXTRA_CFLAGS)" \
 		$(EXTRA_KCONFIG) \
