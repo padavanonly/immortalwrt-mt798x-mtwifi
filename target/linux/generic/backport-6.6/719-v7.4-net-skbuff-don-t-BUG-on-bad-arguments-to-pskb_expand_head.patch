@@ -1,0 +1,32 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] net: skbuff: don't BUG on bad arguments to pskb_expand_head
+
+Return -EINVAL with DEBUG_NET_WARN_ON_ONCE() instead of crashing the kernel
+via BUG_ON(nhead < 0).
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/net/core/skbuff.c
++++ b/net/core/skbuff.c
+@@ -2116,12 +2116,19 @@
+ 		     gfp_t gfp_mask)
+ {
+ 	unsigned int osize = skb_end_offset(skb);
+-	unsigned int size = osize + nhead + ntail;
++	s64 new_size = (s64)osize + nhead + ntail;
++	unsigned int size;
+ 	long off;
+ 	u8 *data;
+ 	int i;
+ 
+-	BUG_ON(nhead < 0);
++	if (unlikely(nhead < 0 ||
++		     new_size < (s64)(skb_tail_pointer(skb) - skb->head) + nhead ||
++		     new_size > INT_MAX)) {
++		DEBUG_NET_WARN_ON_ONCE(1);
++		return -EINVAL;
++	}
++	size = (unsigned int)new_size;
+ 
+ 	BUG_ON(skb_shared(skb));
+ 
