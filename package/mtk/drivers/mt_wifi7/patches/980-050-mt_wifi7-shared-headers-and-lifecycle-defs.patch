@@ -1,0 +1,688 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 16:00:00 +0800
+Subject: [PATCH] mt_wifi7: consolidate shared driver, security, MLO, and HW headers
+
+Consolidate mt_wifi7 internal headers for security, SAE/PMF, FT, UNI MCU
+commands/events, physical device/SER, NPU mcast, and MLD station lifetime.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+diff --git a/mt_wifi/include/ap/ap_cfg.h b/mt_wifi/include/ap/ap_cfg.h
+--- a/mt_wifi/include/ap/ap_cfg.h
++++ b/mt_wifi/include/ap/ap_cfg.h
+@@ -55,7 +55,7 @@ INT RTMPIoctlRXStatistics(
+ 	IN RTMP_ADAPTER * pAd,
+ 	IN RTMP_IOCTL_INPUT_STRUCT * wrq);
+ 
+-VOID RTMPIoctlGetMacTableStaInfo(
++INT RTMPIoctlGetMacTableStaInfo(
+         IN PRTMP_ADAPTER pAd,
+ 	IN RTMP_IOCTL_INPUT_STRUCT * wrq);
+ 
+diff --git a/mt_wifi/include/bmgr_assoc_txn.h b/mt_wifi/include/bmgr_assoc_txn.h
+new file mode 100644
+--- /dev/null
++++ b/mt_wifi/include/bmgr_assoc_txn.h
+@@ -0,0 +1,32 @@
++#ifndef BMGR_ASSOC_TXN_H
++#define BMGR_ASSOC_TXN_H
++#ifdef DOT11_EHT_BE
++#include "sta_lifetime.h"
++#include "bss_mngr.h"
++
++/* Private to one synchronous AP association. No pointers into the STA table. */
++struct bmgr_assoc_txn {
++	struct bmgr_link_owner owner[BSS_MNGR_MAX_BAND_NUM];
++	struct ie profile[BSS_MNGR_MAX_BAND_NUM];
++	u8 setup, created, success, included;
++	bool active, submitted, committed, denied;
++	signed char rx_rssi;
++	u8 activated;
++	u8 effects[BSS_MNGR_MAX_BAND_NUM];
++	u8 requested, changed, retire;
++	u8 before[BSS_MNGR_MAX_BAND_NUM], staged[BSS_MNGR_MAX_BAND_NUM];
++};
++
++struct wifi_dev *bmgr_assoc_target_txn(const struct bmgr_link_owner *owner,
++	const u8 *sst, struct bmgr_assoc_txn *txn);
++void bmgr_assoc_restore(struct bmgr_assoc_txn *txn, u8 i);
++void ap_apply_assoc_effects(struct _MAC_TABLE_ENTRY *entry, u8 effects);
++bool bmgr_assoc_activate(struct bmgr_assoc_txn *txn);
++void bmgr_assoc_abort(struct bmgr_assoc_txn *txn);
++int bmgr_connect_txn(PNET_DEV dev, struct mld_conn_req *req, u32 *epoch,
++	struct bmgr_assoc_txn *txn);
++u8 *bmgr_assoc_ie(PNET_DEV dev, u8 *buf, struct bmgr_assoc_txn *txn);
++u8 *build_multi_link_ie_txn(struct bmgr_entry *entry, u8 *buf,
++	u8 type, u16 idx, struct bmgr_assoc_txn *txn);
++#endif
++#endif
+diff --git a/mt_wifi/include/bss_mngr.h b/mt_wifi/include/bss_mngr.h
+--- a/mt_wifi/include/bss_mngr.h
++++ b/mt_wifi/include/bss_mngr.h
+@@ -742,6 +742,9 @@ bool bss_mngr_is_in_mlo_csa(struct wifi_dev *wdev);
+ u16 bss_mngr_mld_bss_linkup(struct wifi_dev *wdev);
+ u16 bss_mngr_mld_bss_linkdown(struct wifi_dev *wdev);
+ u16 bss_mngr_mld_bmc_sn_qry(struct wifi_dev *wdev, u8 *mld, u8 *agent_bss, u16 *sn, struct wifi_dev **wdev_list);
++u32 bmgr_mld_epoch(u16 idx);
++int bmgr_connect_owned(PNET_DEV netdev, struct mld_conn_req *req, u32 *epoch);
++int bmgr_remove_owned(PNET_DEV netdev, u16 idx, u8 op, u32 epoch);
+ u16 bss_mngr_mld_conn_req(struct wifi_dev *wdev, struct mld_conn_req *mld_conn);
+ u16 bss_mngr_mld_conn_act(struct wifi_dev *wdev, u16 mld_sta_idx);
+ u16 bss_mngr_mld_disconn_op(struct wifi_dev *wdev, u16 mld_sta_idx, u8 op);
+@@ -750,6 +753,13 @@ int bss_mngr_query_mld_ap_basic(struct wifi_dev *wdev, struct query_mld_ap_basic
+ int bss_mngr_query_mld_by_bssid(struct query_mld_ap_basic *basic);
+ u16 bss_mngr_query_mld_sta_aid(struct wifi_dev *wdev, u16 mld_sta_idx);
+ int bss_mngr_query_mld_conn(struct query_mld_conn *mld_conn);
++struct bmgr_link_owner;
++void bmgr_assoc_created_locked(u16 idx, u8 link, bool created);
++bool bmgr_assoc_claim(const struct bmgr_link_owner *owner);
++struct wifi_dev *bmgr_assoc_target(const struct bmgr_link_owner *owner, const u8 *sst);
++int bmgr_publish_assoc_profile(const struct bmgr_link_owner *owner,
++	const struct bmgr_link_owner *setup,
++	const u8 *buf, unsigned long len);
+ void bss_mngr_mld_add_sta_profile(struct wifi_dev *wdev, u16 mld_sta_idx, u8 link_id, u8 frame_mld_type, u8 *buf, u16 buf_len);
+ bool bss_mngr_mld_remove_sta_profile(
+ 	struct wifi_dev *wdev,
+diff --git a/mt_wifi/include/common/security/dot11i_wpa.h b/mt_wifi/include/common/security/dot11i_wpa.h
+--- a/mt_wifi/include/common/security/dot11i_wpa.h
++++ b/mt_wifi/include/common/security/dot11i_wpa.h
+@@ -91,6 +91,7 @@
+ 
+ /* RSN IE Length definition */
+ #define MAX_LEN_OF_RSNIE			255
++#define MAX_LEN_OF_EAPOL_KEYDATA	1024
+ #define MIN_LEN_OF_RSNIE			2
+ #define MAX_LEN_OF_RSNXEIE                      255
+ #define MIN_LEN_OF_RSNXEIE                      2
+@@ -257,7 +258,7 @@ typedef struct GNU_PACKED _GTK_KDE {
+ 	UCHAR               Kid:2;
+ 	UCHAR               rsv1;
+ #endif
+-	UCHAR               GTK[0];
++	UCHAR               GTK[];
+ }   GTK_KDE, *PGTK_KDE;
+ 
+ #ifdef DOT11_EHT_BE
+diff --git a/mt_wifi/include/common/security/dot11w_pmf.h b/mt_wifi/include/common/security/dot11w_pmf.h
+--- a/mt_wifi/include/common/security/dot11w_pmf.h
++++ b/mt_wifi/include/common/security/dot11w_pmf.h
+@@ -87,7 +87,7 @@ typedef struct GNU_PACKED _PMF_MMIE {
+ typedef struct GNU_PACKED _PMF_IGTK_KDE {
+ 	UINT8 KeyID[2];		/* identifies the IGTK used to compute the MIC */
+ 	UINT8 IPN[6];		/* indicates the receive sequence counter for the IGTK being installed */
+-	UINT8 IGTK[0];		/* The length of the IGTK */
++	UINT8 IGTK[];		/* The length of the IGTK */
+ } PMF_IGTK_KDE, *PPMF_IGTK_KDE;
+ 
+ 
+diff --git a/mt_wifi/include/common/security/pmf_cmm.h b/mt_wifi/include/common/security/pmf_cmm.h
+--- a/mt_wifi/include/common/security/pmf_cmm.h
++++ b/mt_wifi/include/common/security/pmf_cmm.h
+@@ -94,7 +94,8 @@ typedef struct GNU_PACKED _PMF_CFG {
+ struct deauth_pmf_arg_t {
+ 	struct _RTMP_ADAPTER *pAd;
+ 	struct _MAC_TABLE_ENTRY *pEntry;
+-	struct _MLME_DISCONNECT_STRUCT *pInfo;
++	UINT16 wcid;
++	UCHAR addr[MAC_ADDR_LEN];
+ };
+ 
+ #ifdef BCN_PROTECTION_SUPPORT
+diff --git a/mt_wifi/include/common/security/sae.h b/mt_wifi/include/common/security/sae.h
+--- a/mt_wifi/include/common/security/sae.h
++++ b/mt_wifi/include/common/security/sae.h
+@@ -70,6 +70,12 @@ UCHAR set_sae_instance_removable(
+ 	IN UCHAR *own_mac,
+ 	IN UCHAR *peer_mac);
+ 
++VOID sae_delete_accepted_instance(
++	IN SAE_CFG *pSaeCfg,
++	IN UCHAR *own_mac,
++	IN UCHAR *peer_mac,
++	IN UCHAR is_mlo_connect);
++
+ VOID sae_ins_init(
+ 	IN RTMP_ADAPTER * pAd,
+ 	IN SAE_CFG * pSaeCfg,
+diff --git a/mt_wifi/include/common/security/sae_cmm.h b/mt_wifi/include/common/security/sae_cmm.h
+--- a/mt_wifi/include/common/security/sae_cmm.h
++++ b/mt_wifi/include/common/security/sae_cmm.h
+@@ -349,7 +349,7 @@ struct __SAE_INSTANCE {
+ 	SAE_STATE_TYPE state;
+ 	USHORT send_confirm;
+ 	USHORT last_peer_sc;
+-	UCHAR pmk[LEN_PMK];
++	UCHAR pmk[LEN_MAX_PMK];
+ 	SAE_BN *peer_commit_scalar;
+ 	USHORT group;
+ 	INT8 sync;
+@@ -409,6 +409,7 @@ struct __SAE_INSTANCE {
+ 	UINT32 rejected_group; /* bitwise */
+ 	UINT8 support_group_idx;
+ 	VOID *wdev;
++	UINT8 pmk_len;
+ };
+ 
+ 
+diff --git a/mt_wifi/include/common/security/sec_cmm.h b/mt_wifi/include/common/security/sec_cmm.h
+--- a/mt_wifi/include/common/security/sec_cmm.h
++++ b/mt_wifi/include/common/security/sec_cmm.h
+@@ -232,7 +232,8 @@ enum RSN_FIELD {
+ 
+ #define IS_AKM_SHA384(_AKMMap)     (IS_AKM_SUITEB_SHA384(_AKMMap) \
+ 		|| IS_AKM_FT_WPA2_SHA384(_AKMMap)  \
+-		|| IS_AKM_SAE_EXT(_AKMMap))
++		|| IS_AKM_SAE_EXT(_AKMMap) \
++		|| IS_AKM_FT_SAE_EXT(_AKMMap))
+ 
+ typedef enum _SEC_CIPHER_MODE {
+ 	SEC_CIPHER_NONE,
+@@ -342,6 +343,7 @@ typedef enum _SEC_CIPHER_MODE {
+ 								  || IS_AKM_WPA3PSK((_Entry)->SecConfig.AKMMap) \
+ 									|| IS_AKM_DPP((_Entry)->SecConfig.AKMMap) \
+ 								  || IS_AKM_FT_SAE_SHA256((_Entry)->SecConfig.AKMMap) \
++								  || IS_AKM_FT_SAE_EXT((_Entry)->SecConfig.AKMMap) \
+ 								  || IS_AKM_OWE((_Entry)->SecConfig.AKMMap))
+ #endif /* DOT11R_FT_SUPPORT */
+ 
+@@ -683,6 +685,7 @@ enum {
+ #define AKM_APCLI_MASK     ((1 << SEC_AKM_WPA1PSK) \
+ 							| (1 << SEC_AKM_WPA2PSK)\
+ 							| (1 << SEC_AKM_SAE_SHA256)\
++							| (1 << SEC_AKM_SAE_EXT)\
+ 							| (1 << SEC_AKM_DPP) \
+ 							| (1 << SEC_AKM_OWE))
+ #endif /* APCLI_SUPPORT */
+diff --git a/mt_wifi/include/eht.h b/mt_wifi/include/eht.h
+--- a/mt_wifi/include/eht.h
++++ b/mt_wifi/include/eht.h
+@@ -405,6 +405,15 @@ uint16_t eht_build_multi_link_conn_req(
+ 	uint8_t *link_addr,
+ 	uint8_t *mld_addr,
+ 	u8 ch_band);
++uint16_t eht_build_multi_link_conn_owned(
++	struct wifi_dev *wdev,
++	uint8_t subtype,
++	uint8_t *ml_ie,
++	struct frag_ie_info *ml_frag_info,
++	uint8_t *t2l_ie,
++	uint8_t *link_addr,
++	uint8_t *mld_addr,
++	u8 ch_band, u32 *epoch);
+ 
+ void eht_update_peer_caps(
+ 	struct _MAC_TABLE_ENTRY *peer,
+diff --git a/mt_wifi/include/feature/ft/ft_cmm.h b/mt_wifi/include/feature/ft/ft_cmm.h
+--- a/mt_wifi/include/feature/ft/ft_cmm.h
++++ b/mt_wifi/include/feature/ft/ft_cmm.h
+@@ -166,6 +166,7 @@ typedef struct _FT_KDP_CTRL_BLOCK {
+ 
+ 	/* used to encrypt/decrypt the DS packet */
+ 	UCHAR CryptKey[100];
++	BOOLEAN CryptKeyValid;
+ } FT_KDP_CTRL_BLOCK;
+ 
+ /* FT RIC Control Block */
+diff --git a/mt_wifi/include/hif/mt_hif_pci.h b/mt_wifi/include/hif/mt_hif_pci.h
+--- a/mt_wifi/include/hif/mt_hif_pci.h
++++ b/mt_wifi/include/hif/mt_hif_pci.h
+@@ -36,6 +36,7 @@
+ #define FE_WIFI_TARFFIC_DONE	BIT(12)
+ #define FE_WIFI_TARFFIC_DONE_FAIL BIT(13)
+ #define FE_WIFI_WDMA_FAIL_RESET	BIT(14)
++#define FE_WIFI_L1SER_DONE	BIT(15)
+ #endif /* ERR_RECOVERY .*/
+ 
+ #ifdef ERR_RECOVERY
+diff --git a/mt_wifi/include/hw_ctrl.h b/mt_wifi/include/hw_ctrl.h
+--- a/mt_wifi/include/hw_ctrl.h
++++ b/mt_wifi/include/hw_ctrl.h
+@@ -896,6 +896,7 @@ void mtk_fe_reset_notifier_exit(struct physical_device *device);
+ #define MTK_FE_START_TRAFFIC	0x2007
+ #define MTK_FE_STOP_TRAFFIC_DONE_FAIL 0x2008
+ #define MTK_FE_START_RESET_INIT 0x2009
++#define MTK_WIFI_L1SER_DONE 0x200a
+ 
+ struct mtk_notifier_block {
+ 	struct notifier_block nb;
+@@ -923,6 +924,7 @@ typedef struct _ERR_RECOVERY_CTRL_T {
+ 	struct _RTMP_ADAPTER *ad;
+ #ifdef MTK_FE_RESET_RECOVER
+ 	atomic_t notify_fe;
++	atomic_t fe_reset_armed;
+ 	struct mtk_notifier_block mtk_nb;
+ #endif
+ } ERR_RECOVERY_CTRL_T, *P_ERR_RECOVERY_CTRL_T;
+diff --git a/mt_wifi/include/hw_ctrl/cmm_fw_uni_cmd.h b/mt_wifi/include/hw_ctrl/cmm_fw_uni_cmd.h
+--- a/mt_wifi/include/hw_ctrl/cmm_fw_uni_cmd.h
++++ b/mt_wifi/include/hw_ctrl/cmm_fw_uni_cmd.h
+@@ -940,6 +940,8 @@ struct GNU_PACKED UNI_CMD_BSSINFO_BCN_CRIT_UPD_T {
+ 	UINT32 u4BypassSeqHandleBmap;
+ 	UINT16 u2TimIeOffset[32];
+ 	UINT16 u2CapInfoOffset[32];
++	UINT8  ucNeedCritUpdEvent;
++	UINT8  aucReserved[3];
+ };
+ 
+ typedef INT32 (*PFN_BSSINFO_BCN_CRIT_UPD_HANDLE)(struct _RTMP_ADAPTER *pAd,
+@@ -978,12 +980,17 @@ struct GNU_PACKED UNI_CMD_BSSINFO_RECONF_ML_OFFSET_INFO_T {
+ };
+ 
+ /* BssInfo BCN AT2LM Expected duration (Tag 0x27) */
++#define UNI_CMD_BSSINFO_BCN_AT2LM_MAX_SET_NUM	3
++#define UNI_CMD_BSSINFO_BCN_AT2LM_MAX_11V_MBSS	32
++
+ struct GNU_PACKED UNI_CMD_BSSINFO_BCN_AT2LM_T {
+ 	UINT16 u2Tag;       /* Tag = 0x27 */
+ 	UINT16 u2Length;
+ 	UINT8 ucVldIdBitmap;
+ 	UINT8 Rsvd;
+-	UINT16 u2T2lmIeOffset[BSS_MNGR_MAX_AT2LM_SET_NUM];
++	UINT16 u2T2lmIeOffset[UNI_CMD_BSSINFO_BCN_AT2LM_MAX_SET_NUM];
++	UINT8 uc11vMbssVldIdBitmap[UNI_CMD_BSSINFO_BCN_AT2LM_MAX_11V_MBSS];
++	UINT16 u211vMbssT2lmIeOffset[UNI_CMD_BSSINFO_BCN_AT2LM_MAX_11V_MBSS];
+ };
+ 
+ /* ============== UNI_CMD_ID_BSSINFO End ============== */
+diff --git a/mt_wifi/include/hw_ctrl/cmm_fw_uni_event.h b/mt_wifi/include/hw_ctrl/cmm_fw_uni_event.h
+--- a/mt_wifi/include/hw_ctrl/cmm_fw_uni_event.h
++++ b/mt_wifi/include/hw_ctrl/cmm_fw_uni_event.h
+@@ -3832,6 +3832,7 @@ struct GNU_PACKED UNI_EVENT_ALL_STA_INFO_T {
+ #define UNI_EVENT_ALL_STA_TX_RATE_PER_EVENT                 70
+ #define UNI_EVENT_ALL_STA_TX_STAT_PER_EVENT                 120
+ #define UNI_EVENT_ALL_STA_TXRX_ADM_STAT_PER_EVENT           40
++#define UNI_EVENT_ALL_STA_TXRX_ADM_STAT_V2_PER_EVENT        25
+ #define UNI_EVENT_ALL_STA_TXRX_AIR_TIME_PER_EVENT           40
+ #define UNI_EVENT_ALL_STA_DATA_TX_RETRY_COUNT_PER_EVENT     180
+ #define UNI_EVENT_ALL_STA_GI_MODE_PER_EVENT                 180
+@@ -3902,6 +3903,14 @@ struct GNU_PACKED UNI_EVENT_ONE_STA_TXRX_ADM_STAT_T {
+ 	UINT_32 au4RxBytesAdm[MAX_ACCESS_CAT_NUM];
+ };
+ 
++struct GNU_PACKED UNI_EVENT_ONE_STA_TXRX_ADM_STAT_V2_T {
++	UINT_16 u2WlanIdx;
++	UINT_8  au1Reserved[2];
++	UINT_32 au4TxBytesAdm[MAX_ACCESS_CAT_NUM];
++	UINT_32 au4RxBytesAdm[MAX_ACCESS_CAT_NUM];
++	UINT_32 au4Mp6Extra[MAX_ACCESS_CAT_NUM];
++};
++
+ struct GNU_PACKED UNI_EVENT_ALL_STA_TXRX_ADM_STAT_T {
+ 	struct UNI_EVENT_ONE_STA_TXRX_ADM_STAT_T arTxRxAdmStatResult[UNI_EVENT_ALL_STA_TXRX_ADM_STAT_PER_EVENT];
+ };
+diff --git a/mt_wifi/include/hw_ctrl/physical_device.h b/mt_wifi/include/hw_ctrl/physical_device.h
+--- a/mt_wifi/include/hw_ctrl/physical_device.h
++++ b/mt_wifi/include/hw_ctrl/physical_device.h
+@@ -71,6 +71,9 @@ physical_device_get_first_mac_adapter(void *physical_dev);
+ struct _RTMP_ADAPTER *
+ physical_device_get_first_up_mac_adapter(void *physical_dev);
+ 
++int
++physical_device_get_active_mac_adapter_cnt(void);
++
+ void
+ physical_device_timer_list_add(
+ 	void *ph_dev_obj, void *pRsc, char *timer_name);
+@@ -94,5 +97,7 @@ physical_device_init_timer(
+ 	u8 Repeat,
+ 	char *timer_name);
+ 
++u32 physical_device_get_dev_num(void);
++
+ #endif  /* __PHYSICAL_DEVICE_H__ */
+ 
+diff --git a/mt_wifi/include/hw_ctrl/physical_device_workq.h b/mt_wifi/include/hw_ctrl/physical_device_workq.h
+--- a/mt_wifi/include/hw_ctrl/physical_device_workq.h
++++ b/mt_wifi/include/hw_ctrl/physical_device_workq.h
+@@ -40,7 +40,7 @@ void physical_device_workq_init(
+ 	void *physical_dev);
+ void physical_device_workq_exit(
+ 	void *physical_dev);
+-void physical_device_workq_add_job(
++bool physical_device_workq_add_job(
+ 	struct _RTMP_ADAPTER *mac_ad,
+ 	struct wifi_dev *wdev,
+ 	u32 tag_id,
+diff --git a/mt_wifi/include/hw_ctrl/ser_mngr.h b/mt_wifi/include/hw_ctrl/ser_mngr.h
+--- a/mt_wifi/include/hw_ctrl/ser_mngr.h
++++ b/mt_wifi/include/hw_ctrl/ser_mngr.h
+@@ -113,11 +113,20 @@ struct ser_cb_t {
+ 	UINT32 hw_id;
+ #ifdef MTK_FE_RESET_RECOVER
+ 	BOOLEAN need_reset;
++	BOOLEAN fe_l1ser_ack_pending;
+ #endif
++	UINT32 started_mask;
++	BOOLEAN terminal_failed;
++	UINT8 failed_state;
++	INT32 last_err;
+ 	UINT32 ser_times[SER_TIME_ID_END];
+ 	RALINK_TIMER_STRUCT ser_timer;
+ };
+ 
++VOID ser_latch_terminal_failure(struct ser_cb_t *ser_cb, UINT8 failed_state, INT32 err);
++BOOLEAN ser_is_terminal_failed(struct ser_cb_t *ser_cb);
++VOID ser_clear_terminal_failure(struct ser_cb_t *ser_cb);
++
+ typedef void (*ser_handler_t)(struct ser_cb_t *ser);
+ typedef void (*ser_dump_ser_stat_t)(struct _RTMP_ADAPTER *ad, UINT8 dump_all);
+ 
+@@ -177,9 +186,16 @@ int ser_get_all_pAd_by_chipid_hwid(
+ 	struct _RTMP_ADAPTER **ret_pAd_list,
+ 	UINT32 chip_id,
+ 	UINT32 hw_id);
++void ser_replay_pao_rmvl(
++	struct _RTMP_ADAPTER *pAd_list[],
++	int pAd_num,
++	UINT32 started_mask);
+ #ifdef MTK_FE_RESET_RECOVER
+ struct _RTMP_ADAPTER *ser_get_fe_pAd_by_mainpAd(
+ 	struct _RTMP_ADAPTER *ad);
++struct _RTMP_ADAPTER *ser_pick_active_pAd(
++	struct _RTMP_ADAPTER *pAd_list[],
++	int pAd_num);
+ #endif
+ 
+ void ser_dump_ser_stat(
+diff --git a/mt_wifi/include/hw_ctrl_npu_mcast.h b/mt_wifi/include/hw_ctrl_npu_mcast.h
+new file mode 100644
+--- /dev/null
++++ b/mt_wifi/include/hw_ctrl_npu_mcast.h
+@@ -0,0 +1,17 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef __HW_CTRL_NPU_MCAST_H__
++#define __HW_CTRL_NPU_MCAST_H__
++
++struct _RTMP_ADAPTER;
++struct _CR4_MCAST_ENTRY;
++
++void hw_ctrl_npu_mcast_init(void);
++void hw_ctrl_npu_mcast_exit(void);
++void hw_ctrl_npu_mcast_sync_dev_count(u32 dev_cnt);
++void hw_ctrl_npu_mcast_entry_add(struct _RTMP_ADAPTER *pAd,
++				 struct _CR4_MCAST_ENTRY *mcast_info);
++void hw_ctrl_npu_mcast_entry_del(struct _RTMP_ADAPTER *pAd,
++				 struct _CR4_MCAST_ENTRY *mcast_info);
++void hw_ctrl_npu_mcast_sta_del_async(u8 bssid, u16 hw_wcid, const u8 *sta_mac);
++
++#endif /* __HW_CTRL_NPU_MCAST_H__ */
+diff --git a/mt_wifi/include/ipv6.h b/mt_wifi/include/ipv6.h
+--- a/mt_wifi/include/ipv6.h
++++ b/mt_wifi/include/ipv6.h
+@@ -161,10 +161,19 @@ static inline BOOLEAN IPv6ExtHdrHandle(
+ 		break;
+ 
+ 	case IPV6_NEXT_HEADER_FRAGMENT:
++	{
++		UINT16 fragOffM = OS_NTOHS(get_unaligned((PUINT16)((PUCHAR)pExtHdr + 2)));
++
++		if ((fragOffM & 0xFFF9) != 0) {
++			nextProto = 0xFF;
++			status = FALSE;
++			break;
++		}
+ 		/* IPv6ExtFragmentHandle(); */
+ 		nextProto = pExtHdr->nextProto;
+ 		extLen = 8; /* The Fragment header length is fixed to 8 bytes. */
+ 		break;
++	}
+ 
+ 	case IPV6_NEXT_HEADER_AUTHENTICATION:
+ 		/*   IPV6_NEXT_HEADER_ENCAPSULATION: */
+diff --git a/mt_wifi/include/os/hwifi_mac.h b/mt_wifi/include/os/hwifi_mac.h
+--- a/mt_wifi/include/os/hwifi_mac.h
++++ b/mt_wifi/include/os/hwifi_mac.h
+@@ -385,7 +385,7 @@ enum MTK_MAC_MCU_DEST {
+  * @data: Point to cmd payload buffer head.
+  * @rx_data: Point to cmd response buffer head for rx response.
+  * @len: Indicate buffer size (in bytes) ready for tx.
+- * @rx_len: Indicate max rx response size (in bytes) ready for rx response.
++ * @rx_len: Input response capacity; output actual response length in bytes.
+  * @is_wait: Indicate if driver need to handle wait rsp.
+  * @dest: Indicate this cmd target destination see &enum MTK_MAC_MCU_DEST.
+  * @action: Indicate this cmd type see &enum MTK_MAC_MCU_ACTION.
+@@ -681,4 +681,10 @@ static inline void *mtk_find_physical_device(void *hw_dev)
+ 	return physical_device_find_physical_dev(hw_dev);
+ }
+ 
++struct napi_struct;
++
++/* Per-CPU active NAPI context helpers exported for mt_hwifi softirq poll. */
++void mtk_mac_set_active_rx_napi(struct napi_struct *napi);
++struct napi_struct *mtk_mac_get_active_rx_napi(void);
++
+ #endif
+diff --git a/mt_wifi/include/peer_linkup.h b/mt_wifi/include/peer_linkup.h
+new file mode 100644
+--- /dev/null
++++ b/mt_wifi/include/peer_linkup.h
+@@ -0,0 +1,33 @@
++#ifndef MT_PEER_LINKUP_H
++#define MT_PEER_LINKUP_H
++#include "sta_lifetime.h"
++#include <linux/refcount.h>
++
++/* One reference for AP post-processing and one for a queued operation. */
++struct peer_op {
++	refcount_t refs;
++	struct bmgr_link_owner owner;
++	u32 binding, sequence;
++	bool down;
++};
++
++enum peer_phase { PEER_QUEUED, PEER_RUNNING, PEER_DONE, PEER_CANCELLED };
++struct peer_command {
++	struct WIFI_SYS_CTRL sys;
++	struct peer_op *op;
++	int phase;
++	NDIS_STATUS result;
++};
++
++bool peer_retry_down(RTMP_ADAPTER *ad, const struct bmgr_link_owner *owner);
++bool peer_row_busy(RTMP_ADAPTER *ad, u16 wcid);
++struct peer_op *peer_begin(RTMP_ADAPTER *ad, MAC_TABLE_ENTRY *entry);
++struct peer_op *peer_begin_down(RTMP_ADAPTER *ad, MAC_TABLE_ENTRY *entry);
++bool peer_current(struct peer_op *op);
++void peer_put(struct peer_op *op);
++bool peer_ready(RTMP_ADAPTER *ad, MAC_TABLE_ENTRY *entry, u8 *addr);
++bool peer_publish(struct peer_op *op, MAC_TABLE_ENTRY *entry, bool success);
++UINT32 peer_enqueue(RTMP_ADAPTER *ad, struct WIFI_SYS_CTRL *sys, struct peer_op *op);
++INT ap_conn_act_pinned(struct wifi_dev *wdev, MAC_TABLE_ENTRY *entry, struct peer_op *op);
++INT peer_connect(struct wifi_dev *wdev, MAC_TABLE_ENTRY *entry, struct peer_op *op);
++#endif
+diff --git a/mt_wifi/include/qos.h b/mt_wifi/include/qos.h
+--- a/mt_wifi/include/qos.h
++++ b/mt_wifi/include/qos.h
+@@ -205,7 +205,7 @@ struct GNU_PACKED wapp_qos_action_frame {
+ 	u32 frmid;
+ 	u32 chan;
+ 	u32 frm_len;
+-	u8 frm[0];
++	u8 frm[];
+ };
+ 
+ struct GNU_PACKED classifier_header {
+diff --git a/mt_wifi/include/rt_os_util.h b/mt_wifi/include/rt_os_util.h
+--- a/mt_wifi/include/rt_os_util.h
++++ b/mt_wifi/include/rt_os_util.h
+@@ -238,6 +238,7 @@ VOID RtmpOsPktReserve(PNDIS_PACKET pNetPkt, UINT len);
+ VOID RtmpOsPktProtocolAssign(PNDIS_PACKET pNetPkt);
+ VOID RtmpOsPktInfPpaSend(PNDIS_PACKET pNetPkt);
+ VOID RtmpOsPktRcvHandle(PNDIS_PACKET pNetPkt, VOID *napi);
++VOID RtmpOsPktRcvHandleEx(PNDIS_PACKET pNetPkt, VOID *napi, BOOLEAN bypass_gro);
+ #ifdef CONFIG_FAST_NAT_SUPPORT
+ VOID RtmpOsPktNatMagicTag(PNDIS_PACKET pNetPkt);
+ #endif /*CONFIG_FAST_NAT_SUPPORT*/
+diff --git a/mt_wifi/include/rtmp.h b/mt_wifi/include/rtmp.h
+--- a/mt_wifi/include/rtmp.h
++++ b/mt_wifi/include/rtmp.h
+@@ -1186,8 +1186,9 @@ typedef struct _MT_MIB_BUCKET_MS {
+ 		char LLC_Len[2];													\
+ 		\
+ 		_pRemovedLLCSNAP = NULL;											\
+-		if (NdisEqualMemory(SNAP_802_1H, _pData, 6)  ||					 \
+-			NdisEqualMemory(SNAP_BRIDGE_TUNNEL, _pData, 6)) {				 \
++		if (((_DataSize) >= LENGTH_802_1_H) &&								\
++		    (NdisEqualMemory(SNAP_802_1H, _pData, 6)  ||					\
++		     NdisEqualMemory(SNAP_BRIDGE_TUNNEL, _pData, 6))) {				 \
+ 			PUCHAR pProto = _pData + 6;									 \
+ 			\
+ 			if ((NdisEqualMemory(IPX, pProto, 2) || NdisEqualMemory(APPLE_TALK, pProto, 2)) &&  \
+@@ -1562,6 +1563,7 @@ typedef struct {
+ typedef struct _FRAGMENT_FRAME {
+ 	PNDIS_PACKET pFragPacket;
+ 	ULONG RxSize;
++	ULONG HeaderRoom;
+ 	USHORT Sequence;
+ 	USHORT LastFrag;
+ 	ULONG Flags;		/* Some extra frame information. bit 0: LLC presented */
+@@ -8970,6 +8972,13 @@ NDIS_STATUS MiniportMMRequest(
+ 	IN UINT Length,
+ 	struct txs_callback_info_t *Callback);
+ 
++NDIS_STATUS MiniportAssocRequest(
++	IN struct _RTMP_ADAPTER *pAd,
++	IN UCHAR QueIdx,
++	IN UCHAR *pData,
++	IN UINT Length,
++	struct txs_callback_info_t *Callback);
++
+ VOID LowPowerDebug(
+ 	PRTMP_ADAPTER pAd,
+ 	PSTA_ADMIN_CONFIG pStaCfg);
+@@ -13201,6 +13210,8 @@ INT unregister_traffic_notifier(struct _RTMP_ADAPTER *ad, struct notify_entry *n
+ #define RESET_FRAGFRAME(_fragFrame) \
+ 	{								\
+ 		_fragFrame.RxSize = 0;		\
++		_fragFrame.HeaderRoom = 0;	\
++		_fragFrame.Header_802_3 = FALSE;	\
+ 		_fragFrame.Sequence = 0;	\
+ 		_fragFrame.LastFrag = 0;	\
+ 		_fragFrame.Flags = 0;		\
+diff --git a/mt_wifi/include/rtmp_def.h b/mt_wifi/include/rtmp_def.h
+--- a/mt_wifi/include/rtmp_def.h
++++ b/mt_wifi/include/rtmp_def.h
+@@ -1325,8 +1325,9 @@ enum _CNTL_MLME_EVENT {
+ #define MT2_MLME_TPC_REQ				(MAX_IEEE_STD_CATE + 13)
+ #define MT2_MLME_TPC_REQ_TIMEOUT		(MAX_IEEE_STD_CATE + 14)
+ #define MT2_MLME_DABS_CFG_TIMEOUT		(MAX_IEEE_STD_CATE + 15)
+-#define MT2_ACT_INVALID                 (MAX_IEEE_STD_CATE + 16)
+-#define MAX_ACT_MSG                     (MAX_IEEE_STD_CATE + 17)
++#define MT2_MLME_FT_RRB_ACTION          (MAX_IEEE_STD_CATE + 16)
++#define MT2_ACT_INVALID                 (MAX_IEEE_STD_CATE + 17)
++#define MAX_ACT_MSG                     (MAX_IEEE_STD_CATE + 18)
+ 
+ 
+ /* Category field */
+diff --git a/mt_wifi/include/sta_lifetime.h b/mt_wifi/include/sta_lifetime.h
+new file mode 100644
+--- /dev/null
++++ b/mt_wifi/include/sta_lifetime.h
+@@ -0,0 +1,96 @@
++#ifndef MTWIFI_LIFETIME_H
++#define MTWIFI_LIFETIME_H
++
++enum sta_trace_type {
++	ST_ALLOC, ST_CLEAR, ST_BUSY, ST_FULL, ST_BIND, ST_ASSOC, ST_REASSOC,
++	ST_M1, ST_M3, ST_RETRY, ST_TIMEOUT1, ST_TIMEOUT3, ST_DONE,
++	ST_DEAUTH, ST_CLASS3, ST_PN_SAMPLE, ST_STALE,
++	ST_MLD_GET, ST_MLD_DEL, ST_MLD_PUT, ST_LINK_FAIL, ST_RETRY_DEFER, ST_UNLINK_FAIL,
++	ST_DEL_QUEUED, ST_DEL_FINISH, ST_DEL_SUBMIT_FAIL, ST_DEL_RECOVER,
++	ST_MLD_RETRY, ST_MLD_FAILED,
++	ST_UNLINK_DEFER, ST_UNLINK_RECOVER, ST_UNLINK_EXHAUST,
++	ST_MLD_REMOVE_QUEUED, ST_MLD_REMOVE_STALE,
++	ST_MLD_REMOVE_DONE, ST_MLD_REMOVE_FAIL,
++	ST_PPE_LINK_FLUSH_REQ, ST_PPE_MLD_FLUSH_REQ,
++	ST_PEER_QUEUE, ST_PEER_EXEC, ST_PEER_DONE, ST_PEER_TIMEOUT, ST_PEER_READY,
++	ST_ASSOC_SUBMIT_FAIL, ST_ASSOC_HW_SUBMIT, ST_ASSOC_HW_FAIL,
++	ST_COUNT
++};
++
++struct bmgr_link_owner {
++	u64 instance;
++	u32 epoch, serial, allocation;
++	u16 idx, wcid;
++	u8 link, dev, addr[6];
++};
++u32 bmgr_link_serial(u16 idx, u8 link);
++bool bmgr_link_current(const struct bmgr_link_owner *owner);
++int bmgr_remove_link_owned(const struct bmgr_link_owner *owner);
++
++/* Private workqueue payload. Copy out of the byte buffer before access. */
++struct sta_delete_token {
++	u64 owner;
++	u32 allocation, epoch, binding;
++	u16 wcid;
++	u8 addr[6];
++	u8 dev;
++};
++
++/* dev_idx is only local to a physical device. Keep Vendor IDs unchanged. */
++#ifdef HWIFI_SUPPORT
++u64 sta_domain_instance(struct _RTMP_ADAPTER *ad);
++bool sta_recovery_ready(struct _RTMP_ADAPTER *ad, const struct bmgr_link_owner *owner, void *priv);
++int sta_recover_unlink(struct _RTMP_ADAPTER *ad, const struct bmgr_link_owner *owner, void *priv);
++void sta_commit_unlink(struct _RTMP_ADAPTER *ad, const struct bmgr_link_owner *owner);
++u8 sta_domain(struct _RTMP_ADAPTER *ad);
++int wpa_retry_domain_init(unsigned int dev);
++void wpa_retry_domain_exit(unsigned int dev);
++struct _RTMP_ADAPTER *sta_domain_pin(u8 dev);
++void sta_domain_put(u8 dev);
++void sta_domain_retire(struct _RTMP_ADAPTER *ad);
++bool sta_domain_stopping(struct _RTMP_ADAPTER *ad);
++void sta_domain_stop(struct _RTMP_ADAPTER *ad);
++void sta_quiesce_jobs(struct _RTMP_ADAPTER *ad);
++int sta_domain_attach(struct _RTMP_ADAPTER *ad);
++void sta_domain_detach(struct _RTMP_ADAPTER *ad);
++#define STA_DOMAINS U8_MAX
++#else
++#define sta_domain(ad) (((struct _RTMP_ADAPTER *)(ad))->dev_idx)
++#define STA_DOMAINS MAX_NUM_OF_INF
++#define sta_domain_instance(ad) 0
++#endif
++void sta_owner_publish(struct _RTMP_ADAPTER *ad, u16 wcid, u16 mld, u8 link, bool allocate);
++u32 sta_allocation_id(unsigned int dev, u16 wcid);
++u32 sta_binding_id(unsigned int dev, u16 wcid);
++u32 sta_mld_epoch(unsigned int dev, u16 wcid, u16 idx);
++u64 sta_delete_owner_claim(unsigned int dev, u16 wcid);
++bool sta_delete_owner_matches(unsigned int dev, u16 wcid, u64 owner);
++bool sta_delete_owner_finish(unsigned int dev, u16 wcid, u64 owner);
++u8 sta_delete_queued(struct _RTMP_ADAPTER *ad, u16 wcid, u8 *addr,
++	u8 dev, u32 allocation, u32 epoch, u32 binding);
++struct _MAC_TABLE_ENTRY;
++void wpa_retry_reset(struct _RTMP_ADAPTER *ad, struct _MAC_TABLE_ENTRY *entry, bool start);
++void wpa_retry_arm(struct _RTMP_ADAPTER *ad, struct _MAC_TABLE_ENTRY *entry, unsigned long ms);
++void wpa_retry_drain(struct _RTMP_ADAPTER *ad);
++bool sta_unlink_busy(struct _RTMP_ADAPTER *ad, u16 wcid);
++bool sta_retry_unlink(struct _RTMP_ADAPTER *ad, u16 wcid, const u8 *addr);
++void sta_trace_init(void);
++void sta_trace_exit(void);
++void sta_trace_record(unsigned int dev, u8 band, u16 wcid,
++	enum sta_trace_type type, u32 value, u16 mld, u8 link,
++	u8 state, u8 msg, u8 retries);
++void sta_trace_record_mld_owner(unsigned int dev, u8 band,
++	const struct bmgr_link_owner *owner, enum sta_trace_type type,
++	u32 value);
++
++#define STA_OWNER_TRACE(ad, owner, type, value) \
++	sta_trace_record_mld_owner(sta_domain(ad), (ad)->band_idx, owner, type, value)
++
++#define STA_TRACE(ad, id, type, value, mld, link) \
++	sta_trace_record(sta_domain(ad), (ad)->band_idx, id, type, value, \
++		mld, link, 0, 0, 0)
++#define STA_WPA_TRACE(ad, entry, type, reason, hs) \
++	sta_trace_record(sta_domain(ad), (ad)->band_idx, (entry)->wcid, \
++		type, reason, U16_MAX, U8_MAX, (hs)->WpaState, \
++		(hs)->MsgType, (hs)->MsgRetryCounter)
++#endif
+diff --git a/mt_wifi/include/wnm.h b/mt_wifi/include/wnm.h
+--- a/mt_wifi/include/wnm.h
++++ b/mt_wifi/include/wnm.h
+@@ -474,6 +474,7 @@ enum WNM_NOTIFY_STATE {
+ enum WNM_NOTIFY_EVENT {
+ 	WNM_NOTIFY_REQ,
+ 	WNM_NOTIFY_RSP,
++	WNM_NOTIFY_RSP_TIMEOUT,
+ 	MAX_WNM_NOTIFY_MSG,
+ };
+ 

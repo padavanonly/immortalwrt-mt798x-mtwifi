@@ -1,0 +1,125 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 13:55:38 +0800
+Subject: [PATCH] mt_wifi7: bound automatic ICV error diagnostics in RX path
+
+Remove the per-frame INFO printk inside BARecEntry RxReRingLock in
+mt7992_extra_action(), drop automatic WTBL/OMAC/RxBlk dumps on ICV errors
+in rtmp_chk_rx_err() and header_packet_process() (which stalled RX for
+~950 ms and could re-trigger after Set_ResetStatCounter_Proc resets
+Counters8023), and replace the ICV path in header_packet_process() with
+a ratelimited single-line summary for non-HTC errors while preserving all
+protocol exceptions, AAD_OM state transitions, counters, and packet
+release semantics.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/mt_wifi/chip/mt7992/mt7992.c
++++ b/mt_wifi/chip/mt7992/mt7992.c
+@@ -12105,9 +12105,6 @@
+ 		NdisAcquireSpinLock(&pBAEntry->RxReRingLock);
+ 
+ 		if (RX_BLK_TEST_FLAG(pRxBlk, fRX_ICV_ERR)) {
+-			MTWF_DBG(ad, DBG_CAT_PROTO, CATPROTO_BA, DBG_LVL_INFO,
+-				"ICV ERR! wcid=%d TID=%u SN=%u PN=%llx ErrFlags=0x%x Flags=0x%x\n",
+-				pRxBlk->wcid, pRxBlk->TID, pRxBlk->SN, pRxBlk->CCMP_PN, pRxBlk->ErrFlags, pRxBlk->Flags);
+ 			/*
+ 			 * Never disable hardware PN replay checking or clear
+ 			 * PN/old-packet error flags on bad-ICV frames.
+--- a/mt_wifi/common/cmm_data.c
++++ b/mt_wifi/common/cmm_data.c
+@@ -4778,7 +4778,6 @@
+ 						MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_BA, DBG_LVL_WARN,
+ 							"@ICV Error, AAD_OM triggered by error? wcid=%u HTC_ICVErrCnt=%d",
+ 						pRxBlk->wcid, pEntry->HTC_ICVErrCnt);
+-						asic_dump_wtbl_info(pAd, pRxBlk->wcid);
+ 						pEntry->HTC_AAD_OM_Force = 0;
+ 						pEntry->HTC_ICVErrCnt = 0;
+ 						pEntry->HTC_AAD_OM_False_Trigger = 1;
+@@ -4834,9 +4833,6 @@
+ 				asic_dump_rmac_info_for_ICVERR(pAd, pRxBlk->rmac_info);
+ 			}
+ 
+-			if (DebugLevel >= DBG_LVL_INFO)
+-				dump_rxblk(pAd, pRxBlk);
+-
+ 			return NDIS_STATUS_FAILURE;
+ 		}
+ 
+@@ -6531,7 +6527,6 @@
+ 
+ 	/* Check for all RxD errors */
+ 	if (rtmp_chk_rx_err(pAd, pRxBlk) != NDIS_STATUS_SUCCESS) {
+-		BOOLEAN bDump = TRUE;
+ 		pAd->Counters8023.RxErrors++;
+ 
+ 		/* Filter out the temporary No Key case ICV Error :
+@@ -6539,48 +6534,34 @@
+ 		* ex: "wpa_cli -i apcli0 reasso"
+ 		*/
+ 		if (RX_BLK_TEST_FLAG(pRxBlk, fRX_ICV_ERR)) {
++			static DEFINE_RATELIMIT_STATE(icv_rx_err_rs, 10 * HZ, 5);
+ 			MAC_TABLE_ENTRY *pEntry = NULL;
+-			struct hdev_ctrl *ctrl = pAd->hdev_ctrl;
+-			struct _RTMP_CHIP_DBG *chip_dbg = hc_get_chip_dbg(ctrl);
++			BOOLEAN bQuiet = FALSE;
+ 
+ 			if (VALID_UCAST_ENTRY_WCID(pAd, pRxBlk->wcid))
+ 				pEntry = entry_get(pAd, pRxBlk->wcid);
+ 
+-			if (pEntry) {
+-				if ((IS_ENTRY_CLIENT(pEntry) || IS_ENTRY_PEER_AP(pEntry) || IS_ENTRY_REPEATER(pEntry))
+-					&& IS_CIPHER_NONE(pEntry->SecConfig.PairwiseCipher))
+-					bDump = FALSE;
+-				else {
+-					/* dump AKM, cipher, and WTBL */
+-					if (pAd->Counters8023.RxErrors <= 3) {
+-						MTWF_DBG(pAd, DBG_CAT_SEC, CATSEC_KEY, DBG_LVL_NOTICE,
+-							"wcid(%d), AKM(%d), PairwiseCipher(%d)\n", pRxBlk->wcid, pEntry->SecConfig.AKMMap, pEntry->SecConfig.PairwiseCipher);
+-						/* WTBL */
+-						asic_dump_wtbl_info(pAd, pRxBlk->wcid);
+-						/* DUMP UWTBL.Own MLD Addr */
+-						if (chip_dbg->dump_wtbl_mlo_omac)
+-							chip_dbg->dump_wtbl_mlo_omac(pAd, pRxBlk->wcid);
+-					}
+-				}
+-			} else if (IS_WCID_VALID(pAd, pRxBlk->wcid)) {
+-				/* for BMC wcid case */
+-				if (pAd->Counters8023.RxErrors <= 3) {
+-					/* WTBL */
+-					asic_dump_wtbl_info(pAd, pRxBlk->wcid);
+-					/* DUMP UWTBL.Own MLD Addr */
+-					if (chip_dbg->dump_wtbl_mlo_omac)
+-						chip_dbg->dump_wtbl_mlo_omac(pAd, pRxBlk->wcid);
+-				}
+-			}
+-		}
++			if (pEntry &&
++			    (IS_ENTRY_CLIENT(pEntry) || IS_ENTRY_PEER_AP(pEntry) || IS_ENTRY_REPEATER(pEntry)) &&
++			    IS_CIPHER_NONE(pEntry->SecConfig.PairwiseCipher))
++				bQuiet = TRUE;
+ 
+-		if (bDump == TRUE) {
+-			MTWF_DBG(pAd, DBG_CAT_RX, CATRX_RXINFO, DBG_LVL_ERROR,
+-				"CheckRxError, wcid(%d)!\n", pRxBlk->wcid);
+-			/* dump rx packet */
+-			if (pAd->Counters8023.RxErrors <= 3)
+-				dump_rxblk(pAd, pRxBlk);
++			if (!bQuiet && !(pRxBlk->pRxInfo && pRxBlk->pRxInfo->HTC == 1) &&
++			    __ratelimit(&icv_rx_err_rs))
++				MTWF_DBG(pAd, DBG_CAT_RX, CATRX_RXINFO, DBG_LVL_WARN,
++					"Drop ICV error RX pkt: wcid=%u link_wcid=%u band=%u link_band=%u htc=%u rx_errs=%lu\n",
++					pRxBlk->wcid, pRxBlk->link_wcid, pRxBlk->band, pRxBlk->link_band,
++					pRxBlk->pRxInfo ? pRxBlk->pRxInfo->HTC : 0,
++					(unsigned long)pAd->Counters8023.RxErrors);
++
++			return NDIS_STATUS_INVALID_DATA;
+ 		}
++
++		MTWF_DBG(pAd, DBG_CAT_RX, CATRX_RXINFO, DBG_LVL_ERROR,
++			"CheckRxError, wcid(%d)!\n", pRxBlk->wcid);
++		/* dump rx packet */
++		if (pAd->Counters8023.RxErrors <= 3)
++			dump_rxblk(pAd, pRxBlk);
+ 		return NDIS_STATUS_INVALID_DATA;
+ 	}
+ 	return NDIS_STATUS_SUCCESS;
