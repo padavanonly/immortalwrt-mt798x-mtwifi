@@ -1,11 +1,15 @@
 #!/bin/sh
 # Copyright (C) 2023 Siriling <siriling@qq.com>
 
-#脚本目录
-SCRIPT_DIR="/usr/share/modem"
-source "${SCRIPT_DIR}/modem_debug.sh"
+# Script directory
+SCRIPT_DIR="${MODEM_SHARE_DIR:-/usr/share/modem}"
+. "${SCRIPT_DIR}/modem_debug.sh"
 
-#发送at命令
-# $1 AT串口
-# $2 AT命令
-at "$1" "$2"
+# Send AT command
+# [--expect-ok] <AT serial port> <AT command>
+if [ "$1" = "--expect-ok" ]; then
+	shift
+	at_set "$1" "$2"
+else
+	at "$1" "$2"
+fi
