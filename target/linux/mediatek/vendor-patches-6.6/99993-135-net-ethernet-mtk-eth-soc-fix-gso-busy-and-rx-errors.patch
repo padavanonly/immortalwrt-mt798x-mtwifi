@@ -1,0 +1,44 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] net: ethernet: mtk_eth_soc: drop segmented GSO on full ring and stop counting rx csum in rx_errors
+
+When software GSO segmentation already ran (tx_list != orig_skb), the original
+skb destructor has been stripped; freeing segs and returning NETDEV_TX_BUSY
+leaves an invalid skb requeued. Jump to drop_prepared to free segs and orig_skb
+and return NETDEV_TX_OK instead. Also exclude hw rx_checksum_errors from
+storage->rx_errors and restore storage->rx_errors as rx_length_errors +
+rx_over_errors + rx_crc_errors after the u64_stats retry loop.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -1797,10 +1797,12 @@
+ 			hw_stats->rx_long_errors;
+ 		storage->rx_over_errors = hw_stats->rx_overflow;
+ 		storage->rx_crc_errors = hw_stats->rx_fcs_errors;
+-		storage->rx_errors = hw_stats->rx_checksum_errors;
+ 		storage->tx_aborted_errors = hw_stats->tx_skip;
+ 	} while (u64_stats_fetch_retry(&hw_stats->syncp, start));
+ 
++	storage->rx_errors = storage->rx_length_errors +
++			     storage->rx_over_errors +
++			     storage->rx_crc_errors;
+ 	storage->tx_errors = dev->stats.tx_errors;
+ 	storage->rx_dropped = dev->stats.rx_dropped;
+ 	storage->tx_dropped = dev->stats.tx_dropped;
+@@ -2528,13 +2530,9 @@
+ 			atomic_inc(&ring->full_count);
+ 			if (MTK_HAS_CAPS(eth->soc->caps, MTK_QDMA))
+ 				mtk_qdma_flush_tx(eth, ring);
++			if (tx_list != orig_skb)
++				goto drop_prepared;
+ 			spin_unlock(&eth->page_lock);
+-			if (tx_list != orig_skb) {
+-				skb_list_walk_safe(tx_list, seg, next) {
+-					skb_mark_not_on_list(seg);
+-					dev_kfree_skb_any(seg);
+-				}
+-			}
+ 			return NETDEV_TX_BUSY;
+ 		}
+ 		netif_tx_wake_all_queues(dev);

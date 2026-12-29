@@ -1,0 +1,102 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] net: ethernet: mtk_hnat: fix static_entry MAC sscanf bounds and validation
+
+Zero-initialize dmac_str/smac_str, tighten the four %18s pairs to %17s to fit
+18-byte buffers including NUL, replace the hand-rolled parser with mac_pton(),
+and drop the unused hnat_char2hex/hnat_parse_mac helpers.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_debugfs.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_debugfs.c
+@@ -3792,31 +3792,6 @@
+ 	return hash;
+ }
+ 
+-static u32 hnat_char2hex(const char c)
+-{
+-	switch (c) {
+-	case '0'...'9':
+-		return 0x0 + (c - '0');
+-	case 'a'...'f':
+-		return 0xa + (c - 'a');
+-	case 'A'...'F':
+-		return 0xa + (c - 'A');
+-	default:
+-		pr_info("MAC format error\n");
+-		return 0;
+-	}
+-}
+-
+-static void hnat_parse_mac(char *str, char *mac)
+-{
+-	int i;
+-
+-	for (i = 0; i < ETH_ALEN; i++) {
+-		mac[i] = (hnat_char2hex(str[i * 3]) << 4) +
+-			 (hnat_char2hex(str[i * 3 + 1]));
+-	}
+-}
+-
+ static void hnat_static_entry_help(void)
+ {
+ 	pr_info("-------------------- Usage --------------------\n");
+@@ -3864,7 +3839,8 @@
+ 				       size_t count, loff_t *data)
+ {
+ 	struct foe_entry *foe, entry = { 0 };
+-	char buf[256], dmac_str[18], smac_str[18], dmac[6], smac[6];
++	char buf[256], dmac_str[18] = { 0 }, smac_str[18] = { 0 };
++	u8 dmac[ETH_ALEN], smac[ETH_ALEN];
+ 	int len, hash, coll = 0;
+ 	u32 ppe_id = 0;
+ #if defined(CONFIG_MEDIATEK_NETSYS_V3)
+@@ -3893,7 +3869,7 @@
+ 	if (entry.ipv4_hnapt.bfib1.pkt_type == IPV4_HNAPT) {
+ #if defined(CONFIG_MEDIATEK_NETSYS_V3)
+ 		if (sscanf(buf,
+-			"%5d %8x %8x %8x %hx %hx %8x %8x %8x %hx %hx %18s %18s %4x %4x %4x",
++			"%5d %8x %8x %8x %hx %hx %8x %8x %8x %hx %hx %17s %17s %4x %4x %4x",
+ 			&hash,
+ 			&entry.ipv4_hnapt.info_blk1,
+ 			&entry.ipv4_hnapt.sip,
+@@ -3921,7 +3897,7 @@
+ 		entry.ipv4_hnapt.cdrt_id = cdrt_id;
+ #else
+ 		if (sscanf(buf,
+-			"%5d %8x %8x %8x %hx %hx %8x %8x %8x %hx %hx %18s %18s",
++			"%5d %8x %8x %8x %hx %hx %8x %8x %8x %hx %hx %17s %17s",
+ 			&hash,
+ 			&entry.ipv4_hnapt.info_blk1,
+ 			&entry.ipv4_hnapt.sip,
+@@ -3944,7 +3920,7 @@
+ 	} else if (entry.ipv4_hnapt.bfib1.pkt_type == IPV6_5T_ROUTE) {
+ #if defined(CONFIG_MEDIATEK_NETSYS_V3)
+ 		if (sscanf(buf,
+-			"%5d %8x %8x%8x%8x%8x %8x%8x%8x%8x %hx %hx %8x %18s %18s %4x %4x %4x",
++			"%5d %8x %8x%8x%8x%8x %8x%8x%8x%8x %hx %hx %8x %17s %17s %4x %4x %4x",
+ 			&hash,
+ 			&entry.ipv6_5t_route.info_blk1,
+ 			&entry.ipv6_5t_route.ipv6_sip0,
+@@ -3974,7 +3950,7 @@
+ 		entry.ipv6_5t_route.cdrt_id = cdrt_id;
+ #else
+ 		if (sscanf(buf,
+-			"%5d %8x %8x%8x%8x%8x %8x%8x%8x%8x %hx %hx %8x %18s %18s",
++			"%5d %8x %8x%8x%8x%8x %8x%8x%8x%8x %hx %hx %8x %17s %17s",
+ 			&hash,
+ 			&entry.ipv6_5t_route.info_blk1,
+ 			&entry.ipv6_5t_route.ipv6_sip0,
+@@ -4002,8 +3978,10 @@
+ 	}
+ 
+ 
+-	hnat_parse_mac(smac_str, smac);
+-	hnat_parse_mac(dmac_str, dmac);
++	if (!mac_pton(dmac_str, dmac) || !mac_pton(smac_str, smac)) {
++		pr_info("MAC format error\n");
++		return -EINVAL;
++	}
+ 	if (entry.ipv4_hnapt.bfib1.pkt_type == IPV4_HNAPT) {
+ 		entry.ipv4_hnapt.dmac_hi = swab32(*((u32 *)dmac));
+ 		entry.ipv4_hnapt.dmac_lo = swab16(*((u16 *)&dmac[4]));
