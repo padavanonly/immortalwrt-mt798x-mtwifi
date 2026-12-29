@@ -1,0 +1,693 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 16:00:00 +0800
+Subject: [PATCH] mt_wifi: consolidate hw_ctrl, Andes MCU, WAPP, and warp_proxy plug-in
+
+Consolidate hw_ctrl basic/SER/hdev updates, Andes MCU command handling,
+WAPP hardening, and warp_proxy/whnat plug-in fixes.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+diff --git a/mt_wifi/embedded/hw_ctrl/hdev_ctrl.c b/mt_wifi/embedded/hw_ctrl/hdev_ctrl.c
+--- a/mt_wifi/embedded/hw_ctrl/hdev_ctrl.c
++++ b/mt_wifi/embedded/hw_ctrl/hdev_ctrl.c
+@@ -2221,7 +2221,7 @@ UINT32 hc_get_asic_cap(void *hdev_ctrl)
+ /*
+ *
+ */
+-VOID hc_set_mac_cap(void *hdev_ctrl, UINT32 caps)
++VOID hc_set_mac_cap(void *hdev_ctrl, enum MAC_CAP caps)
+ {
+ 	struct hdev_ctrl *ctrl = hdev_ctrl;
+ 
+@@ -2231,7 +2231,7 @@ VOID hc_set_mac_cap(void *hdev_ctrl, UINT32 caps)
+ /*
+ *
+ */
+-VOID hc_set_phy_cap(void *hdev_ctrl, UINT32 caps)
++VOID hc_set_phy_cap(void *hdev_ctrl, enum PHY_CAP caps)
+ {
+ 	struct hdev_ctrl *ctrl = hdev_ctrl;
+ 
+@@ -2871,7 +2871,7 @@ UINT8 hif_get_tx_res_num(VOID *hdev_ctrl)
+ 	if (ops->get_tx_res_num)
+ 		return ops->get_tx_res_num(hc_get_hif_ctrl(hdev_ctrl));
+ 
+-		MTWF_DBG(NULL, DBG_CAT_HIF, DBG_SUBCAT_ALL, DBG_LVL_ERROR,
++	MTWF_DBG(NULL, DBG_CAT_HIF, DBG_SUBCAT_ALL, DBG_LVL_ERROR,
+ 		"not support !\n");
+ 	return 0;
+ }
+@@ -2886,7 +2886,7 @@ UINT8 hif_get_rx_res_num(VOID *hdev_ctrl)
+ 	if (ops->get_rx_res_num)
+ 		return ops->get_rx_res_num(hc_get_hif_ctrl(hdev_ctrl));
+ 
+-		MTWF_DBG(NULL, DBG_CAT_HIF, DBG_SUBCAT_ALL, DBG_LVL_ERROR,
++	MTWF_DBG(NULL, DBG_CAT_HIF, DBG_SUBCAT_ALL, DBG_LVL_ERROR,
+ 		"not support !\n");
+ 	return 0;
+ }
+diff --git a/mt_wifi/embedded/hw_ctrl/hw_ctrl.c b/mt_wifi/embedded/hw_ctrl/hw_ctrl.c
+--- a/mt_wifi/embedded/hw_ctrl/hw_ctrl.c
++++ b/mt_wifi/embedded/hw_ctrl/hw_ctrl.c
+@@ -1216,13 +1216,16 @@ NTSTATUS HwRecoveryFromError(RTMP_ADAPTER *pAd)
+ 				ErrRecoverySetStopRxDMA(pErrRecoveryCtrl, TRUE);
+ #endif
+ #ifdef MTK_FE_RESET_RECOVER
+-			if (atomic_read(&pErrRecoveryCtrl->notify_fe)) {
++			if (atomic_xchg(&pErrRecoveryCtrl->notify_fe, 0)) {
+ 				/*ser triggered by fe, need to wait fe reset*/
+-				atomic_set(&pErrRecoveryCtrl->notify_fe, 0);
+-				rtnl_lock();
+-				call_netdevice_notifiers(MTK_WIFI_RESET_DONE, pAd->net_dev);
+-				rtnl_unlock();
+-				wait_for_completion(&pErrRecoveryCtrl->fe_reset_done);
++				mtk_fe_reset_queue_ack(pAd, MTK_FE_ACK_RESET_DONE);
++				if (!wait_for_completion_timeout(&pErrRecoveryCtrl->fe_reset_done,
++								 msecs_to_jiffies(5000))) {
++					MTWF_DBG(pAd, DBG_CAT_HW, CATHW_SER, DBG_LVL_ERROR,
++						 "wait for fe_reset_done timeout, continue SER\n");
++					atomic_set(&pErrRecoveryCtrl->fe_reset_armed, 0);
++					atomic_set(&pErrRecoveryCtrl->fe_l1ser_ack_pending, 0);
++				}
+ 			}
+ #endif
+ 			AsicGetTsfTime(pAd, &Highpart, &Lowpart, HW_BSSID_0);
+@@ -1303,6 +1306,12 @@ NTSTATUS HwRecoveryFromError(RTMP_ADAPTER *pAd)
+ 			AsicGetTsfTime(pAd, &Highpart, &Lowpart, HW_BSSID_0);
+ 			pSerTimes[SER_TIME_ID_T7] = Lowpart;
+ 			ErrRecoveryEndDriverRestore(pAd);
++#ifdef MTK_FE_RESET_RECOVER
++			if (atomic_xchg(&pErrRecoveryCtrl->fe_l1ser_ack_pending, 0)) {
++				atomic_set(&pErrRecoveryCtrl->fe_reset_armed, 0);
++				mtk_fe_reset_queue_ack(pAd, MTK_FE_ACK_L1SER_DONE);
++			}
++#endif
+ 
+ 			/* send BAR to all STAs */
+ 			ba_refresh_bar_all(pAd);
+@@ -1749,6 +1758,9 @@ static NTSTATUS HwCtrlGetTxStatistic(RTMP_ADAPTER *pAd, HwCmdQElmt *CMDQelmt)
+ 	UCHAR valid_num = 0;
+ 	TX_STAT_STRUC *p_temp = NULL, *pTxStat_cmd = NULL;
+ 
++	if (!pTxStat || num == 0)
++		return NDIS_STATUS_SUCCESS;
++
+ 	os_alloc_mem_suspend(pAd, (UCHAR **)&pTxStat_cmd, num * sizeof(TX_STAT_STRUC));
+ 
+ 	if (!pTxStat_cmd) {
+@@ -1789,7 +1801,8 @@ static NTSTATUS HwCtrlGetTxStatistic(RTMP_ADAPTER *pAd, HwCmdQElmt *CMDQelmt)
+ 		valid_num++;
+ 
+ 	}
+-	mt_cmd_get_sta_tx_statistic(pAd, pTxStat_cmd, valid_num);
++	if (valid_num > 0)
++		mt_cmd_get_sta_tx_statistic(pAd, pTxStat_cmd, valid_num);
+ 
+ 	if (pTxStat_cmd)
+ 		os_free_mem(pTxStat_cmd);
+diff --git a/mt_wifi/embedded/hw_ctrl/hw_ctrl_basic.c b/mt_wifi/embedded/hw_ctrl/hw_ctrl_basic.c
+--- a/mt_wifi/embedded/hw_ctrl/hw_ctrl_basic.c
++++ b/mt_wifi/embedded/hw_ctrl/hw_ctrl_basic.c
+@@ -384,35 +384,162 @@ INT radar_task_exit(RTMP_ADAPTER *pAd)
+ 
+ #ifdef MTK_FE_RESET_RECOVER
+ 
++static void mtk_fe_ack_work_fn(struct work_struct *work)
++{
++	P_ERR_RECOVERY_CTRL_T pErrRecoveryCtrl =
++		container_of(work, ERR_RECOVERY_CTRL_T, fe_ack_work);
++	RTMP_ADAPTER *pAd = pErrRecoveryCtrl->mtk_nb.priv;
++	unsigned int mask = atomic_xchg(&pErrRecoveryCtrl->fe_ack_mask, 0);
++
++	if (!mask || atomic_read(&pErrRecoveryCtrl->fe_exiting) || !pAd || !pAd->net_dev)
++		return;
++
++	rtnl_lock();
++	if (!atomic_read(&pErrRecoveryCtrl->fe_exiting) && pAd->net_dev) {
++		if (mask & MTK_FE_ACK_RESET_DONE)
++			call_netdevice_notifiers(MTK_WIFI_RESET_DONE, pAd->net_dev);
++		if (mask & MTK_FE_ACK_L1SER_DONE)
++			call_netdevice_notifiers(MTK_WIFI_L1SER_DONE, pAd->net_dev);
++	}
++	rtnl_unlock();
++}
++
++void mtk_fe_reset_queue_ack(struct _RTMP_ADAPTER *pAd, unsigned int ack_bits)
++{
++	P_ERR_RECOVERY_CTRL_T pErrRecoveryCtrl;
++
++	if (!pAd || !ack_bits)
++		return;
++
++	pErrRecoveryCtrl = &pAd->ErrRecoveryCtl;
++	if (atomic_read(&pErrRecoveryCtrl->fe_exiting))
++		return;
++
++	atomic_or(ack_bits, &pErrRecoveryCtrl->fe_ack_mask);
++	schedule_work(&pErrRecoveryCtrl->fe_ack_work);
++}
++
++void mtk_fe_reset_abort(struct _RTMP_ADAPTER *pAd)
++{
++	P_ERR_RECOVERY_CTRL_T pErrRecoveryCtrl;
++	unsigned int ack = 0;
++
++	if (!pAd)
++		return;
++
++	pErrRecoveryCtrl = &pAd->ErrRecoveryCtl;
++	if (atomic_xchg(&pErrRecoveryCtrl->notify_fe, 0))
++		ack |= MTK_FE_ACK_RESET_DONE;
++	if (atomic_xchg(&pErrRecoveryCtrl->fe_l1ser_ack_pending, 0))
++		ack |= MTK_FE_ACK_L1SER_DONE;
++	atomic_set(&pErrRecoveryCtrl->fe_reset_armed, 0);
++	complete_all(&pErrRecoveryCtrl->fe_reset_done);
++	if (ack)
++		mtk_fe_reset_queue_ack(pAd, ack);
++}
++
+ static int mtk_fe_event(struct notifier_block *this, unsigned long event, void *ptr)
+ {
+ 	struct mtk_notifier_block *nb = (struct mtk_notifier_block *)this;
+-	RTMP_ADAPTER *pAd = nb->priv;
+-	P_ERR_RECOVERY_CTRL_T pErrRecoveryCtrl = &pAd->ErrRecoveryCtl;
+-#ifdef WIFI_UNIFIED_COMMAND
+-	struct _RTMP_CHIP_CAP *cap = hc_get_chip_cap(pAd->hdev_ctrl);
+-#endif /* WIFI_UNIFIED_COMMAND */
++	RTMP_ADAPTER *pAd = nb ? nb->priv : NULL;
++	P_ERR_RECOVERY_CTRL_T pErrRecoveryCtrl;
++
++	switch (event) {
++	case MTK_FE_START_RESET:
++	case MTK_FE_RESET_DONE:
++	case MTK_FE_STOP_TRAFFIC:
++	case MTK_FE_START_TRAFFIC:
++		break;
++	default:
++		return NOTIFY_DONE;
++	}
+ 
+-	if (!RTMP_TEST_FLAG(pAd, fRTMP_ADAPTER_START_UP))
++	if (!pAd)
+ 		return NOTIFY_DONE;
+ 
++	pErrRecoveryCtrl = &pAd->ErrRecoveryCtl;
++	if (atomic_read(&pErrRecoveryCtrl->fe_exiting))
++		return NOTIFY_DONE;
++
++	if (!RTMP_TEST_FLAG(pAd, fRTMP_ADAPTER_START_UP)) {
++		switch (event) {
++		case MTK_FE_STOP_TRAFFIC:
++			if (pAd->net_dev)
++				call_netdevice_notifiers(MTK_FE_STOP_TRAFFIC_DONE, pAd->net_dev);
++			break;
++		case MTK_FE_START_RESET:
++			atomic_set(&pErrRecoveryCtrl->notify_fe, 0);
++			atomic_set(&pErrRecoveryCtrl->fe_reset_armed, 0);
++			atomic_set(&pErrRecoveryCtrl->fe_l1ser_ack_pending, 0);
++			complete_all(&pErrRecoveryCtrl->fe_reset_done);
++			if (pAd->net_dev)
++				call_netdevice_notifiers(MTK_WIFI_RESET_DONE, pAd->net_dev);
++			break;
++		case MTK_FE_RESET_DONE:
++			atomic_set(&pErrRecoveryCtrl->fe_reset_armed, 0);
++			atomic_set(&pErrRecoveryCtrl->fe_l1ser_ack_pending, 0);
++			if (pAd->net_dev)
++				call_netdevice_notifiers(MTK_WIFI_L1SER_DONE, pAd->net_dev);
++			break;
++		default:
++			break;
++		}
++		return NOTIFY_DONE;
++	}
++
+ 	switch (event) {
+-	case MTK_FE_START_RESET:
++	case MTK_FE_START_RESET: {
++#ifdef WIFI_UNIFIED_COMMAND
++		struct _RTMP_CHIP_CAP *cap = hc_get_chip_cap(pAd->hdev_ctrl);
++#endif /* WIFI_UNIFIED_COMMAND */
++		INT32 ret;
++
+ 		MTWF_DBG(pAd, DBG_CAT_HW, DBG_SUBCAT_ALL, DBG_LVL_ERROR,
+ 			"receive fe reset(hang) event, trigger ser by FE\n");
++		reinit_completion(&pErrRecoveryCtrl->fe_reset_done);
+ 		atomic_set(&pErrRecoveryCtrl->notify_fe, 1);
++		atomic_set(&pErrRecoveryCtrl->fe_reset_armed, 1);
++		atomic_set(&pErrRecoveryCtrl->fe_l1ser_ack_pending, 1);
+ #ifdef WIFI_UNIFIED_COMMAND
+-		if (cap->uni_cmd_support)
+-			UniCmdSER(pAd, UNI_SER_ACTION_SET_TRIGGER, SER_SET_L1_RECOVER, DBDC_BAND0);
++		if (cap && cap->uni_cmd_support)
++			ret = UniCmdSER(pAd, UNI_SER_ACTION_SET_TRIGGER, SER_SET_L1_RECOVER, DBDC_BAND0);
+ 		else
+ #endif /* WIFI_UNIFIED_COMMAND */
+-			CmdExtSER(pAd, SER_ACTION_RECOVER, SER_SET_L1_RECOVER, DBDC_BAND0);
++			ret = CmdExtSER(pAd, SER_ACTION_RECOVER, SER_SET_L1_RECOVER, DBDC_BAND0);
++		if (ret != NDIS_STATUS_SUCCESS &&
++		    pErrRecoveryCtrl->errRecovStage != ERR_RECOV_STAGE_STOP_IDLE_DONE) {
++			atomic_set(&pErrRecoveryCtrl->notify_fe, 0);
++			atomic_set(&pErrRecoveryCtrl->fe_reset_armed, 0);
++			atomic_set(&pErrRecoveryCtrl->fe_l1ser_ack_pending, 0);
++			complete_all(&pErrRecoveryCtrl->fe_reset_done);
++			MTWF_DBG(pAd, DBG_CAT_HW, DBG_SUBCAT_ALL, DBG_LVL_ERROR,
++				"trigger ser by FE failed(%d), ack reset done\n", ret);
++			if (pAd->net_dev)
++				call_netdevice_notifiers(MTK_WIFI_RESET_DONE, pAd->net_dev);
++		}
+ 		break;
++	}
+ 	case MTK_FE_RESET_DONE:
++		if (!atomic_xchg(&pErrRecoveryCtrl->fe_reset_armed, 0)) {
++			atomic_set(&pErrRecoveryCtrl->fe_l1ser_ack_pending, 0);
++			if (pAd->net_dev)
++				call_netdevice_notifiers(MTK_WIFI_L1SER_DONE, pAd->net_dev);
++			break;
++		}
+ 		MTWF_DBG(pAd, DBG_CAT_HW, DBG_SUBCAT_ALL, DBG_LVL_ERROR,
+ 			"receive fe reset done event, continue SER\n");
+ 		complete(&pErrRecoveryCtrl->fe_reset_done);
+ 		break;
++	case MTK_FE_STOP_TRAFFIC:
++		MTWF_DBG(pAd, DBG_CAT_HW, DBG_SUBCAT_ALL, DBG_LVL_ERROR,
++			"receive fe stop traffic event, escalate to FE reset\n");
++		if (pAd->net_dev)
++			call_netdevice_notifiers(MTK_FE_STOP_TRAFFIC_DONE_FAIL, pAd->net_dev);
++		break;
++	case MTK_FE_START_TRAFFIC:
++		MTWF_DBG(pAd, DBG_CAT_HW, DBG_SUBCAT_ALL, DBG_LVL_INFO,
++			"receive fe start traffic event\n");
++		break;
+ 	default:
+ 		break;
+ 	}
+@@ -428,6 +555,11 @@ unsigned int mtk_fe_reset_notifier_init(struct _RTMP_ADAPTER  *pAd)
+ 
+ 	init_completion(&pErrRecoveryCtrl->fe_reset_done);
+ 	atomic_set(&pErrRecoveryCtrl->notify_fe, 0);
++	atomic_set(&pErrRecoveryCtrl->fe_reset_armed, 0);
++	atomic_set(&pErrRecoveryCtrl->fe_l1ser_ack_pending, 0);
++	atomic_set(&pErrRecoveryCtrl->fe_ack_mask, 0);
++	atomic_set(&pErrRecoveryCtrl->fe_exiting, 0);
++	INIT_WORK(&pErrRecoveryCtrl->fe_ack_work, mtk_fe_ack_work_fn);
+ 
+ 	mtk_nb->priv = pAd;
+ 	mtk_nb->nb.notifier_call = mtk_fe_event;
+@@ -449,6 +581,14 @@ void  mtk_fe_reset_notifier_exit(struct _RTMP_ADAPTER  *pAd)
+ 	P_ERR_RECOVERY_CTRL_T pErrRecoveryCtrl = &pAd->ErrRecoveryCtl;
+ 	struct mtk_notifier_block *mtk_nb = &pErrRecoveryCtrl->mtk_nb;
+ 
++	atomic_set(&pErrRecoveryCtrl->fe_exiting, 1);
++	atomic_set(&pErrRecoveryCtrl->notify_fe, 0);
++	atomic_set(&pErrRecoveryCtrl->fe_reset_armed, 0);
++	atomic_set(&pErrRecoveryCtrl->fe_l1ser_ack_pending, 0);
++	atomic_set(&pErrRecoveryCtrl->fe_ack_mask, 0);
++	complete_all(&pErrRecoveryCtrl->fe_reset_done);
++	cancel_work_sync(&pErrRecoveryCtrl->fe_ack_work);
++
+ 	rtnl_lock();
+ 	call_netdevice_notifiers(MTK_WIFI_CHIP_OFFLINE, pAd->net_dev);
+ 	rtnl_unlock();
+diff --git a/mt_wifi/embedded/mcu/andes_mt.c b/mt_wifi/embedded/mcu/andes_mt.c
+--- a/mt_wifi/embedded/mcu/andes_mt.c
++++ b/mt_wifi/embedded/mcu/andes_mt.c
+@@ -1534,18 +1534,49 @@ static VOID ExtEventAssertDumpHandler(RTMP_ADAPTER *pAd, UINT8 *Data,
+ 
+ static VOID ExtEventPsSyncHandler(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length)
+ {
+-	struct _EXT_EVENT_PS_SYNC_T *pExtEventPsSync =
+-		(struct _EXT_EVENT_PS_SYNC_T *)Data;
+ 	struct tx_rx_ctl *tr_ctl = &pAd->tr_ctl;
+ 	struct _STA_TR_ENTRY *tr_entry = NULL;
+-	UINT16 wcid = WCID_GET_H_L_2_SW(pAd, pExtEventPsSync->ucWtblIndexHnVer, pExtEventPsSync->ucWtblIndexL);
++	UINT16 wcid = 0;
++	UINT16 path = 0;
++	UINT8 ps_bit = 0;
++	BOOLEAN target_ps_state;
+ 	struct qm_ctl *qm_ctl = &pAd->qm_ctl;
+ 	struct qm_ops *qm_ops = pAd->qm_ops;
+ 	NDIS_PACKET *pkt = NULL;
+ 
++	if (!Data || Length < sizeof(struct _EXT_EVENT_PS_SYNC_T))
++		return;
++
++	if (Length >= sizeof(struct _EXT_EVENT_PS_SYNC_V2_T)) {
++		struct _EXT_EVENT_PS_SYNC_V2_T *pV2 =
++			(struct _EXT_EVENT_PS_SYNC_V2_T *)Data;
++
++		wcid = WCID_GET_H_L_2_SW(pAd,
++					 (UINT8)le2cpu16(pV2->u2WtblIndexHnVer),
++					 (UINT8)le2cpu16(pV2->u2WtblIndexL));
++		path = le2cpu16(pV2->u2Path);
++		ps_bit = pV2->ucPsBit;
++	} else {
++		struct _EXT_EVENT_PS_SYNC_T *pExtEventPsSync =
++			(struct _EXT_EVENT_PS_SYNC_T *)Data;
++
++		wcid = WCID_GET_H_L_2_SW(pAd, pExtEventPsSync->ucWtblIndexHnVer,
++					 pExtEventPsSync->ucWtblIndexL);
++		path = pExtEventPsSync->aucReserves;
++		ps_bit = pExtEventPsSync->ucPsBit;
++	}
++
+ 	MTWF_DBG(NULL, DBG_CAT_FW, DBG_SUBCAT_ALL, DBG_LVL_DEBUG,
+-			 "%s: PsSync Event from FW APPS WIdx=%d PSBit=%d len=%d\n", __func__,
+-			wcid, pExtEventPsSync->ucPsBit, Length);
++			 "%s: PsSync Event from FW APPS WIdx=%d PSBit=%d path=0x%x len=%u\n",
++			 __func__, wcid, ps_bit, path, Length);
++
++	if (path == PS_SYNC_PATH_TWT || path == PS_SYNC_PATH_TWT_MANY) {
++		if (!ps_bit)
++			return;
++		target_ps_state = PWR_ACTIVE;
++	} else {
++		target_ps_state = (ps_bit == 0) ? PWR_ACTIVE : PWR_SAVE;
++	}
+ 
+ 	if (IS_TR_WCID_VALID(pAd, wcid)) {
+ 		tr_entry = &tr_ctl->tr_entry[wcid];
+@@ -1554,7 +1585,7 @@ static VOID ExtEventPsSyncHandler(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length)
+ 			return;
+ #endif /* SW_CONNECT_SUPPORT */
+ 		RTMP_SEM_LOCK(&tr_entry->ps_sync_lock);
+-		tr_entry->ps_state = (pExtEventPsSync->ucPsBit == 0) ? FALSE : TRUE;
++		tr_entry->ps_state = target_ps_state;
+ 
+ 		if (tr_entry->ps_state == PWR_ACTIVE) {
+ 			do {
+diff --git a/mt_wifi/embedded/plug_in/warp_proxy/chips/warp_wifi_mt7981.c b/mt_wifi/embedded/plug_in/warp_proxy/chips/warp_wifi_mt7981.c
+--- a/mt_wifi/embedded/plug_in/warp_proxy/chips/warp_wifi_mt7981.c
++++ b/mt_wifi/embedded/plug_in/warp_proxy/chips/warp_wifi_mt7981.c
+@@ -53,6 +53,7 @@ static struct wifi_ops mt7981_jedi_ops = {
+ 	.token_rx_dmad_init = client_token_rx_dmad_init,
+ 	.token_rx_dmad_lookup = client_token_rx_dmad_lookup,
+ 	.rxinfo_wrapper = client_rxinfo_wrapper,
++	.do_wifi_reset = client_do_wifi_reset,
+ 	.update_wo_rxcnt = client_update_wo_rxcnt
+ };
+ 
+diff --git a/mt_wifi/embedded/plug_in/warp_proxy/warp_proxy.c b/mt_wifi/embedded/plug_in/warp_proxy/warp_proxy.c
+--- a/mt_wifi/embedded/plug_in/warp_proxy/warp_proxy.c
++++ b/mt_wifi/embedded/plug_in/warp_proxy/warp_proxy.c
+@@ -89,9 +89,10 @@ client_get_hif_dev(void *priv_data)
+ static inline u32
+ client_get_axi_slot_id(void *vad)
+ {
+-#ifdef MT7986
++#if defined(MT7986) || defined(MT7981)
+ 	struct _RTMP_ADAPTER *ad = (struct _RTMP_ADAPTER *) vad;
+ 
++	(void)ad;
+ 	return 0; /* previousl ad->wfsys_id; */
+ #endif
+ 	proxy_print("%s(): wrong BUS_TYPE\n", __func__);
+@@ -194,6 +195,11 @@ void client_txinfo_wrapper(u8 *tx_info, struct wlan_tx_info *info)
+ 		info->wcid = txblk->pMacEntry->wcid;
+ 	else
+ #endif /* A4_CONN */
++#ifdef WDS_SUPPORT
++	if (txblk->pMacEntry && IS_ENTRY_WDS(txblk->pMacEntry))
++		info->wcid = txblk->pMacEntry->wcid;
++	else
++#endif /* WDS_SUPPORT */
+ 	{
+ 		info->wcid = 0x3ff;
+ 	}
+@@ -215,14 +221,31 @@ void client_txinfo_set_drop(u8 *tx_info)
+ bool client_hw_tx_allow(u8 *tx_info)
+ {
+ 	struct _TX_BLK *txblk = (struct _TX_BLK *)tx_info;
+-	struct wifi_dev *wdev = txblk->wdev;
++	struct wifi_dev *wdev;
+ 
++	if (!txblk)
++		return false;
++
++	wdev = txblk->wdev;
+ 	if (!wdev)
+ 		return false;
+ 
++	if (txblk->TxFrameType == TX_MCAST_FRAME || !txblk->pMacEntry ||
++	    (txblk->pSrcBufHeader && IS_BM_MAC_ADDR(txblk->pSrcBufHeader)))
++		return false;
++
+ 	if (wlan_operate_get_frag_thld(wdev) != DEFAULT_FRAG_THLD)
+ 		return false;
+ 
++#if defined(WARP_512_SUPPORT) && defined(WDS_SUPPORT)
++	{
++		struct _RTMP_ADAPTER *ad = (struct _RTMP_ADAPTER *)wdev->sys_handle;
++
++		if (ad && ad->Warp512Support && IS_ENTRY_WDS(txblk->pMacEntry))
++			return false;
++	}
++#endif
++
+ 	return true;
+ }
+ 
+@@ -238,25 +261,28 @@ dump_raw(char *str, u8 *va, u32 size)
+ 	pt = va;
+ 	proxy_print("%s: %p, len = %d\n", str, va, size);
+ 
++	if (!pt || size == 0)
++		return;
++
+ 	for (x = 0; x < size; x++) {
+ 		if (x % 16 == 0) {
+-			ret = snprintf(buf + len, sizeof(buf) - len, "\n0x%04x : ", x);
+-			if (os_snprintf_error(sizeof(buf) - len, ret)) {
+-				proxy_print("%s: snprintf error!\n", __func__);
+-				return;
++			if (len > 0) {
++				proxy_print("%s\n", buf);
++				len = 0;
++				buf[0] = '\0';
+ 			}
+-			len = strlen(buf);
++			ret = scnprintf(buf + len, sizeof(buf) - len, "0x%04x : ", x);
++			len += (u32)ret;
+ 		}
+ 
+-		ret = snprintf(buf + len, sizeof(buf) - len, "%02x ", ((u8)pt[x]));
+-		if (os_snprintf_error(sizeof(buf) - len, ret)) {
+-			proxy_print("%s: snprintf error!\n", __func__);
+-			return;
++		if (len < sizeof(buf)) {
++			ret = scnprintf(buf + len, sizeof(buf) - len, "%02x ", ((u8)pt[x]));
++			len += (u32)ret;
+ 		}
+-		len = strlen(buf);
+ 	}
+ 
+-	proxy_print("%s\n", buf);
++	if (len > 0)
++		proxy_print("%s\n", buf);
+ }
+ 
+ /*
+@@ -265,9 +291,25 @@ dump_raw(char *str, u8 *va, u32 size)
+ void client_tx_ring_info_dump(void *priv_data, u8 ring_id, u32 idx)
+ {
+ 	struct _RTMP_ADAPTER *ad = (struct _RTMP_ADAPTER *) priv_data;
+-	struct _PCI_HIF_T *pci_cfg = hc_get_hif_ctrl(ad->hdev_ctrl);
+-	struct hif_pci_tx_ring *tx_ring = pci_get_tx_ring_by_ridx(pci_cfg, ring_id);
+-	RTMP_DMACB *cb = &tx_ring->Cell[idx];
++	struct _PCI_HIF_T *pci_cfg;
++	struct hif_pci_tx_ring *tx_ring;
++	RTMP_DMACB *cb;
++
++	if (!ad || !ad->hdev_ctrl) {
++		proxy_print("%s(): invalid adapter\n", __func__);
++		return;
++	}
++	pci_cfg = hc_get_hif_ctrl(ad->hdev_ctrl);
++	if (!pci_cfg || ring_id >= pci_cfg->tx_res_num) {
++		proxy_print("%s(): invalid ring_id=%u\n", __func__, ring_id);
++		return;
++	}
++	tx_ring = pci_get_tx_ring_by_ridx(pci_cfg, ring_id);
++	if (!tx_ring || !tx_ring->Cell || idx >= tx_ring->ring_size) {
++		proxy_print("%s(): invalid tx_ring or idx=%u\n", __func__, idx);
++		return;
++	}
++	cb = &tx_ring->Cell[idx];
+ 
+ 	proxy_print("AllocPA\t: %pad\n", &cb->AllocPa);
+ 	proxy_print("AllocVa\t: %p\n", cb->AllocVa);
+@@ -322,12 +364,17 @@ int client_token_rx_dmad_lookup(void *priv_data, u32 tkn_rx_id,
+ 				void **alloc_va, dma_addr_t *alloc_pa)
+ {
+ 	struct _RTMP_ADAPTER *ad = (struct _RTMP_ADAPTER *)priv_data;
+-	PKT_TOKEN_CB *cb = hc_get_ct_cb(ad->hdev_ctrl);
++	PKT_TOKEN_CB *cb;
++
++	if (!ad || !ad->hdev_ctrl)
++		return -1;
+ 
+-	token_rx_dmad_lookup(&cb->rx_que, tkn_rx_id, pkt,
+-			     alloc_va, alloc_pa);
++	cb = hc_get_ct_cb(ad->hdev_ctrl);
++	if (!cb)
++		return -1;
+ 
+-	return 0;
++	return token_rx_dmad_lookup(&cb->rx_que, tkn_rx_id, pkt,
++				    alloc_va, alloc_pa);
+ }
+ 
+ /*
+@@ -553,7 +600,7 @@ client_cap_get(struct wifi_hw *hw, void *vad)
+ 
+ void fw_cmd_rsp_handler(char *msg, u16 msg_len, void *user_data) {
+ 
+-	int cmd_id = *(int *)user_data;
++	int cmd_id = (int)(uintptr_t)user_data;
+ 	struct wo_cmd_rxstat_para *rxstat_p;
+ 
+ 	if (cmd_id == WO_CMD_WED_RX_STAT &&
+@@ -616,7 +663,7 @@ static INT fw_cmd_notify_traffic_handler(struct notify_entry *ne, INT cmd_id,
+ 	cmd.param.wait_type = WARP_MSG_WAIT_TYPE_RSP_STATUS;
+ 	cmd.param.timeout = 3000;
+ 	cmd.param.rsp_hdlr = fw_cmd_rsp_handler;
+-	cmd.param.user_data = (void *)&cmd_id;
++	cmd.param.user_data = (void *)(uintptr_t)cmd_id;
+ 	cmd.msg = info->msg;
+ 	cmd.msg_len = info->msg_len;
+ 
+@@ -756,7 +803,8 @@ client_handle(u16 hook, void *ad, void *priv)
+ 
+ 	switch (hook) {
+ 	case WLAN_HOOK_HIF_INIT:
+-		warp_ring_init(ad);
++		if (warp_ring_init(ad) < 0)
++			proxy_print("%s(): warp_ring_init failed!\n", __func__);
+ 		break;
+ 
+ 	case WLAN_HOOK_HIF_EXIT:
+diff --git a/mt_wifi/embedded/plug_in/whnat/woe_proc.c b/mt_wifi/embedded/plug_in/whnat/woe_proc.c
+--- a/mt_wifi/embedded/plug_in/whnat/woe_proc.c
++++ b/mt_wifi/embedded/plug_in/whnat/woe_proc.c
+@@ -22,6 +22,7 @@
+ #include <linux/ctype.h>
+ #include <linux/uaccess.h>
+ #include <linux/proc_fs.h>
++#include <linux/version.h>
+ #include "woe.h"
+ 
+ /*define proc*/
+@@ -478,6 +479,76 @@ static int whnat_proc_rx_open(struct inode *inode, struct file *file)
+ /*
+  * global file operation
+ */
++#if KERNEL_VERSION(5, 6, 0) <= LINUX_VERSION_CODE
++static const struct proc_ops proc_whnat_trace_fops = {
++	.proc_open = whnat_proc_trace_open,
++	.proc_write = whnat_proc_trace_write,
++	.proc_read = seq_read,
++	.proc_lseek = seq_lseek,
++	.proc_release = single_release,
++};
++
++static const struct proc_ops proc_whnat_cr_fops = {
++	.proc_open = whnat_proc_cr_open,
++	.proc_write = whnat_proc_cr_write,
++	.proc_read = seq_read,
++	.proc_lseek = seq_lseek,
++	.proc_release = single_release,
++};
++
++static const struct proc_ops proc_whnat_stat_fops = {
++	.proc_open = whnat_proc_state_open,
++	.proc_write = whnat_proc_state_write,
++	.proc_read = seq_read,
++	.proc_lseek = seq_lseek,
++	.proc_release = single_release,
++};
++
++static const struct proc_ops proc_whnat_cfg_fops = {
++	.proc_open = whnat_proc_cfg_open,
++	.proc_read = seq_read,
++	.proc_lseek = seq_lseek,
++	.proc_release = single_release,
++};
++
++static const struct proc_ops proc_whnat_tx_fops = {
++	.proc_open = whnat_proc_tx_open,
++	.proc_read = seq_read,
++	.proc_lseek = seq_lseek,
++	.proc_release = single_release,
++};
++
++static const struct proc_ops proc_whnat_rx_fops = {
++	.proc_open = whnat_proc_rx_open,
++	.proc_read = seq_read,
++	.proc_lseek = seq_lseek,
++	.proc_release = single_release,
++};
++
++static const struct proc_ops proc_wed_fops = {
++	.proc_open = wed_proc_open,
++	.proc_write = wed_proc_write,
++	.proc_read = seq_read,
++	.proc_lseek = seq_lseek,
++	.proc_release = single_release,
++};
++
++static const struct proc_ops proc_wdma_fops = {
++	.proc_open = wdma_proc_open,
++	.proc_write = wdma_proc_write,
++	.proc_read = seq_read,
++	.proc_lseek = seq_lseek,
++	.proc_release = single_release,
++};
++
++static const struct proc_ops proc_ctrl_fops = {
++	.proc_open = whnat_proc_ctrl_open,
++	.proc_write = whnat_proc_ctrl_write,
++	.proc_read = seq_read,
++	.proc_lseek = seq_lseek,
++	.proc_release = single_release,
++};
++#else
+ static const struct file_operations proc_whnat_trace_fops = {
+ 	.owner = THIS_MODULE,
+ 	.open = whnat_proc_trace_open,
+@@ -555,6 +626,7 @@ static const struct file_operations proc_ctrl_fops = {
+ 	.llseek = seq_lseek,
+ 	.release = single_release,
+ };
++#endif
+ 
+ /*
+  *  proc register/unregister
+diff --git a/mt_wifi/embedded/wapp/wapp.c b/mt_wifi/embedded/wapp/wapp.c
+--- a/mt_wifi/embedded/wapp/wapp.c
++++ b/mt_wifi/embedded/wapp/wapp.c
+@@ -2512,7 +2512,7 @@ INT wapp_set_meshbhobsspdth(
+ 			if (wdev->if_dev && (RtmpOsGetNetIfIndex(wdev->if_dev) == req->data.ifindex)) {
+ 				MTWF_DBG(pAd, DBG_CAT_AP, DBG_SUBCAT_ALL, DBG_LVL_INFO,
+ 					"(%s) ifindex = %u\n", __func__, req->data.ifindex);
+-				SrBHDownMeshSRThreshold(pAd, (INT_8)&req->data.value);
++				SrBHDownMeshSRThreshold(pAd, (INT_8)req->data.value);
+ 			}
+ 		}
+ 	}
+@@ -2535,7 +2535,7 @@ INT wapp_set_meshfhobsspdth(
+ 			if (wdev->if_dev && (RtmpOsGetNetIfIndex(wdev->if_dev) == req->data.ifindex)) {
+ 				MTWF_DBG(pAd, DBG_CAT_AP, DBG_SUBCAT_ALL, DBG_LVL_INFO,
+ 					"(%s) ifindex = %u\n", __func__, req->data.ifindex);
+-				SrFHDownMeshSRThreshold(pAd, (INT_8)&req->data.value);
++				SrFHDownMeshSRThreshold(pAd, (INT_8)req->data.value);
+ 			}
+ 		}
+ 	}
+@@ -2558,7 +2558,7 @@ INT wapp_set_linkforbidsr(
+ 			if (wdev->if_dev && (RtmpOsGetNetIfIndex(wdev->if_dev) == req->data.ifindex)) {
+ 				MTWF_DBG(pAd, DBG_CAT_AP, DBG_SUBCAT_ALL, DBG_LVL_INFO,
+ 					"(%s) ifindex = %u\n", __func__, req->data.ifindex);
+-				SrMeshForbidSrBssid(pAd, (UINT_8)&req->data.value);
++				SrMeshForbidSrBssid(pAd, (UINT_8)req->data.value);
+ 			}
+ 		}
+ 	}

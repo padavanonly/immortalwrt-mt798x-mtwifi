@@ -1,0 +1,1137 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 16:00:00 +0800
+Subject: [PATCH] mt_wifi: harden Linux ioctls, diagnostics, and netdev/PCI operations
+
+Consolidate ap_ioctl/sta_ioctl NULL and copy bounds, NAPI/GRO/build_skb
+integration, diag/fwdump/proc safety, and multi-device teardown guards.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+diff --git a/mt_wifi/os/linux/ap_ioctl.c b/mt_wifi/os/linux/ap_ioctl.c
+--- a/mt_wifi/os/linux/ap_ioctl.c
++++ b/mt_wifi/os/linux/ap_ioctl.c
+@@ -30,8 +30,33 @@
+ #include "rt_os_util.h"
+ #include "rt_os_net.h"
+ #include <linux/wireless.h>
++#include <linux/capability.h>
+ #include "rtmp_def.h"
+ 
++static BOOLEAN ap_rt_priv_oid_is_public_get(USHORT subcmd)
++{
++	if (subcmd & OID_GET_SET_TOGGLE)
++		return FALSE;
++
++	switch (subcmd) {
++	case OID_802_11_COUNTRYCODE:
++	case OID_802_11_BW:
++	case RT_OID_802_11_PHY_MODE:
++	case OID_802_11_SECURITY_TYPE:
++#ifdef LLTD_SUPPORT
++	case RT_OID_GET_PHY_MODE:
++#endif
++	case OID_802_11_BSSID:
++	case OID_802_11_SSID:
++	case OID_802_11_RSSI:
++	case OID_802_11_STATISTICS:
++	case OID_GEN_MEDIA_CONNECT_STATUS:
++		return TRUE;
++	default:
++		return FALSE;
++	}
++}
++
+ #if (KERNEL_VERSION(4, 12, 0) <= LINUX_VERSION_CODE)
+ static const struct iw_ioctl_description ap_standard_ioctl[] = {
+ 	[IW_IOCTL_IDX(SIOCSIWCOMMIT)] = {
+@@ -642,10 +667,14 @@ INT rt28xx_ap_ioctl(void *net_dev_obj, void *data_obj, int cmd) /* snowpin for a
+ #ifdef WCX_SUPPORT
+ #else
+ 
++#ifdef CONFIG_ATE
+ 	case RTPRIV_IOCTL_ATE: {
++		if (!capable(CAP_NET_ADMIN))
++			return -EPERM;
+ 		RTMP_COM_IoctlHandle(pAd, wrq, CMD_RTPRIV_IOCTL_ATE, 0, wrqin->ifr_name, 0);
+ 	}
+ 	break;
++#endif /* CONFIG_ATE */
+ #endif
+ 
+ #ifdef DYNAMIC_VLAN_SUPPORT
+@@ -653,15 +682,21 @@ INT rt28xx_ap_ioctl(void *net_dev_obj, void *data_obj, int cmd) /* snowpin for a
+ 		{
+ 			RT_CMD_AP_STA_VLAN	sta_vlan_param;
+ 			struct iw_point *erq = &wrqin->u.data;
+-			if (erq->pointer) {
+-				if (copy_from_user(&sta_vlan_param, erq->pointer, erq->length)) {
+-					Status = -EFAULT;
+-				} else {
+-					printk("STA Addr "MACSTR" Vlan ID %d\n",
+-						MAC2STR(sta_vlan_param.sta_addr),
+-						sta_vlan_param.vlan_id);
+-					RTMP_AP_IoctlHandle(pAd, wrq, CMD_RTPRIV_IOCTL_SET_STA_VLAN, 0, &sta_vlan_param, sizeof(RT_CMD_AP_STA_VLAN));
+-				}
++
++			if (!capable(CAP_NET_ADMIN))
++				return -EPERM;
++			if (!erq->pointer || erq->length == 0 || erq->length > sizeof(sta_vlan_param)) {
++				Status = -EINVAL;
++				break;
++			}
++			memset(&sta_vlan_param, 0, sizeof(sta_vlan_param));
++			if (copy_from_user(&sta_vlan_param, erq->pointer, erq->length)) {
++				Status = -EFAULT;
++			} else {
++				printk("STA Addr "MACSTR" Vlan ID %d\n",
++					MAC2STR(sta_vlan_param.sta_addr),
++					sta_vlan_param.vlan_id);
++				RTMP_AP_IoctlHandle(pAd, wrq, CMD_RTPRIV_IOCTL_SET_STA_VLAN, 0, &sta_vlan_param, sizeof(RT_CMD_AP_STA_VLAN));
+ 			}
+ 
+ 		}
+@@ -674,18 +709,19 @@ INT rt28xx_ap_ioctl(void *net_dev_obj, void *data_obj, int cmd) /* snowpin for a
+ 			RT_CMD_AP_11R_PARAM ap_11r_params;
+ 			struct iw_point *erq = &wrqin->u.data;
+ 
+-			if (erq->length <= 12) {
+-				Status = 0;
++			if (!capable(CAP_NET_ADMIN))
++				return -EPERM;
++			if (erq->length <= 12 || erq->length > sizeof(ap_11r_params)) {
++				Status = -EINVAL;
+ 				MTWF_DBG(pAd, DBG_CAT_CFG, DBG_SUBCAT_ALL, DBG_LVL_INFO,
+ 						"Set FT Param ioctl call failed due to length:%d\n", erq->length);
+-			} else {
+-				if (erq->pointer) {
+-					if (copy_from_user(&ap_11r_params, erq->pointer, erq->length))
+-						Status = -EFAULT;
+-					else
+-						RTMP_AP_IoctlHandle(pAd, wrq, CMD_RTPRIV_IOCTL_SET_FT_PARAM, 0,
+-									&ap_11r_params, sizeof(RT_CMD_AP_11R_PARAM));
+-				}
++			} else if (erq->pointer) {
++				memset(&ap_11r_params, 0, sizeof(ap_11r_params));
++				if (copy_from_user(&ap_11r_params, erq->pointer, erq->length))
++					Status = -EFAULT;
++				else
++					RTMP_AP_IoctlHandle(pAd, wrq, CMD_RTPRIV_IOCTL_SET_FT_PARAM, 0,
++								&ap_11r_params, sizeof(RT_CMD_AP_11R_PARAM));
+ 			}
+ 		}
+ 		break;
+@@ -842,12 +878,21 @@ INT rt28xx_ap_ioctl(void *net_dev_obj, void *data_obj, int cmd) /* snowpin for a
+ 				PRTMP_ADAPTER pAdin = (PRTMP_ADAPTER)pAd;
+ 				wdev = pIoctlConfig->wdev;
+ 
++				if (!wdev) {
++					Status = RTMP_IO_EFAULT;
++					break;
++				}
++
+ 				memset(&range, 0, sizeof(struct iw_range));
+ 
+ 				range.we_version_compiled = WIRELESS_EXT;
+ 
+ 				BandIdx = wlan_operate_get_ch_band(wdev);
+ 				pChCtrl = hc_get_channel_ctrl(pAdin->hdev_ctrl, BandIdx);
++				if (!pChCtrl) {
++					Status = RTMP_IO_EFAULT;
++					break;
++				}
+ 
+ 				for (i = 0; i < pChCtrl->ChListNum && i < IW_MAX_FREQUENCIES; i++) {
+ 					RTMP_MapChannelID2KHZ(pChCtrl->ChList[i].Channel, &Freq);
+@@ -878,6 +923,9 @@ INT rt28xx_ap_ioctl(void *net_dev_obj, void *data_obj, int cmd) /* snowpin for a
+ 		wdev = pIoctlConfig->wdev;
+ 		subcmd = wrqin->u.data.flags;
+ 
++		if (!capable(CAP_NET_ADMIN) && !ap_rt_priv_oid_is_public_get(subcmd))
++			return -EPERM;
++
+ 		if ((wdev != NULL) && (wdev->if_up_down_state == FALSE)) {
+ 			if (wdev_down_exec_ioctl(wrq, subcmd) == FALSE) {
+ 				MTWF_DBG(pAd, DBG_CAT_CFG, DBG_SUBCAT_ALL, DBG_LVL_ERROR,
+@@ -910,6 +958,8 @@ INT rt28xx_ap_ioctl(void *net_dev_obj, void *data_obj, int cmd) /* snowpin for a
+ 		break;
+ 
+ 	case RTPRIV_IOCTL_SET: {
++		if (!capable(CAP_NET_ADMIN))
++			return -EPERM;
+ 		wdev = pIoctlConfig->wdev;
+ 
+ 		if ((wdev != NULL) && (wdev->if_up_down_state == FALSE)) {
+@@ -927,6 +977,8 @@ INT rt28xx_ap_ioctl(void *net_dev_obj, void *data_obj, int cmd) /* snowpin for a
+ 	break;
+ 
+ 	case RTPRIV_IOCTL_SHOW: {
++		if (!capable(CAP_NET_ADMIN))
++			return -EPERM;
+ 		wdev = pIoctlConfig->wdev;
+ 
+ 		if ((wdev != NULL) && (wdev->if_up_down_state == FALSE)) {
+@@ -947,7 +999,7 @@ INT rt28xx_ap_ioctl(void *net_dev_obj, void *data_obj, int cmd) /* snowpin for a
+ #if (KERNEL_VERSION(5, 4, 0) > LINUX_VERSION_CODE)
+ 		if (access_ok(VERIFY_READ, wrqin->u.data.pointer, wrqin->u.data.length) == TRUE)
+ #else
+-		if (access_ok(wrqin->u.data.pointer, sizeof(ap_priv_tab)) != TRUE)
++		if (access_ok(wrqin->u.data.pointer, wrqin->u.data.length) == TRUE)
+ #endif
+ 			Status = RTMP_AP_IoctlHandle(pAd, wrq, CMD_RTPRIV_IOCTL_PHY_STATE, 0, NULL, 0);
+ 	}
+@@ -956,6 +1008,8 @@ INT rt28xx_ap_ioctl(void *net_dev_obj, void *data_obj, int cmd) /* snowpin for a
+ #ifdef WSC_AP_SUPPORT
+ 
+ 	case RTPRIV_IOCTL_SET_WSCOOB:
++		if (!capable(CAP_NET_ADMIN))
++			return -EPERM;
+ 		RTMP_AP_IoctlHandle(pAd, wrq, CMD_RTPRIV_IOCTL_SET_WSCOOB, 0, NULL, 0);
+ 		break;
+ #endif/*WSC_AP_SUPPORT*/
+@@ -996,6 +1050,8 @@ INT rt28xx_ap_ioctl(void *net_dev_obj, void *data_obj, int cmd) /* snowpin for a
+ 		break;
+ 
+ 	case MTPRIV_IOCTL_RD:
++		if (!capable(CAP_NET_ADMIN))
++			return -EPERM;
+ 		RTMP_AP_IoctlHandle(pAd, wrq, CMD_MTPRIV_IOCTL_RD, 0, NULL, 0);
+ 		break;
+ 
+@@ -1005,30 +1061,42 @@ INT rt28xx_ap_ioctl(void *net_dev_obj, void *data_obj, int cmd) /* snowpin for a
+ #ifdef WSC_AP_SUPPORT
+ 
+ 	case RTPRIV_IOCTL_WSC_PROFILE:
++		if (!capable(CAP_NET_ADMIN))
++			return -EPERM;
+ 		RTMP_AP_IoctlHandle(pAd, wrq, CMD_RTPRIV_IOCTL_WSC_PROFILE, 0, NULL, 0);
+ 		break;
+ #endif /* WSC_AP_SUPPORT */
+ #ifdef DOT11_N_SUPPORT
+ 
+ 	case RTPRIV_IOCTL_QUERY_BATABLE:
++		if (!capable(CAP_NET_ADMIN))
++			return -EPERM;
+ 		RTMP_AP_IoctlHandle(pAd, wrq, CMD_RTPRIV_IOCTL_QUERY_BATABLE, 0, NULL, 0);
+ 		break;
+ #endif /* DOT11_N_SUPPORT */
+ 
+ 	case RTPRIV_IOCTL_E2P:
++		if (!capable(CAP_NET_ADMIN))
++			return -EPERM;
+ 		RTMP_AP_IoctlHandle(pAd, wrq, CMD_RTPRIV_IOCTL_E2P, 0, NULL, 0);
+ 		break;
+ #if defined(DBG) || (defined(BB_SOC) && defined(CONFIG_ATE))
+ 	case RTPRIV_IOCTL_BBP:
++		if (!capable(CAP_NET_ADMIN))
++			return -EPERM;
+ 		RTMP_AP_IoctlHandle(pAd, wrq, CMD_RTPRIV_IOCTL_BBP, 0, NULL, 0);
+ 		break;
+ 
+ 	case RTPRIV_IOCTL_MAC:
++		if (!capable(CAP_NET_ADMIN))
++			return -EPERM;
+ 		RTMP_AP_IoctlHandle(pAd, wrq, CMD_RTPRIV_IOCTL_MAC, 0, NULL, 0);
+ 		break;
+ #ifdef RTMP_RF_RW_SUPPORT
+ 
+ 	case RTPRIV_IOCTL_RF:
++		if (!capable(CAP_NET_ADMIN))
++			return -EPERM;
+ 		RTMP_AP_IoctlHandle(pAd, wrq, CMD_RTPRIV_IOCTL_RF, 0, NULL, 0);
+ 		break;
+ #endif /* RTMP_RF_RW_SUPPORT */
+@@ -1036,6 +1104,8 @@ INT rt28xx_ap_ioctl(void *net_dev_obj, void *data_obj, int cmd) /* snowpin for a
+ 
+ #ifdef WIFI_DIAG
+ 	case RTPRIV_IOCTL_GET_PROCESS_INFO:
++		if (!capable(CAP_NET_ADMIN))
++			return -EPERM;
+ 		RTMP_AP_IoctlHandle(pAd, wrq, CMD_RTPRIV_IOCTL_GET_PROCESS_INFO, 0, NULL, 0);
+ 		break;
+ #endif
+diff --git a/mt_wifi/os/linux/diag.c b/mt_wifi/os/linux/diag.c
+--- a/mt_wifi/os/linux/diag.c
++++ b/mt_wifi/os/linux/diag.c
+@@ -310,7 +310,9 @@ void diag_frame_cache(DIAG_FRAME_INFO *info, DIAG_CTRL *pCtrl)
+ 	DIAG_LOG_ENTRY *entry;
+ 	UCHAR *p_frame_type = NULL;
+ 	UCHAR *p_sta_addr = NULL;
++#if KERNEL_VERSION(5, 0, 0) > LINUX_VERSION_CODE
+ 	struct timex  txc;
++#endif
+ 	ULONG flags;
+ 	ULONG now;
+ 
+@@ -334,9 +336,19 @@ void diag_frame_cache(DIAG_FRAME_INFO *info, DIAG_CTRL *pCtrl)
+ 		entry = &pCtrl->diag_log_entry[pCtrl->diag_log_write_idx];
+ 		memset(entry, 0, sizeof(*entry));
+ 
++#if KERNEL_VERSION(5, 0, 0) <= LINUX_VERSION_CODE
++		{
++			struct timespec64 ts;
++
++			ktime_get_real_ts64(&ts);
++			ts.tv_sec -= sys_tz.tz_minuteswest * 60;
++			rtc_time64_to_tm(ts.tv_sec, &entry->tm);
++		}
++#else
+ 		do_gettimeofday(&(txc.time));
+ 		txc.time.tv_sec -= sys_tz.tz_minuteswest * 60;
+ 		rtc_time_to_tm(txc.time.tv_sec, &entry->tm);
++#endif
+ 
+ 		entry->isTX = info->isTX;
+ 
+@@ -681,6 +693,44 @@ static int diag_sta_proc_open(struct inode *inode, struct file *file)
+ 	return single_open(file, diag_sta_proc_show, GET_PRIV_DATA_FROM_INODE(inode));
+ }
+ 
++#if KERNEL_VERSION(5, 6, 0) <= LINUX_VERSION_CODE
++static const struct proc_ops diag_statistic_proc_fops = {
++	.proc_open	= diag_statistic_proc_open,
++	.proc_read	= seq_read,
++	.proc_lseek	= seq_lseek,
++	.proc_release	= single_release,
++};
++
++static const struct proc_ops diag_duration_proc_fops = {
++	.proc_open	= diag_duration_proc_open,
++	.proc_read	= seq_read,
++	.proc_lseek	= seq_lseek,
++	.proc_release	= single_release,
++	.proc_write	= diag_duration_proc_write,
++};
++
++static const struct proc_ops diag_enable_proc_fops = {
++	.proc_open	= diag_enable_proc_open,
++	.proc_read	= seq_read,
++	.proc_lseek	= seq_lseek,
++	.proc_release	= single_release,
++	.proc_write	= diag_enable_proc_write,
++};
++
++static const struct proc_ops diag_ch_occ_proc_fops = {
++	.proc_open	= diag_ch_occ_proc_open,
++	.proc_read	= seq_read,
++	.proc_lseek	= seq_lseek,
++	.proc_release	= single_release,
++};
++
++static const struct proc_ops diag_sta_proc_fops = {
++	.proc_open	= diag_sta_proc_open,
++	.proc_read	= seq_read,
++	.proc_lseek	= seq_lseek,
++	.proc_release	= single_release,
++};
++#else
+ static const struct file_operations diag_statistic_proc_fops = {
+ 	.owner		= THIS_MODULE,
+ 	.open		= diag_statistic_proc_open,
+@@ -722,6 +772,7 @@ static const struct file_operations diag_sta_proc_fops = {
+ 	.llseek		= seq_lseek,
+ 	.release	= single_release,
+ };
++#endif
+ 
+ #if defined(MT7663) || defined(MT7915) || defined(MT7986) || defined(MT7916) || defined(MT7981)
+ void diag_get_snr(RTMP_ADAPTER *pAd, UINT16 wcid, UCHAR *pData)
+@@ -910,7 +961,11 @@ void diag_proc_dir_rm(ENUM_DIAG_BAND diag_band)
+ 
+ void diag_proc_entry_init(ENUM_DIAG_BAND diag_band, DIAG_CTRL *pCtrl)
+ {
++#if KERNEL_VERSION(5, 6, 0) <= LINUX_VERSION_CODE
++	const struct proc_ops *DIAG_PROC_FOPS[5] = {
++#else
+ 	const struct file_operations *DIAG_PROC_FOPS[5] = {
++#endif
+ 		&diag_statistic_proc_fops,
+ 		&diag_duration_proc_fops,
+ 		&diag_enable_proc_fops,
+@@ -1101,7 +1156,9 @@ VOID diag_get_process_info(
+ void diag_conn_error(PRTMP_ADAPTER pAd, UCHAR apidx, UCHAR *addr,
+ 	ENUM_DIAG_CONN_ERROR_CODE Code, UINT32 Reason)
+ {
++#if KERNEL_VERSION(5, 0, 0) > LINUX_VERSION_CODE
+ 	struct timex  txc;
++#endif
+ 	DIAG_ASSOC_ERROR_ENTRY *entry;
+ 	ULONG flags;
+ 	ENUM_DIAG_CONN_ERROR_CODE DiagCode = 0;
+@@ -1134,9 +1191,19 @@ void diag_conn_error(PRTMP_ADAPTER pAd, UCHAR apidx, UCHAR *addr,
+ 		entry = &pCtrl->assoc_error_entry[pCtrl->assoc_error_write_idx];
+ 		memset(entry, 0, sizeof(*entry));
+ 
++#if KERNEL_VERSION(5, 0, 0) <= LINUX_VERSION_CODE
++		{
++			struct timespec64 ts;
++
++			ktime_get_real_ts64(&ts);
++			ts.tv_sec -= sys_tz.tz_minuteswest * 60;
++			rtc_time64_to_tm(ts.tv_sec, &entry->tm);
++		}
++#else
+ 		do_gettimeofday(&(txc.time));
+ 		txc.time.tv_sec -= sys_tz.tz_minuteswest * 60;
+ 		rtc_time_to_tm(txc.time.tv_sec, &entry->tm);
++#endif
+ 
+ 		memcpy(entry->StaAddr, addr, 6);
+ 		if (pAd->ApCfg.MBSSID[apidx].SsidLen > 0 && pAd->ApCfg.MBSSID[apidx].SsidLen <= 32)
+diff --git a/mt_wifi/os/linux/mt_fwdump.c b/mt_wifi/os/linux/mt_fwdump.c
+--- a/mt_wifi/os/linux/mt_fwdump.c
++++ b/mt_wifi/os/linux/mt_fwdump.c
+@@ -64,12 +64,20 @@ static ssize_t fwdumpwrite(struct file *fp, const char __user *buf, size_t cnt,
+ 	return 0;
+ }
+ 
++#if KERNEL_VERSION(5, 6, 0) <= LINUX_VERSION_CODE
++static const struct proc_ops fops_dump = {
++	.proc_open = fwdumpopen,
++	.proc_read = fwdumpread,
++	.proc_write = fwdumpwrite,
++};
++#else
+ static const struct file_operations fops_dump = {
+ 	.owner = THIS_MODULE,
+ 	.open = fwdumpopen,
+ 	.read = fwdumpread,
+ 	.write = fwdumpwrite,
+ };
++#endif
+ 
+ BOOLEAN FWDumpProcInit(VOID *ptr)
+ {
+diff --git a/mt_wifi/os/linux/multi_main_dev.c b/mt_wifi/os/linux/multi_main_dev.c
+--- a/mt_wifi/os/linux/multi_main_dev.c
++++ b/mt_wifi/os/linux/multi_main_dev.c
+@@ -83,7 +83,7 @@ int multi_inf_get_count(void)
+ 	}
+ 
+ 	if (count == 0)
+-		MTWF_DBG(NULL, DBG_CAT_INIT, DBG_SUBCAT_ALL, DBG_LVL_ERROR,
++		MTWF_DBG(NULL, DBG_CAT_INIT, DBG_SUBCAT_ALL, DBG_LVL_INFO,
+ 			 "failed to find nonempty adapt_list!\n");
+ 	return count;
+ }
+@@ -102,8 +102,8 @@ int multi_inf_active_cnt(void)
+ 		}
+ 	}
+ 	if (active_cnt == 0)
+-		MTWF_DBG(NULL, DBG_CAT_INIT, DBG_SUBCAT_ALL, DBG_LVL_ERROR,
+-			 "failed to find nonempty adapt_list!\n");
++		MTWF_DBG(NULL, DBG_CAT_INIT, DBG_SUBCAT_ALL, DBG_LVL_INFO,
++			 "no active adapter remaining\n");
+ 	return active_cnt;
+ }
+ 
+diff --git a/mt_wifi/os/linux/pci_main_dev.c b/mt_wifi/os/linux/pci_main_dev.c
+--- a/mt_wifi/os/linux/pci_main_dev.c
++++ b/mt_wifi/os/linux/pci_main_dev.c
+@@ -265,6 +265,27 @@ static int mt_pci_dev_set(struct pci_dev *pdev, unsigned long *csr_addr)
+ 	print_name = pdev->slot_name;
+ #endif /* LINUX_VERSION_CODE */
+ 
++#if KERNEL_VERSION(5, 18, 0) <= LINUX_VERSION_CODE
++#if defined(PLATFORM_M_STB)
++	if (IS_ENABLED(CONFIG_ARM64) && (!IS_ENABLED(CONFIG_ZONE_DMA))) {
++		if ((rv = dma_set_mask(&pdev->dev, DMA_BIT_MASK(64))) != 0) {
++			MTWF_DBG(NULL, DBG_CAT_HIF, CATHIF_PCI, DBG_LVL_ERROR,
++					 "set DMA mask failed!errno=%d\n", rv);
++			return rv;
++		}
++
++		if ((rv = dma_set_coherent_mask(&pdev->dev, DMA_BIT_MASK(64))) != 0) {
++			MTWF_DBG(NULL, DBG_CAT_HIF, CATHIF_PCI, DBG_LVL_ERROR,
++					 "set DMA consistent mask failed!errno=%d\n", rv);
++			return rv;
++		}
++	}
++	else
++#endif
++	if (!dma_set_mask(&pdev->dev, DMA_BIT_MASK(32))) {
++		dma_set_coherent_mask(&pdev->dev, DMA_BIT_MASK(32));
++	} else {
++#else
+ #if defined(PLATFORM_M_STB)
+ 	if (IS_ENABLED(CONFIG_ARM64) && (!IS_ENABLED(CONFIG_ZONE_DMA))) {
+ 		if ((rv = pci_set_dma_mask(pdev, DMA_BIT_MASK(64))) != 0) {
+@@ -288,6 +309,7 @@ static int mt_pci_dev_set(struct pci_dev *pdev, unsigned long *csr_addr)
+ 		 */
+ 		pci_set_consistent_dma_mask(pdev, DMA_BIT_MASK(32));
+ 	} else {
++#endif
+ 		MTWF_DBG(NULL, DBG_CAT_HIF, CATHIF_PCI, DBG_LVL_ERROR,
+ 				 "set DMA mask failed!errno=%d\n", rv);
+ 		goto err_out;
+diff --git a/mt_wifi/os/linux/rt_linux.c b/mt_wifi/os/linux/rt_linux.c
+--- a/mt_wifi/os/linux/rt_linux.c
++++ b/mt_wifi/os/linux/rt_linux.c
+@@ -998,7 +998,7 @@ RTMP_OS_FD RtmpOSFileOpen(char *pPath, int flag, int mode)
+ 	else if (flag == RTMP_FILE_TRUNC)
+ 		flag = O_TRUNC;
+ 
+-	filePtr = filp_open(pPath, flag, 0);
++	filePtr = filp_open(pPath, flag, mode);
+ 
+ 	if (IS_ERR(filePtr)) {
+ 		MTWF_DBG(NULL, DBG_CAT_INIT, DBG_SUBCAT_ALL, DBG_LVL_ERROR,
+@@ -1191,6 +1191,15 @@ static inline void __RtmpOSTaskCustomize(OS_TASK *pTask)
+ }
+ 
+ 
++#ifdef KTHREAD_SUPPORT
++static int RtmpOSTaskThread(void *data)
++{
++	OS_TASK *pTask = data;
++
++	return pTask->kthread_fn(pTask->kthread_arg);
++}
++#endif /* KTHREAD_SUPPORT */
++
+ static inline NDIS_STATUS __RtmpOSTaskAttach(
+ 	IN OS_TASK *pTask,
+ 	IN RTMP_OS_TASK_CALLBACK fn,
+@@ -1213,7 +1222,9 @@ static inline NDIS_STATUS __RtmpOSTaskAttach(
+ 	}
+ 
+ RETRY:
+-	pTask->kthread_task = kthread_run((cast_fn)fn, (void *)arg, pTask->taskName);
++	pTask->kthread_fn = fn;
++	pTask->kthread_arg = arg;
++	pTask->kthread_task = kthread_run(RtmpOSTaskThread, pTask, pTask->taskName);
+ 
+ 	if (IS_ERR(pTask->kthread_task)) {
+ 		MTWF_DBG(NULL, DBG_CAT_INIT, DBG_SUBCAT_ALL, DBG_LVL_ERROR,
+@@ -1834,10 +1845,12 @@ INT RtmpOSNetDevAlloc(
+ 	*new_dev_p = alloc_etherdev(privDataSize);
+ #endif /* LINUX_VERSION_CODE */
+ 
+-	if (*new_dev_p)
++	if (*new_dev_p) {
++		(*new_dev_p)->needed_headroom = max_t(unsigned short, (*new_dev_p)->needed_headroom, 64);
+ 		return NDIS_STATUS_SUCCESS;
+-	else
++	} else {
+ 		return NDIS_STATUS_FAILURE;
++	}
+ }
+ 
+ 
+@@ -2034,6 +2047,9 @@ int RtmpOSNetDevAttach(
+ #endif
+ #endif
+ 
++	pNetDev->hw_features |= NETIF_F_RXCSUM | NETIF_F_SG;
++	pNetDev->features |= NETIF_F_RXCSUM | NETIF_F_SG;
++
+ 	if (rtnl_locked)
+ 		ret = register_netdevice(pNetDev);
+ 	else
+@@ -2651,11 +2667,16 @@ BOOLEAN RtmpOsStatsAlloc(
+  * Note:
+  * ========================================================================
+  */
++DEFINE_PER_CPU(struct napi_struct *, mtwifi_active_rx_napi);
++EXPORT_SYMBOL(mtwifi_active_rx_napi);
++
+ VOID RtmpOsPktRcvHandle(PNDIS_PACKET pNetPkt, VOID *napi)
+ {
+ 	struct sk_buff *skb = RTPKT_TO_OSPKT(pNetPkt);
++	struct napi_struct *active_napi = this_cpu_read(mtwifi_active_rx_napi);
++	bool skip_gro = !!(PACKET_CB(pNetPkt, 26) & MTWIFI_RXCB_SKIP_GRO);
+ #ifdef CONFIG_CSO_SUPPORT
+-	struct net_device *pNetDev =  GET_OS_PKT_NETDEV(pNetPkt);
++	struct net_device *pNetDev = GET_OS_PKT_NETDEV(pNetPkt);
+ #endif /* CONFIG_CSO_SUPPORT */
+ #ifdef IXIA_C50_MODE
+ 	PRTMP_ADAPTER pAd = NULL;
+@@ -2663,19 +2684,26 @@ VOID RtmpOsPktRcvHandle(PNDIS_PACKET pNetPkt, VOID *napi)
+ #endif
+ 
+ #ifdef CONFIG_CSO_SUPPORT
+-
+ 	if (pNetDev->features & NETIF_F_HW_CSUM) {
+ 		if (RTMP_GET_TCP_CHKSUM_FAIL(pNetPkt))
+ 			skb->ip_summed = CHECKSUM_NONE;
+ 		else
+ 			skb->ip_summed = CHECKSUM_UNNECESSARY;
+ 	}
+-
+ #endif /* CONFIG_CSO_SUPPORT */
+ 
+-	if (napi && in_serving_softirq())
+-		napi_gro_receive((struct napi_struct *)napi, skb);
+-	else {
++	if (skb->ip_summed == CHECKSUM_UNNECESSARY && skb->dev &&
++	    !(skb->dev->features & NETIF_F_RXCSUM))
++		skb->ip_summed = CHECKSUM_NONE;
++
++	PACKET_CB(pNetPkt, 26) = 0;
++
++	if (active_napi && active_napi == (struct napi_struct *)napi && in_softirq()) {
++		if (skip_gro)
++			netif_receive_skb(skb);
++		else
++			napi_gro_receive(active_napi, skb);
++	} else {
+ #ifdef IXIA_C50_MODE
+ 		if (IS_EXPECTED_LENGTH(pAd, skb->len + 14))
+ 			pAd->rx_cnt.rx_pkt_to_os[smp_processor_id()]++;
+@@ -5362,11 +5390,21 @@ UINT32 os_str_spn(CHAR *str1, CHAR *str2)
+ 
+ LONG os_str_tol(const CHAR *str, CHAR **endptr, INT32 base)
+ {
++	if (!str) {
++		if (endptr)
++			*endptr = NULL;
++		return 0;
++	}
+ 	return simple_strtol(str, (char **)endptr, base);
+ }
+ 
+ LONG os_str_toul(const CHAR *str, CHAR **endptr, INT32 base)
+ {
++	if (!str) {
++		if (endptr)
++			*endptr = NULL;
++		return 0;
++	}
+ 	return simple_strtoul(str, (char **)endptr, base);
+ }
+ 
+@@ -5623,33 +5661,24 @@ void os_system_tx_queue_dump(PNET_DEV dev)
+ {
+ 	struct netdev_queue *txq;
+ 	struct Qdisc *q;
+-	struct sk_buff *skb;
+-	int i = 0, j = 0, k = 0;
+-	struct page *p;
+-	size_t page_size;
+-	int len;
++	unsigned int i;
+ 
++	if (!dev)
++		return;
++
++	rcu_read_lock();
+ 	for (i = 0; i < dev->num_tx_queues; i++) {
+ 		txq = netdev_get_tx_queue(dev, i);
+ 		q = rcu_dereference(txq->qdisc);
+-		len = qdisc_qlen(q);
+-		printk("%s(): devname:%s, q=%p, qlen=%d, page size:%lu\n", __func__, dev->name, q, len, PAGE_SIZE);
+-		skb = q->ops->peek(q);
+-		/* If we run with a TX queue, check if the queue is too long*/
+-		for (j = 0; j < len; j++) {
+-			printk("%s(): skb=%p,len:%d, skb->head: %p,%p , dev:%s,\n",
+-				__func__, skb, skb->len, skb->data, skb->data, skb->dev->name);
+-			if (skb->head) {
+-				p = virt_to_head_page(skb->head);
+-				page_size = PAGE_SIZE << compound_order(p);
+-				printk("%s(): index:%d, page:%p ,rfcnt:%d, page size:%zu, order:%u\n", __func__, k++, p,OS_PAGE_REF(p), page_size, (unsigned int) compound_order(p));
+-			}
+-			skb = skb->next;
+-		}
+-		printk("%s(): qdisc stats!\n", __func__);
+-		printk("%s(): qlen: %d, backlog: %d\n", __func__, q->qstats.qlen, q->qstats.backlog);
+-		printk("%s(): drops: %d, requeues: %d, overlimits:% d\n", __func__, q->qstats.drops, q->qstats.requeues, q->qstats.overlimits);
++		if (!q)
++			continue;
++		printk("%s(): devname:%s, q=%p, qlen=%u, page size:%lu\n",
++		       __func__, dev->name, q, qdisc_qlen(q), PAGE_SIZE);
++		printk("%s(): qdisc stats qlen=%u backlog=%u drops=%u requeues=%u overlimits=%u\n",
++		       __func__, q->qstats.qlen, q->qstats.backlog,
++		       q->qstats.drops, q->qstats.requeues, q->qstats.overlimits);
+ 	}
++	rcu_read_unlock();
+ }
+ #endif /*CONFIG_DBG_QDISC*/
+ 
+diff --git a/mt_wifi/os/linux/rt_main_dev.c b/mt_wifi/os/linux/rt_main_dev.c
+--- a/mt_wifi/os/linux/rt_main_dev.c
++++ b/mt_wifi/os/linux/rt_main_dev.c
+@@ -240,6 +240,9 @@ int mt_wifi_close(VOID *dev)
+ 	csi_support_deinit(pAd);
+ #endif
+ 
++#ifdef MTK_FE_RESET_RECOVER
++	mtk_fe_reset_abort((struct _RTMP_ADAPTER *)pAd);
++#endif
+ 
+ 	RTMPDrvClose(pAd, net_dev);
+ 
+@@ -738,6 +741,7 @@ int rt28xx_packet_xmit(void *pkt)
+ 	if (wdev == NULL) {
+ 		MTWF_DBG(NULL, DBG_CAT_INIT, DBG_SUBCAT_ALL, DBG_LVL_ERROR, "wdev is NULL!\n");
+ 		ASSERT(wdev);
++		RELEASE_NDIS_PACKET(NULL, pPacket, NDIS_STATUS_FAILURE);
+ 		return status;
+ 	}
+ 
+diff --git a/mt_wifi/os/linux/rt_proc.c b/mt_wifi/os/linux/rt_proc.c
+--- a/mt_wifi/os/linux/rt_proc.c
++++ b/mt_wifi/os/linux/rt_proc.c
+@@ -76,6 +76,13 @@ static ssize_t procCSIDataPrepare(
+ static int procCSIDataOpen(struct inode *n, struct file *f);
+ static int procCSIDataRelease(struct inode *n, struct file *f);
+ 
++#if KERNEL_VERSION(5, 6, 0) <= LINUX_VERSION_CODE
++static const struct proc_ops csidata_ops = {
++	.proc_read = procCSIDataRead,
++	.proc_open = procCSIDataOpen,
++	.proc_release = procCSIDataRelease,
++};
++#else
+ static const struct file_operations csidata_ops = {
+ 	.owner = THIS_MODULE,
+ 	.read = procCSIDataRead,
+@@ -83,6 +90,7 @@ static const struct file_operations csidata_ops = {
+ 	.release = procCSIDataRelease,
+ };
+ #endif
++#endif
+ 
+ #if defined(CONFIG_PROC_FS) && defined(VIDEO_TURBINE_SUPPORT)
+ extern struct proc_dir_entry *procRegDir;
+@@ -847,7 +855,7 @@ static ssize_t procCSIDataRead(struct file *filp,
+ 	temp = prCSIInfo->byte_stream;
+ 
+ 	if (!temp) {
+-		MTWF_DBG(pAd, (DBG_CAT_ALL, DBG_SUBCAT_ALL, DBG_LVL_ERROR,
++		MTWF_DBG(pAd, DBG_CAT_ALL, DBG_SUBCAT_ALL, DBG_LVL_ERROR,
+ 		"temp NULL pointer!!!\n");
+ 		return -1;
+ 	}
+diff --git a/mt_wifi/os/linux/rt_profile.c b/mt_wifi/os/linux/rt_profile.c
+--- a/mt_wifi/os/linux/rt_profile.c
++++ b/mt_wifi/os/linux/rt_profile.c
+@@ -1411,7 +1411,11 @@ void announce_802_11_radiotap_packet(RTMP_ADAPTER *pAd, PNDIS_PACKET pPacket, st
+ 	if (pOSPkt->dev == NULL)
+ 		RELEASE_NDIS_PACKET(pAd, pPacket, NDIS_STATUS_FAILURE);
+ 	else
++#if KERNEL_VERSION(5, 18, 0) <= LINUX_VERSION_CODE
++		netif_rx(pOSPkt);
++#else
+ 		netif_rx_ni(pOSPkt);
++#endif
+ 
+ }
+ #endif
+@@ -1437,10 +1441,34 @@ void announce_802_3_packet(
+ 	if (pAd == NULL || pPacket == NULL)
+ 		return;
+ 	MEM_DBG_PKT_FREE_INC(pPacket);
+-
+ #ifdef CONFIG_WIFI_PREFETCH_RXDATA
+ 	prefetch(GET_OS_PKT_DATAPTR(pPacket));
+-#endif /* CONFIG_WIFI_PREFETCH_RXDATA */
++#endif
++
++#ifdef STATS_COUNT_SUPPORT
++	{
++		struct sk_buff *pOSPkt = RTPKT_TO_OSPKT(pRxPkt);
++		struct wifi_dev *wdev = pOSPkt->dev ?
++			RTMP_OS_NETDEV_GET_WDEV(pOSPkt->dev) : NULL;
++
++		if (wdev && pOSPkt->len >= ETH_HLEN &&
++		    is_multicast_ether_addr(pOSPkt->data) &&
++		    !is_broadcast_ether_addr(pOSPkt->data)) {
++#ifdef CONFIG_AP_SUPPORT
++			if (wdev->wdev_type == WDEV_TYPE_AP &&
++			    (UCHAR)wdev->func_idx < MAX_MBSSID_NUM(pAd))
++				pAd->ApCfg.MBSSID[(UCHAR)wdev->func_idx].mcPktsRx++;
++#endif /* CONFIG_AP_SUPPORT */
++#if defined(CONFIG_STA_SUPPORT) || defined(APCLI_SUPPORT)
++			if (wdev->wdev_type == WDEV_TYPE_STA &&
++			    (UCHAR)wdev->func_idx < MAX_MULTI_STA)
++				pAd->StaCfg[(UCHAR)wdev->func_idx].StaStatistic.mcPktsRx++;
++#endif /* CONFIG_STA_SUPPORT || APCLI_SUPPORT */
++		}
++	}
++#endif /* STATS_COUNT_SUPPORT */
++
++/* prefetched above stats access */
+ 
+ #ifdef APCLI_AS_WDS_STA_SUPPORT
+ 		if (pAd->StaCfg[0].wdev.wds_enable == 0) {
+@@ -2206,6 +2234,36 @@ int RTMPSendPackets(
+ 		return 0;
+ 	}
+ 
++	if (skb_is_nonlinear(RTPKT_TO_OSPKT(pPacket))) {
++		struct sk_buff *skb = RTPKT_TO_OSPKT(pPacket);
++		struct _RTMP_CHIP_CAP *cap = hc_get_chip_cap(pAd->hdev_ctrl);
++		u32 pull_len = min_t(u32, skb->len, (cap && cap->CtParseLen) ? cap->CtParseLen : 72);
++		bool need_lin = skb_has_frag_list(skb) ||
++				(1 + skb_shinfo(skb)->nr_frags) > MAX_BUF_NUM_PER_PKT ||
++				skb_headlen(skb) > MAX_TXP_LEN;
++
++		if (!need_lin) {
++			u8 fi;
++
++			for (fi = 0; fi < skb_shinfo(skb)->nr_frags; fi++) {
++				if (skb_frag_size(&skb_shinfo(skb)->frags[fi]) > MAX_TXP_LEN) {
++					need_lin = true;
++					break;
++				}
++			}
++		}
++		if (need_lin || !pskb_may_pull(skb, pull_len)) {
++			if (skb_linearize(skb) != 0) {
++				RELEASE_NDIS_PACKET(pAd, pPacket, NDIS_STATUS_FAILURE);
++				tr_cnt->pkt_len_invalid++;
++				return 0;
++			}
++		} else if (skb_cloned(skb) && pskb_expand_head(skb, 0, 0, GFP_ATOMIC) != 0) {
++			RELEASE_NDIS_PACKET(pAd, pPacket, NDIS_STATUS_FAILURE);
++			return 0;
++		}
++	}
++
+ #ifdef VERIFICATION_MODE
+ 	if (pAd->veri_ctrl.verify_mode_on == VERIFY_ON) {
+ 		RELEASE_NDIS_PACKET(pAd, pPacket, NDIS_STATUS_SUCCESS);
+@@ -2436,11 +2494,11 @@ INT RTMP_AP_IoctlPrepare(RTMP_ADAPTER *pAd, VOID *pCB)
+ 				pObj->pSecConfig = &pAd->WdsTab.WdsEntry[index].wdev.SecConfig;
+ 				break;
+ 			}
++		}
+ 
+-			if (index == MAX_WDS_ENTRY) {
+-				MTWF_DBG(pAd, DBG_CAT_CFG, DBG_SUBCAT_ALL, DBG_LVL_ERROR, "can not find wds I/F\n");
+-				return -ENETDOWN;
+-			}
++		if (index == MAX_WDS_ENTRY) {
++			MTWF_DBG(pAd, DBG_CAT_CFG, DBG_SUBCAT_ALL, DBG_LVL_ERROR, "can not find wds I/F\n");
++			return -ENETDOWN;
+ 		}
+ 	}
+ 
+@@ -2455,11 +2513,11 @@ INT RTMP_AP_IoctlPrepare(RTMP_ADAPTER *pAd, VOID *pCB)
+ 				pObj->pSecConfig = &pAd->StaCfg[index].wdev.SecConfig;
+ 				break;
+ 			}
++		}
+ 
+-			if (index == MAX_APCLI_NUM) {
+-				MTWF_DBG(pAd, DBG_CAT_CFG, DBG_SUBCAT_ALL, DBG_LVL_ERROR, "can not find Apcli I/F\n");
+-				return -ENETDOWN;
+-			}
++		if (index == MAX_APCLI_NUM) {
++			MTWF_DBG(pAd, DBG_CAT_CFG, DBG_SUBCAT_ALL, DBG_LVL_ERROR, "can not find Apcli I/F\n");
++			return -ENETDOWN;
+ 		}
+ 
+ 		APCLI_MR_APIDX_SANITY_CHECK(pObj->ioctl_if);
+diff --git a/mt_wifi/os/linux/rt_rbus_pci_util.c b/mt_wifi/os/linux/rt_rbus_pci_util.c
+--- a/mt_wifi/os/linux/rt_rbus_pci_util.c
++++ b/mt_wifi/os/linux/rt_rbus_pci_util.c
+@@ -121,7 +121,7 @@ PNDIS_PACKET RTMP_AllocateRxPacketBuffer(
+ 			if (buf_flags & BUF_ZERO)
+ 				NdisZeroMemory((unsigned char *)pkt + SKB_BUF_HEADROOM_RSV, size);
+ 
+-			NdisZeroMemory((unsigned char *)pkt, SKB_BUF_HEADROOM_RSV);
++			NdisZeroMemory((unsigned char *)pkt, min_t(size_t, SKB_BUF_HEADROOM_RSV, 64));
+ 			*va = (unsigned char *)pkt + SKB_BUF_HEADROOM_RSV;
+ 		}
+ 
+diff --git a/mt_wifi/os/linux/rt_txrx_hook.c b/mt_wifi/os/linux/rt_txrx_hook.c
+--- a/mt_wifi/os/linux/rt_txrx_hook.c
++++ b/mt_wifi/os/linux/rt_txrx_hook.c
+@@ -1,88 +1,107 @@
++#include <linux/list.h>
++#include <linux/mutex.h>
++#include <linux/rculist.h>
++#include <linux/srcu.h>
+ #include <os/rt_linux_txrx_hook.h>
+ 
+ struct mt_wlan_hook_ctrl wlan_hook;
++static DEFINE_MUTEX(wlan_hook_mutex);
++DEFINE_STATIC_SRCU(wlan_hook_srcu);
+ 
+-/*
+-*
+-*/
+-void mt_wlan_hook_init(void)
++static inline bool mt_wlan_hook_is_atomic(unsigned short hook)
+ {
+-	os_zero_mem(&wlan_hook, sizeof(struct mt_wlan_hook_ctrl));
+-	DlListInit(&wlan_hook.hook_head);
++	return hook == WLAN_HOOK_TX ||
++	       hook == WLAN_HOOK_RX ||
++	       hook == WLAN_HOOK_ISR;
+ }
+ 
++void mt_wlan_hook_init(void)
++{
++	mutex_lock(&wlan_hook_mutex);
++	INIT_LIST_HEAD(&wlan_hook.hook_head);
++	mutex_unlock(&wlan_hook_mutex);
++}
+ 
+-/*
+-*
+-*/
+ int mt_wlan_hook_call(unsigned short hook, void *ad, void *priv)
+ {
+ 	struct mt_wlan_hook_ops *cur;
+ 
+-	cur = DlListEntry((&wlan_hook.hook_head)->Next, struct mt_wlan_hook_ops, list);
+-	if (cur) {
+-		DlListForEach(cur, &wlan_hook.hook_head, struct mt_wlan_hook_ops, list)
++	if (hook >= WLAN_HOOK_END)
++		return -1;
+ 
+-		if (cur->hooks & 1 << hook)
+-			cur->fun(hook, ad, priv);
++	if (mt_wlan_hook_is_atomic(hook)) {
++		rcu_read_lock();
++		list_for_each_entry_rcu(cur, &wlan_hook.hook_head, list) {
++			if (cur->fun && (cur->hooks & BIT(hook)))
++				cur->fun(hook, ad, priv);
++		}
++		rcu_read_unlock();
++	} else {
++		int idx = srcu_read_lock(&wlan_hook_srcu);
++
++		list_for_each_entry_srcu(cur, &wlan_hook.hook_head, list,
++					 srcu_read_lock_held(&wlan_hook_srcu)) {
++			if (cur->fun && (cur->hooks & BIT(hook)))
++				cur->fun(hook, ad, priv);
++		}
++		srcu_read_unlock(&wlan_hook_srcu, idx);
+ 	}
+ 
+ 	return 0;
+ }
+ 
+-
+-/*
+-*
+-*/
+ int mt_wlan_hook_register(struct mt_wlan_hook_ops *ops)
+ {
+-	struct mt_wlan_hook_ops *next = NULL;
+-	struct mt_wlan_hook_ops *cur = NULL;
++	struct mt_wlan_hook_ops *cur;
++	struct list_head *prev;
+ 
+ 	if (!ops)
+ 		return -1;
+ 
+-	cur = DlListEntry((&wlan_hook.hook_head)->Next, struct mt_wlan_hook_ops, list);
+-	if (cur) {
+-		DlListForEachSafe(cur, next, &wlan_hook.hook_head,
+-						  struct mt_wlan_hook_ops, list)
+-
+-		if (cur && ops->priority > cur->priority) {
+-			(ops->list).Next = &next->list;
+-			cur->list.Next = &ops->list;
++	INIT_LIST_HEAD(&ops->list);
++	mutex_lock(&wlan_hook_mutex);
++	list_for_each_entry(cur, &wlan_hook.hook_head, list) {
++		if (cur == ops) {
++			mutex_unlock(&wlan_hook_mutex);
+ 			return 0;
+ 		}
+-
+-		/*add first entry*/
+-		DlListAdd(&wlan_hook.hook_head, &ops->list);
+ 	}
++	prev = &wlan_hook.hook_head;
++	list_for_each_entry(cur, &wlan_hook.hook_head, list) {
++		if (ops->priority > cur->priority)
++			break;
++		prev = &cur->list;
++	}
++	list_add_rcu(&ops->list, prev);
++	mutex_unlock(&wlan_hook_mutex);
+ 
+ 	return 0;
+ }
+ EXPORT_SYMBOL(mt_wlan_hook_register);
+ 
+-
+-/*
+-*
+-*/
+ int mt_wlan_hook_unregister(struct mt_wlan_hook_ops *ops)
+ {
+-	struct mt_wlan_hook_ops *next, *cur;
++	struct mt_wlan_hook_ops *cur;
++	bool found = false;
+ 
+ 	if (!ops)
+ 		return -1;
+ 
+-	cur = DlListEntry((&wlan_hook.hook_head)->Next, struct mt_wlan_hook_ops, list);
+-	if (cur) {
+-		DlListForEachSafe(cur, next, &wlan_hook.hook_head,
+-						  struct mt_wlan_hook_ops, list)
+-
++	mutex_lock(&wlan_hook_mutex);
++	list_for_each_entry(cur, &wlan_hook.hook_head, list) {
+ 		if (ops == cur) {
+-			DlListDel(&ops->list);
+-			return 0;
++			list_del_rcu(&ops->list);
++			found = true;
++			break;
+ 		}
+ 	}
++	mutex_unlock(&wlan_hook_mutex);
++
++	if (!found)
++		return -1;
+ 
+-	return -1;
++	synchronize_rcu();
++	synchronize_srcu(&wlan_hook_srcu);
++	return 0;
+ }
+ EXPORT_SYMBOL(mt_wlan_hook_unregister);
+diff --git a/mt_wifi/os/linux/sta_ioctl.c b/mt_wifi/os/linux/sta_ioctl.c
+--- a/mt_wifi/os/linux/sta_ioctl.c
++++ b/mt_wifi/os/linux/sta_ioctl.c
+@@ -32,8 +32,34 @@
+ #include "rtmp_comm.h"
+ #include "rt_os_util.h"
+ #include "rt_os_net.h"
++#include <linux/capability.h>
++#include "rtmp_def.h"
+ /*#include	"rt_config.h" */
+ 
++static BOOLEAN sta_rt_priv_oid_is_public_get(USHORT subcmd)
++{
++	if (subcmd & OID_GET_SET_TOGGLE)
++		return FALSE;
++
++	switch (subcmd) {
++	case OID_802_11_COUNTRYCODE:
++	case OID_802_11_BW:
++	case RT_OID_802_11_PHY_MODE:
++	case OID_802_11_SECURITY_TYPE:
++#ifdef LLTD_SUPPORT
++	case RT_OID_GET_PHY_MODE:
++#endif
++	case OID_802_11_BSSID:
++	case OID_802_11_SSID:
++	case OID_802_11_RSSI:
++	case OID_802_11_STATISTICS:
++	case OID_GEN_MEDIA_CONNECT_STATUS:
++		return TRUE;
++	default:
++		return FALSE;
++	}
++}
++
+ #ifdef DBG
+ extern int   DebugLevel;
+ extern UINT32 DebugCategory;
+@@ -1945,6 +1971,8 @@ int rt_ioctl_setparam(struct net_device *dev, struct iw_request_info *info,
+ 		return -ENETDOWN;
+ 	}
+ 
++	if (!capable(CAP_NET_ADMIN))
++		return -EPERM;
+ 
+ 	if (!*this_char)
+ 		return -EINVAL;
+@@ -2002,6 +2030,9 @@ int rt_ioctl_showparam(struct net_device *dev, struct iw_request_info *info,
+ 		return -ENETDOWN;
+ 	}
+ 
++	if (!capable(CAP_NET_ADMIN))
++		return -EPERM;
++
+ 	if (!*this_char)
+ 		return -EINVAL;
+ 
+@@ -2171,6 +2202,9 @@ rt_private_show(struct net_device *dev, struct iw_request_info *info,
+ 		return -ENETDOWN;
+ 	}
+ 
++	if (!capable(CAP_NET_ADMIN))
++		return -EPERM;
++
+ 	if (DetermineCallerInterface(dev, pAd) != NDIS_STATUS_SUCCESS)
+ 		return -EFAULT;
+ 
+@@ -2732,7 +2766,7 @@ static const iw_handler rt_handler[] = {
+ 	(iw_handler) rt_ioctl_giwpriv,		/* SIOCSIWPRIV  for Android */
+ 	(iw_handler) NULL /* kernel code */,    /* SIOCGIWPRIV   */
+ 	(iw_handler) NULL /* not used */,		/* SIOCSIWSTATS  */
+-	(iw_handler) rt28xx_get_wireless_stats /* kernel code */,    /* SIOCGIWSTATS  */
++	(iw_handler) NULL /* kernel code */,    /* SIOCGIWSTATS  */
+ 	(iw_handler) NULL,		                /* SIOCSIWSPY    */
+ 	(iw_handler) NULL,		                /* SIOCGIWSPY    */
+ 	(iw_handler) NULL,				        /* SIOCSIWTHRSPY */
+@@ -2905,6 +2939,8 @@ INT rt28xx_sta_ioctl(void *net_dev_obj, void *rq, INT cmd) /* snowpin for ap/sta
+ #ifdef CONFIG_QA
+ 
+ 	case RTPRIV_IOCTL_ATE: {
++		if (!capable(CAP_NET_ADMIN))
++			return -EPERM;
+ 		/* ATE is always controlled by ra0 */
+ 		RTMP_COM_IoctlHandle(pAd, wrq, CMD_RTPRIV_IOCTL_ATE, 0, wrqin->ifr_name, 0);
+ 	}
+@@ -3073,12 +3109,16 @@ INT rt28xx_sta_ioctl(void *net_dev_obj, void *rq, INT cmd) /* snowpin for ap/sta
+ 	case RT_PRIV_IOCTL:
+ #ifdef RT_CFG80211_ANDROID_PRIV_LIB_SUPPORT
+ 			/* YF: Android Private Lib Entry */
++			if (!capable(CAP_NET_ADMIN))
++				return -EPERM;
+ 			rt_android_private_command_entry(pAd, net_dev, (struct ifreq *)rq, cmd);
+ 		break;
+ #endif /* RT_CFG80211_ANDROID_PRIV_LIB_SUPPORT */
+ 
+ 	case RT_PRIV_IOCTL_EXT:
+ 		subcmd = wrqin->u.data.flags;
++		if (!capable(CAP_NET_ADMIN) && !sta_rt_priv_oid_is_public_get(subcmd))
++			return -EPERM;
+ 		Status = RTMP_STA_IoctlHandle(pAd, wrq, CMD_RT_PRIV_IOCTL, subcmd,
+ 									  NULL, 0, RT_DEV_PRIV_FLAGS_GET(net_dev));
+ 		break;
+@@ -3104,6 +3144,8 @@ INT rt28xx_sta_ioctl(void *net_dev_obj, void *rq, INT cmd) /* snowpin for ap/sta
+ 		break;
+ 
+ 	case RTPRIV_IOCTL_SET:
++		if (!capable(CAP_NET_ADMIN))
++			return -EPERM;
+ #if (KERNEL_VERSION(5, 4, 0) > LINUX_VERSION_CODE)
+ 		if (access_ok(VERIFY_READ, wrqin->u.data.pointer, wrqin->u.data.length) != TRUE)
+ #else
+@@ -3114,6 +3156,8 @@ INT rt28xx_sta_ioctl(void *net_dev_obj, void *rq, INT cmd) /* snowpin for ap/sta
+ 		return rt_ioctl_setparam(net_dev, NULL, NULL, wrqin->u.data.pointer);
+ 
+ 	case RTPRIV_IOCTL_STA_SHOW: /* snowpin for ap/sta */
++		if (!capable(CAP_NET_ADMIN))
++			return -EPERM;
+ #if (KERNEL_VERSION(5, 4, 0) > LINUX_VERSION_CODE)
+ 		if (access_ok(VERIFY_READ, wrqin->u.data.pointer, wrqin->u.data.length) != TRUE)
+ #else
+@@ -3131,12 +3175,16 @@ INT rt28xx_sta_ioctl(void *net_dev_obj, void *rq, INT cmd) /* snowpin for ap/sta
+ #ifdef DBG
+ 
+ 	case RTPRIV_IOCTL_MAC:
++		if (!capable(CAP_NET_ADMIN))
++			return -EPERM;
+ 		RTMP_STA_IoctlHandle(pAd, wrq, CMD_RTPRIV_IOCTL_MAC, 0,
+ 							 NULL, 0, RT_DEV_PRIV_FLAGS_GET(net_dev));
+ 		/*			RTMPIoctlMAC(pAd, wrq); */
+ 		break;
+ 
+ 	case RTPRIV_IOCTL_E2P:
++		if (!capable(CAP_NET_ADMIN))
++			return -EPERM;
+ 		RTMP_STA_IoctlHandle(pAd, wrq, CMD_RTPRIV_IOCTL_E2P, 0,
+ 							 NULL, 0, RT_DEV_PRIV_FLAGS_GET(net_dev));
+ 		/*			RTMPIoctlE2PROM(pAd, wrq); */
+@@ -3144,6 +3192,8 @@ INT rt28xx_sta_ioctl(void *net_dev_obj, void *rq, INT cmd) /* snowpin for ap/sta
+ #ifdef RTMP_RF_RW_SUPPORT
+ 
+ 	case RTPRIV_IOCTL_RF:
++		if (!capable(CAP_NET_ADMIN))
++			return -EPERM;
+ 		RTMP_STA_IoctlHandle(pAd, wrq, CMD_RTPRIV_IOCTL_RF, 0,
+ 							 NULL, 0, RT_DEV_PRIV_FLAGS_GET(net_dev));
+ 		/*			RTMPIoctlRF(pAd, wrq); */

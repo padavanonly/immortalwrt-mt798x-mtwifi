@@ -1,0 +1,1005 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 16:00:00 +0800
+Subject: [PATCH] mt_wifi: consolidate build, chip ops, MCU firmware API, and rate control
+
+Consolidate Makefile/compiler flags, MT7981/MT7986 chip ops, MCU firmware
+download/command API, FMAC, TWT, rate control, SingleSKU, and wlan_service.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+diff --git a/mt_wifi/chips/mt7981.c b/mt_wifi/chips/mt7981.c
+--- a/mt_wifi/chips/mt7981.c
++++ b/mt_wifi/chips/mt7981.c
+@@ -11875,14 +11875,14 @@ static VOID mt7981_chipCap_init(struct _RTMP_ADAPTER *pAd, RTMP_CHIP_CAP *chip_c
+ #endif
+ 	chip_cap->rx_qm = GENERIC_QM;
+ 	chip_cap->qm_tm = TASKLET_METHOD;
+-	chip_cap->hif_tm = TASKLET_METHOD;
++	chip_cap->hif_tm = TASKLET_NAPI_METHOD;
+ 
+ 	if (chip_cap->rx_qm == GENERIC_QM &&
+ 		chip_cap->qm_tm == TASKLET_METHOD) {
+ 		chip_cap->RxSwRpsEnable = TRUE;
+ 		chip_cap->RxSwRpsTpThreshold = 600;
+ 		chip_cap->sw_rps_tp_thd_dl = 1500;
+-		chip_cap->RxSwRpsCpu = 2;
++		chip_cap->RxSwRpsCpu = 1;
+ 	}
+ 
+ 	chip_cap->qos.wmm_detect_method = WMM_DETECT_METHOD1;
+diff --git a/mt_wifi/chips/mt7981_dbg.c b/mt_wifi/chips/mt7981_dbg.c
+--- a/mt_wifi/chips/mt7981_dbg.c
++++ b/mt_wifi/chips/mt7981_dbg.c
+@@ -331,13 +331,16 @@ static INT32 chip_dump_mib_info(struct hdev_ctrl *ctrl, RTMP_STRING *arg)
+ 	UINT8 bss_nums = pChipCap->BssNums;
+ 	UINT32 mac_val0, mac_val, mac_val1, idx, band_idx = 0, band_offset = 0;
+ 	UINT32 msdr6, msdr7, msdr8, msdr9, msdr10, msdr16, msdr17, msdr18, msdr19, msdr20, msdr21;
+-	UINT32 mbxsdr[bss_nums][7];
+-	UINT32 mbtocr[16], mbtbcr[16], mbrocr[16], mbrbcr[16];
+-	UINT32 btocr[bss_nums], btbcr[bss_nums], brocr[bss_nums], brbcr[bss_nums], btdcr[bss_nums], brdcr[bss_nums];
++	UINT32 mbxsdr[16][7];
++	UINT32 mbtocr[16] = {0}, mbtbcr[16] = {0}, mbrocr[16] = {0}, mbrbcr[16] = {0};
++	UINT32 btocr[16], btbcr[16], brocr[16], brbcr[16], btdcr[16], brdcr[16];
+ 	UINT32 mu_cnt[5];
+ 	UINT32 ampdu_cnt[3];
+ 	ULONG per;
+ 
++	if (bss_nums > ARRAY_SIZE(btocr))
++		bss_nums = ARRAY_SIZE(btocr);
++
+ 	for (band_idx = 0; band_idx < pChipCap->band_cnt; band_idx++) {
+ #ifdef CONFIG_AP_SUPPORT
+ 		PBCN_CHECK_INFO_STRUC pBcnCheckInfo = &pAd->BcnCheckInfo[band_idx];
+diff --git a/mt_wifi/chips/mt7986.c b/mt_wifi/chips/mt7986.c
+--- a/mt_wifi/chips/mt7986.c
++++ b/mt_wifi/chips/mt7986.c
+@@ -12347,7 +12347,7 @@ static VOID mt7986_chipCap_init(struct _RTMP_ADAPTER *pAd, RTMP_CHIP_CAP *chip_c
+ #endif
+ 	chip_cap->rx_qm = GENERIC_QM;
+ 	chip_cap->qm_tm = TASKLET_METHOD;
+-	chip_cap->hif_tm = TASKLET_METHOD;
++	chip_cap->hif_tm = TASKLET_NAPI_METHOD;
+ 
+ 	if (chip_cap->rx_qm == GENERIC_QM &&
+ 		chip_cap->qm_tm == TASKLET_METHOD) {
+diff --git a/mt_wifi/chips/mt7986_dbg.c b/mt_wifi/chips/mt7986_dbg.c
+--- a/mt_wifi/chips/mt7986_dbg.c
++++ b/mt_wifi/chips/mt7986_dbg.c
+@@ -359,13 +359,16 @@ static INT32 chip_dump_mib_info(struct hdev_ctrl *ctrl, RTMP_STRING *arg)
+ 	UINT8 bss_nums = pChipCap->BssNums;
+ 	UINT32 mac_val0 = 0, mac_val = 0, mac_val1 = 0, idx, band_idx = 0, band_offset = 0;
+ 	UINT32 msdr6 = 0, msdr7 = 0, msdr8 = 0, msdr9 = 0, msdr10 = 0, msdr16 = 0, msdr17 = 0, msdr18 = 0, msdr19 = 0, msdr20 = 0, msdr21 = 0;
+-	UINT32 mbxsdr[bss_nums][7];
++	UINT32 mbxsdr[16][7];
+ 	UINT32 mbtocr[16] = {0}, mbtbcr[16] = {0}, mbrocr[16] = {0}, mbrbcr[16] = {0};
+-	UINT32 btocr[bss_nums], btbcr[bss_nums], brocr[bss_nums], brbcr[bss_nums], btdcr[bss_nums], brdcr[bss_nums];
++	UINT32 btocr[16], btbcr[16], brocr[16], brbcr[16], btdcr[16], brdcr[16];
+ 	UINT32 mu_cnt[5] = {0};
+ 	UINT32 ampdu_cnt[3] = {0};
+ 	ULONG per;
+ 
++	if (bss_nums > ARRAY_SIZE(btocr))
++		bss_nums = ARRAY_SIZE(btocr);
++
+ 	os_zero_mem(mbxsdr, sizeof(mbxsdr));
+ 	os_zero_mem(btocr, sizeof(btocr));
+ 	os_zero_mem(btdcr, sizeof(btdcr));
+@@ -4108,8 +4111,8 @@ static VOID ShowMsgWatch(RTMP_ADAPTER *pAd)
+ 	UINT32 msg_info_addr[MAX_MSG_INFO_RANGE_NUM] = {0};
+ 	UCHAR *msg = NULL;
+ 	cos_internal_msgid ptr = NULL;
+-	UINT32 task_range_id[MAX_MSG_INFO_RANGE_NUM] = {1, 1, 2, 2};
+-	UINT32 task_range_base[MAX_MSG_INFO_RANGE_NUM] = {1, 100, 100, 138};
++	UINT32 task_range_id[MAX_MSG_INFO_RANGE_NUM] = {1};
++	UINT32 task_range_base[MAX_MSG_INFO_RANGE_NUM] = {1};
+ 
+ 	HW_IO_READ32(pAd->hdev_ctrl, 0x022051B4, &km_total_time);
+ 	if (km_total_time == 0) {
+diff --git a/mt_wifi/mac/mt_fmac.c b/mt_wifi/mac/mt_fmac.c
+--- a/mt_wifi/mac/mt_fmac.c
++++ b/mt_wifi/mac/mt_fmac.c
+@@ -17,6 +17,8 @@
+ 
+ #include "rt_config.h"
+ #include "mac/mac_mt/fmac/mt_fmac.h"
++#include <linux/net.h>
++#include <linux/ratelimit.h>
+ 
+ #ifndef MT7915_MT7916_COEXIST_COMPATIBLE
+ #ifdef MT7986
+@@ -2112,32 +2114,49 @@ INT32 mtf_write_txp_info_by_host(RTMP_ADAPTER *pAd, UCHAR *buf, TX_BLK *tx_blk)
+ 		txp_ptr_len = &txp->arPtrLen[(tx_blk->frame_idx - 4) / 2];
+ 	}
+ 
++	if (tx_blk->pPacket && skb_is_nonlinear(RTPKT_TO_OSPKT(tx_blk->pPacket))) {
++		struct sk_buff *skb = RTPKT_TO_OSPKT(tx_blk->pPacket);
++		UINT32 delta = (UINT32)(tx_blk->pSrcBufData - tx_blk->pSrcBufHeader);
++
++		if (skb_linearize(skb) != 0) {
++			RELEASE_NDIS_PACKET(pAd, tx_blk->pPacket, NDIS_STATUS_FAILURE);
++			return NDIS_STATUS_FAILURE;
++		}
++		tx_blk->pSrcBufHeader = skb->data;
++		tx_blk->pSrcBufData = skb->data + delta;
++		tx_blk->SrcBufLen = (skb->len > delta) ? (skb->len - delta) : 0;
++	}
++
+ 	RTMP_SET_BAND_IDX(tx_blk->pPacket, band_idx);
+ 
+-	if ((tx_blk->frame_idx & 0x1) == 0x0) {
+-		txp_ptr_len->u4Ptr0 = cpu2le32(PCI_MAP_SINGLE(pAd, tx_blk, 0, 1, RTMP_PCI_DMA_TODEVICE));
++	{
++		NDIS_PHYSICAL_ADDRESS map_pa = PCI_MAP_SINGLE(pAd, tx_blk, 0, 1, RTMP_PCI_DMA_TODEVICE);
+ 
+-		if (RTMP_GET_PACKET_MGMT_PKT(tx_blk->pPacket)) {
+-			token = token_tx_enq(pAd, que, tx_blk->pPacket, TOKEN_TX_MGT, tx_blk->Wcid,
+-							txp_ptr_len->u4Ptr0, GET_OS_PKT_LEN(tx_blk->pPacket));
+-		} else {
+-			token = token_tx_enq(pAd, que, tx_blk->pPacket, TOKEN_TX_DATA, tx_blk->Wcid,
+-							txp_ptr_len->u4Ptr0, GET_OS_PKT_LEN(tx_blk->pPacket));
++		if (!map_pa) {
++			RELEASE_NDIS_PACKET(pAd, tx_blk->pPacket, NDIS_STATUS_FAILURE);
++			return NDIS_STATUS_FAILURE;
+ 		}
+ 
+-		txp_ptr_len->u2Len0 = cpu2le16((tx_blk->SrcBufLen & TXD_LEN_MASK_V2) | TXD_LEN_ML_V2);
+-	} else {
+-		txp_ptr_len->u4Ptr1 = cpu2le32(PCI_MAP_SINGLE(pAd, tx_blk, 0, 1, RTMP_PCI_DMA_TODEVICE));
+-
+-		if (RTMP_GET_PACKET_MGMT_PKT(tx_blk->pPacket)) {
++		if (RTMP_GET_PACKET_MGMT_PKT(tx_blk->pPacket))
+ 			token = token_tx_enq(pAd, que, tx_blk->pPacket, TOKEN_TX_MGT, tx_blk->Wcid,
+-							txp_ptr_len->u4Ptr1, GET_OS_PKT_LEN(tx_blk->pPacket));
+-		} else {
++					     map_pa, GET_OS_PKT_LEN(tx_blk->pPacket));
++		else
+ 			token = token_tx_enq(pAd, que, tx_blk->pPacket, TOKEN_TX_DATA, tx_blk->Wcid,
+-							txp_ptr_len->u4Ptr1, GET_OS_PKT_LEN(tx_blk->pPacket));
++					     map_pa, GET_OS_PKT_LEN(tx_blk->pPacket));
++
++		if (token == que->pkt_tkid_invalid) {
++			PCI_UNMAP_SINGLE(pAd, map_pa, GET_OS_PKT_LEN(tx_blk->pPacket), RTMP_PCI_DMA_TODEVICE);
++			RELEASE_NDIS_PACKET(pAd, tx_blk->pPacket, NDIS_STATUS_FAILURE);
++			return NDIS_STATUS_FAILURE;
+ 		}
+ 
+-		txp_ptr_len->u2Len1 = cpu2le16((tx_blk->SrcBufLen & TXD_LEN_MASK_V2) | TXD_LEN_ML_V2);
++		if ((tx_blk->frame_idx & 0x1) == 0x0) {
++			txp_ptr_len->u4Ptr0 = cpu2le32(map_pa);
++			txp_ptr_len->u2Len0 = cpu2le16((tx_blk->SrcBufLen & TXD_LEN_MASK_V2) | TXD_LEN_ML_V2);
++		} else {
++			txp_ptr_len->u4Ptr1 = cpu2le32(map_pa);
++			txp_ptr_len->u2Len1 = cpu2le16((tx_blk->SrcBufLen & TXD_LEN_MASK_V2) | TXD_LEN_ML_V2);
++		}
+ 	}
+ 
+ 	if (tx_blk->frame_idx < 4)
+@@ -2201,32 +2220,140 @@ INT32 mtf_write_txp_info_by_wa(RTMP_ADAPTER *pAd, UCHAR *buf, TX_BLK *pTxBlk)
+ 	}
+ #endif
+ 
+-	dma_addr = PCI_MAP_SINGLE(pAd, pTxBlk, 0, 1, RTMP_PCI_DMA_TODEVICE);
+-	pl_cnt = pTxBlk->SrcBufLen / MAX_TXP_LEN;
+-	if ((pTxBlk->SrcBufLen % MAX_TXP_LEN) != 0)
+-		pl_cnt++;
++	{
++		struct sk_buff *skb = RTPKT_TO_OSPKT(pTxBlk->pPacket);
++		struct device *pdev = ((POS_COOKIE)(pAd->OS_Cookie))->pDev;
++		RTMP_CHIP_CAP *cap = hc_get_chip_cap(pAd->hdev_ctrl);
++		u32 ct_parse_len = (cap && cap->CtParseLen) ? cap->CtParseLen : 72;
++		UINT32 frag_pa[MAX_BUF_NUM_PER_PKT - 1] = {0};
++		UINT16 frag_len[MAX_BUF_NUM_PER_PKT - 1] = {0};
++		UINT8 frag_cnt = 0;
++		UINT32 head_map_len = pTxBlk->SrcBufLen;
++
++		if (skb && skb_is_nonlinear(skb)) {
++			u8 nr_frags = skb_shinfo(skb)->nr_frags;
++			UINT32 delta = (pTxBlk->pSrcBufData > skb->data) ?
++				       (UINT32)(pTxBlk->pSrcBufData - skb->data) : 0;
++			u32 hlen = (skb_headlen(skb) > delta) ? (skb_headlen(skb) - delta) : 0;
++			bool force_lin = !TX_BLK_TEST_FLAG(pTxBlk, fTX_HDR_TRANS) ||
++					 skb_has_frag_list(skb) ||
++					 (1 + nr_frags) > MAX_BUF_NUM_PER_PKT ||
++					 hlen < ct_parse_len || hlen > MAX_TXP_LEN;
++
++			if (!force_lin) {
++				u8 fi;
++
++				for (fi = 0; fi < nr_frags; fi++) {
++					u32 flen = skb_frag_size(&skb_shinfo(skb)->frags[fi]);
++
++					if (flen == 0 || flen > MAX_TXP_LEN) {
++						force_lin = true;
++						break;
++					}
++				}
++			}
+ 
+-	last_pl_len = (pTxBlk->SrcBufLen % MAX_TXP_LEN != 0)
+-			? pTxBlk->SrcBufLen % MAX_TXP_LEN : MAX_TXP_LEN;
++			if (force_lin) {
++				if (skb_linearize(skb) != 0) {
++					RELEASE_NDIS_PACKET(pAd, pTxBlk->pPacket, NDIS_STATUS_FAILURE);
++					return NDIS_STATUS_FAILURE;
++				}
++				pTxBlk->pSrcBufHeader = skb->data;
++				pTxBlk->pSrcBufData = skb->data + delta;
++				pTxBlk->SrcBufLen = (skb->len > delta) ? (skb->len - delta) : 0;
++				head_map_len = pTxBlk->SrcBufLen;
++			} else {
++				dma_addr_t hpa = dma_map_single(pdev, pTxBlk->pSrcBufData, hlen, DMA_TO_DEVICE);
++				u8 fi;
++
++				if (dma_mapping_error(pdev, hpa) || upper_32_bits((u64)hpa)) {
++					if (!dma_mapping_error(pdev, hpa))
++						dma_unmap_single(pdev, hpa, hlen, DMA_TO_DEVICE);
++					RELEASE_NDIS_PACKET(pAd, pTxBlk->pPacket, NDIS_STATUS_FAILURE);
++					return NDIS_STATUS_FAILURE;
++				}
++				dma_addr = (UINT32)hpa;
++				head_map_len = hlen;
++				pTxBlk->SrcBufPA = hpa;
++				cr4_txp_msdu_info->buf_ptr[0] = cpu2le32(dma_addr);
++				cr4_txp_msdu_info->buf_len[0] = cpu2le16(hlen & TXD_LEN_MASK_V2);
++
++				for (fi = 0; fi < nr_frags; fi++) {
++					const skb_frag_t *frag = &skb_shinfo(skb)->frags[fi];
++					u32 flen = skb_frag_size(frag);
++					dma_addr_t fpa = skb_frag_dma_map(pdev, frag, 0, flen, DMA_TO_DEVICE);
++
++					if (dma_mapping_error(pdev, fpa) || upper_32_bits((u64)fpa)) {
++						u8 j;
++
++						if (!dma_mapping_error(pdev, fpa))
++							dma_unmap_page(pdev, fpa, flen, DMA_TO_DEVICE);
++						for (j = 0; j < frag_cnt; j++)
++							dma_unmap_page(pdev, (dma_addr_t)frag_pa[j], frag_len[j], DMA_TO_DEVICE);
++						dma_unmap_single(pdev, hpa, hlen, DMA_TO_DEVICE);
++						RELEASE_NDIS_PACKET(pAd, pTxBlk->pPacket, NDIS_STATUS_FAILURE);
++						return NDIS_STATUS_FAILURE;
++					}
++					frag_pa[fi] = (UINT32)fpa;
++					frag_len[fi] = (UINT16)flen;
++					frag_cnt++;
++					cr4_txp_msdu_info->buf_ptr[1 + fi] = cpu2le32((UINT32)fpa);
++					cr4_txp_msdu_info->buf_len[1 + fi] = cpu2le16(flen & TXD_LEN_MASK_V2);
++				}
++				pl_cnt = 1 + frag_cnt;
++			}
++		}
+ 
+-	for (index = 0; index < pl_cnt; index++) {
+-		cr4_txp_msdu_info->buf_ptr[index] = cpu2le32(dma_addr + MAX_TXP_LEN*index);
++		if (!frag_cnt) {
++			pl_cnt = pTxBlk->SrcBufLen / MAX_TXP_LEN;
++			if ((pTxBlk->SrcBufLen % MAX_TXP_LEN) != 0)
++				pl_cnt++;
+ 
+-		if (index == (pl_cnt - 1))
+-			cr4_txp_msdu_info->buf_len[index] = cpu2le16((last_pl_len & TXD_LEN_MASK_V2));
+-		else
+-			cr4_txp_msdu_info->buf_len[index] = cpu2le16(MAX_TXP_LEN & TXD_LEN_MASK_V2);
+-	}
++			if (pl_cnt == 0 || pl_cnt > MAX_BUF_NUM_PER_PKT) {
++				RELEASE_NDIS_PACKET(pAd, pTxBlk->pPacket, NDIS_STATUS_FAILURE);
++				return NDIS_STATUS_FAILURE;
++			}
+ 
+-	RTMP_SET_BAND_IDX(pTxBlk->pPacket, band_idx);
++			dma_addr = PCI_MAP_SINGLE(pAd, pTxBlk, 0, 1, RTMP_PCI_DMA_TODEVICE);
++			if (!dma_addr) {
++				RELEASE_NDIS_PACKET(pAd, pTxBlk->pPacket, NDIS_STATUS_FAILURE);
++				return NDIS_STATUS_FAILURE;
++			}
++			head_map_len = pTxBlk->SrcBufLen;
+ 
+-	if (RTMP_GET_PACKET_MGMT_PKT(pTxBlk->pPacket)) {
+-		cr4_txp_msdu_info->type_and_flags |= CT_INFO_MGN_FRAME;
+-		token = token_tx_enq(pAd, que, pTxBlk->pPacket, TOKEN_TX_MGT, pTxBlk->Wcid,
+-					cr4_txp_msdu_info->buf_ptr[0], GET_OS_PKT_LEN(pTxBlk->pPacket));
+-	} else {
+-		token = token_tx_enq(pAd, que, pTxBlk->pPacket, TOKEN_TX_DATA, pTxBlk->Wcid,
+-					cr4_txp_msdu_info->buf_ptr[0], GET_OS_PKT_LEN(pTxBlk->pPacket));
++			last_pl_len = (pTxBlk->SrcBufLen % MAX_TXP_LEN != 0)
++					? pTxBlk->SrcBufLen % MAX_TXP_LEN : MAX_TXP_LEN;
++
++			for (index = 0; index < pl_cnt; index++) {
++				cr4_txp_msdu_info->buf_ptr[index] = cpu2le32(dma_addr + MAX_TXP_LEN * index);
++
++				if (index == (pl_cnt - 1))
++					cr4_txp_msdu_info->buf_len[index] = cpu2le16((last_pl_len & TXD_LEN_MASK_V2));
++				else
++					cr4_txp_msdu_info->buf_len[index] = cpu2le16(MAX_TXP_LEN & TXD_LEN_MASK_V2);
++			}
++		}
++
++		RTMP_SET_BAND_IDX(pTxBlk->pPacket, band_idx);
++
++		if (RTMP_GET_PACKET_MGMT_PKT(pTxBlk->pPacket)) {
++			cr4_txp_msdu_info->type_and_flags |= CT_INFO_MGN_FRAME;
++			token = token_tx_enq_sg(pAd, que, pTxBlk->pPacket, TOKEN_TX_MGT, pTxBlk->Wcid,
++						dma_addr, head_map_len, frag_pa, frag_len, frag_cnt);
++		} else {
++			token = token_tx_enq_sg(pAd, que, pTxBlk->pPacket, TOKEN_TX_DATA, pTxBlk->Wcid,
++						dma_addr, head_map_len, frag_pa, frag_len, frag_cnt);
++		}
++
++		if (token == que->pkt_tkid_invalid) {
++			UINT8 fi;
++
++			for (fi = 0; fi < frag_cnt; fi++)
++				dma_unmap_page(pdev, (dma_addr_t)frag_pa[fi], frag_len[fi], DMA_TO_DEVICE);
++			PCI_UNMAP_SINGLE(pAd, dma_addr, head_map_len, RTMP_PCI_DMA_TODEVICE);
++			RELEASE_NDIS_PACKET(pAd, pTxBlk->pPacket, NDIS_STATUS_FAILURE);
++			return NDIS_STATUS_FAILURE;
++		}
+ 	}
+ 
+ 	MEM_DBG_PKT_RECORD(pTxBlk->pPacket, 1<<5);
+@@ -2312,6 +2439,7 @@ INT32 mtf_write_txp_info_by_wa(RTMP_ADAPTER *pAd, UCHAR *buf, TX_BLK *pTxBlk)
+ 	pTxBlk->txp_len = sizeof(CR4_TXP_MSDU_INFO);
+ 
+ 	if (cr4_txp_msdu_info->type_and_flags == 0) {
++		pTxBlk->DropPkt = FALSE;
+ #ifdef WFDMA_WED_COMPATIBLE
+ 		if (pAd->CommonCfg.whnat_en)
+ 			pTxBlk->dbdc_band = band_idx;
+@@ -2319,6 +2447,13 @@ INT32 mtf_write_txp_info_by_wa(RTMP_ADAPTER *pAd, UCHAR *buf, TX_BLK *pTxBlk)
+ #endif
+ 			pTxBlk->dbdc_band = pTxBlk->resource_idx;
+ 		WLAN_HOOK_CALL(WLAN_HOOK_TX, pAd, pTxBlk);
++		if (pTxBlk->DropPkt == TRUE) {
++			UCHAR Type;
++
++			token_tx_deq(pAd, que, token, &Type);
++			RELEASE_NDIS_PACKET(pAd, pTxBlk->pPacket, NDIS_STATUS_SUCCESS);
++			return NDIS_STATUS_FAILURE;
++		}
+ 	}
+ 
+ 	cr4_txp_msdu_info->type_and_flags |= cpu2le16(CT_INFO_PKT_FR_HOST);
+@@ -2801,6 +2936,14 @@ INT32 mtf_trans_rxd_into_rxblk(RTMP_ADAPTER *pAd, struct _RX_BLK *rx_blk, PNDIS_
+ 	SET_OS_PKT_DATAPTR(rx_pkt, GET_OS_PKT_DATAPTR(rx_pkt) + rmac_info_len);
+ 	SET_OS_PKT_LEN(rx_pkt, rx_blk->MPDUtotalByteCnt);
+ 
++	if ((PACKET_CB(rx_pkt, 26) & MTWIFI_RXCB_CSUM_OK) &&
++	    RX_BLK_TEST_FLAG(rx_blk, fRX_HDR_TRANS) &&
++	    !(rxd_grp0->rxd_2 & (RXD_FRAG | RXD_DAF | RXD_HTF)) &&
++	    !(rxd_grp0->rxd_1 & (RXD_ICV_ERR | RXD_TKIPMIC_ERR | RXD_FCS_ERR)) &&
++	    (rxd_grp0->rxd_0 & RXD_UT))
++		RTPKT_TO_OSPKT(rx_pkt)->ip_summed = CHECKSUM_UNNECESSARY;
++	PACKET_CB(rx_pkt, 26) &= ~MTWIFI_RXCB_CSUM_OK;
++
+ 	rx_blk->pRxPacket = rx_pkt;
+ 	rx_blk->pData = (UCHAR *)GET_OS_PKT_DATAPTR(rx_pkt);
+ 
+@@ -3221,7 +3364,7 @@ static VOID tx_free_v1_notify_handler(RTMP_ADAPTER *pAd, PKT_TOKEN_CB *cb,
+ 		}
+ 	}
+ 
+-	if (token_tx_get_state(que) &&
++	if (que && token_tx_get_state(que) &&
+ 			 (token_tx_get_free_cnt(que)
+ 			 >= token_tx_get_hwmark(que))) {
+ 		token_tx_set_state(que, TX_TOKEN_HIGH);
+@@ -3369,7 +3512,7 @@ static VOID tx_free_v2_notify_handler(RTMP_ADAPTER *pAd, PKT_TOKEN_CB *cb,
+ 		data += 4;
+ 	}
+ 
+-	if (token_tx_get_state(que) &&
++	if (que && token_tx_get_state(que) &&
+ 			 (token_tx_get_free_cnt(que)
+ 			 >= token_tx_get_hwmark(que))) {
+ 		token_tx_set_state(que, TX_TOKEN_HIGH);
+@@ -3609,16 +3752,26 @@ static VOID tx_free_v3_notify_handler(RTMP_ADAPTER *pAd, PKT_TOKEN_CB *cb,
+ #endif /* #if defined(VOW_SUPPORT) && defined(VOW_DVT) */
+ 				}
+ 			} else {
+-				MTWF_DBG(pAd, DBG_CAT_TOKEN, TOKEN_INFO, DBG_LVL_ERROR,
+-						 "Get a token_id[%d] = 0x%x but PktPtr is NULL!\n",
+-						  loop, token_id);
++				static DEFINE_RATELIMIT_STATE(txfree_null_diag_rs, 5 * HZ, 1);
++
++				if (net_ratelimit())
++					MTWF_DBG(pAd, DBG_CAT_TOKEN, TOKEN_INFO, DBG_LVL_ERROR,
++						 "Get a token_id[%u] = 0x%x but PktPtr is NULL!\n",
++						 loop, token_id);
++				if (__ratelimit(&txfree_null_diag_rs))
++					MTWF_DBG(pAd, DBG_CAT_TOKEN, TOKEN_INFO, DBG_LVL_ERROR,
++						 "%s: diag loop=%u token_cnt=%u token_id=%u(0x%x) start=%u end=%u free=%d back=%u\n",
++						 __func__, loop, token_cnt, token_id, token_id,
++						 que->pkt_tkid_start, que->pkt_tkid_end,
++						 atomic_read(&que->free_token_cnt),
++						 que->total_back_cnt);
+ 			}
+ 		}
+ 
+ 		data += 4;
+ 	}
+ 
+-	if (token_tx_get_state(que) &&
++	if (que && token_tx_get_state(que) &&
+ 			 (token_tx_get_free_cnt(que)
+ 			 >= token_tx_get_hwmark(que))) {
+ 		token_tx_set_state(que, TX_TOKEN_HIGH);
+@@ -3718,7 +3871,7 @@ static VOID tx_free_v0_notify_handler(RTMP_ADAPTER *pAd, PKT_TOKEN_CB *cb,
+ 		}
+ 	}
+ 
+-	if (token_tx_get_state(que) &&
++	if (que && token_tx_get_state(que) &&
+ 			 (token_tx_get_free_cnt(que)
+ 			 >= token_tx_get_hwmark(que))) {
+ 		token_tx_set_state(que, TX_TOKEN_HIGH);
+diff --git a/mt_wifi/mcu/fwdl_mt.c b/mt_wifi/mcu/fwdl_mt.c
+--- a/mt_wifi/mcu/fwdl_mt.c
++++ b/mt_wifi/mcu/fwdl_mt.c
+@@ -799,7 +799,7 @@ static NDIS_STATUS load_emi_fw(struct _RTMP_ADAPTER *pAd, enum target_cpu cpu, s
+ 
+ 				if ((emi_addr_offset + region->img_size) <= pChipCap->emi_phy_addr_size) {
+ 					target_vir_addr = vir_addr + emi_addr_offset;
+-					memmove(target_vir_addr, region->img_ptr, region->img_size);
++					memcpy_toio(target_vir_addr, region->img_ptr, region->img_size);
+ 					MTWF_DBG(pAd, DBG_CAT_FW, DBG_SUBCAT_ALL, DBG_LVL_INFO,
+ 							"emi_addr_offset = 0x%08x, img_dest_addr = 0x%08x, img_size = 0x%08x\n",
+ 							emi_addr_offset, region->img_dest_addr, region->img_size);
+diff --git a/mt_wifi/mcu/mt_cmd.c b/mt_wifi/mcu/mt_cmd.c
+--- a/mt_wifi/mcu/mt_cmd.c
++++ b/mt_wifi/mcu/mt_cmd.c
+@@ -16978,14 +16978,13 @@ static VOID mt_cmd_get_rdd_ipi_scan_rsp(struct cmd_msg *msg, char *Data, UINT16
+ 
+ INT32 mt_cmd_get_rdd_ipi_scan(
+ 	PRTMP_ADAPTER pAd,
++	P_EXT_CMD_RDD_IPI_SCAN_T p_cmd_rdd_ipi_scan,
+ 	P_EXT_EVENT_RDD_IPI_SCAN p_rdd_ipi_hist_rlt)
+ {
+ 	struct cmd_msg *msg;
+-	EXT_CMD_RDD_IPI_SCAN_T rdd_ipi_scan_cmd;
+ 
+ 	struct _CMD_ATTRIBUTE attr = {0};
+ 	INT32 ret = 0;
+-	os_zero_mem(&rdd_ipi_scan_cmd, sizeof(EXT_CMD_RDD_IPI_SCAN_T));
+ 	msg = MtAndesAllocCmdMsg(pAd, sizeof(EXT_CMD_RDD_IPI_SCAN_T));
+ 
+ 	if (!msg) {
+@@ -17003,9 +17002,7 @@ INT32 mt_cmd_get_rdd_ipi_scan(
+ 	SET_CMD_ATTR_RSP_HANDLER(attr, mt_cmd_get_rdd_ipi_scan_rsp);
+ 	MtAndesInitCmdMsg(msg, attr);
+ 
+-	rdd_ipi_scan_cmd.u1mode = 0;
+-
+-	MtAndesAppendCmdMsg(msg, (char *)&rdd_ipi_scan_cmd, sizeof(EXT_CMD_RDD_IPI_SCAN_T));
++	MtAndesAppendCmdMsg(msg, (char *)p_cmd_rdd_ipi_scan, sizeof(EXT_CMD_RDD_IPI_SCAN_T));
+ 	ret = chip_cmd_tx(pAd, msg);
+ error:
+ 	MTWF_DBG(pAd, DBG_CAT_ALL, DBG_SUBCAT_ALL, DBG_LVL_INFO,
+diff --git a/mt_wifi/protocol/twt_core.c b/mt_wifi/protocol/twt_core.c
+--- a/mt_wifi/protocol/twt_core.c
++++ b/mt_wifi/protocol/twt_core.c
+@@ -1475,16 +1475,19 @@ VOID peer_twt_setup_action(
+ 	IN struct _RTMP_ADAPTER *ad,
+ 	IN struct _MLME_QUEUE_ELEM *elem)
+ {
+-	struct wifi_dev *wdev = elem->wdev;
++	struct wifi_dev *wdev;
+ 	UINT8 nego_type = TWT_CTRL_NEGO_TYPE_ITWT;
+-	struct frame_twt_setup *frame = (struct frame_twt_setup *)&elem->Msg;
++	struct frame_twt_setup *frame;
+ 
+-	if (!wdev) {
++	if (!elem || !elem->wdev || !VALID_UCAST_ENTRY_WCID(ad, elem->Wcid) ||
++		elem->MsgLen < sizeof(struct frame_twt_setup)) {
+ 		MTWF_DBG(ad, DBG_CAT_PROTO, CATPROTO_TWT, DBG_LVL_ERROR,
+-			" wdev=NULL, please check\n");
++			"invalid twt setup elem\n");
+ 		return;
+ 	}
+ 
++	wdev = elem->wdev;
++	frame = (struct frame_twt_setup *)&elem->Msg;
+ 	nego_type = GET_TWT_CTRL_NEGO_TYPE(frame->control);
+ 
+ 	if (nego_type == TWT_CTRL_NEGO_TYPE_ITWT) {
+@@ -1495,12 +1498,18 @@ VOID peer_twt_setup_action(
+ 		struct itwt_ie *twt_ie_in = &frame_in->twt_ie;
+ 		struct itwt_ie *twt_ie_out = &frame_out.twt_ie;
+ 
++		if (elem->MsgLen < sizeof(struct frame_itwt_setup))
++			return;
++
+ #ifdef APCLI_SUPPORT
+ 	if (wdev->wdev_type == WDEV_TYPE_STA) {
+ 		struct _STA_ADMIN_CONFIG *apcli_entry = NULL;
+ 		UCHAR ucTWTFlowId;
+ 		struct itwt_ie *prtwt_ie;
+ 
++		if ((UINT)wdev->func_idx >= MAX_MULTI_STA)
++			return;
++
+ 		MTWF_DBG(ad, DBG_CAT_PROTO, CATPROTO_TWT, DBG_LVL_INFO, "-->\n");
+ 		apcli_entry = &ad->StaCfg[wdev->func_idx];
+ 		prtwt_ie = &(frame_in->twt_ie);
+@@ -1511,6 +1520,8 @@ VOID peer_twt_setup_action(
+ 			return;
+ 		}
+ 		ucTWTFlowId = twtGetRxSetupFlowId(prtwt_ie);
++		if (ucTWTFlowId >= TWT_MAX_FLOW_NUM)
++			return;
+ 		twtParseTWTElement(prtwt_ie, &(apcli_entry->arTWTFlow[ucTWTFlowId].rTWTPeerParams));
+ 		twtReqFsmRunEventRxSetup(ad, wdev, ucTWTFlowId);
+ 	} else
+@@ -1546,11 +1557,15 @@ VOID peer_twt_setup_action(
+ 			struct frame_btwt_setup *btwt_frame_in = (struct frame_btwt_setup *)&elem->Msg;
+ 			struct btwt_para_set *btwt_para_in = NULL;
+ 			UINT8 btwt_element_num = 0;
+-			UINT8 btwt_frame_out_len = 0;
++			UINT16 btwt_frame_out_len = 0;
+ 			PUCHAR out_buffer = NULL;
+ 			struct frame_btwt_setup *btwt_frame_out = NULL;
+ 			struct btwt_para_set *btwt_para_out = NULL;
+ 			BOOLEAN last_element = TRUE;
++			ULONG in_offset = sizeof(struct frame_btwt_setup);
++
++			if (elem->MsgLen < sizeof(struct frame_btwt_setup) + sizeof(struct btwt_para_set))
++				return;
+ 
+ 			if (!TWT_SUPPORT_BTWT(wlan_config_get_he_twt_support(wdev))) {
+ 				MTWF_DBG(ad, DBG_CAT_PROTO, CATPROTO_TWT, DBG_LVL_ERROR,
+@@ -1571,6 +1586,13 @@ VOID peer_twt_setup_action(
+ 
+ 			/* Handle join request and fill action frame content */
+ 			do {
++				if ((in_offset + sizeof(struct btwt_para_set) > (ULONG)elem->MsgLen) ||
++					(sizeof(struct frame_btwt_setup) +
++					 ((ULONG)(btwt_element_num + 1) * sizeof(struct btwt_para_set)) > MAX_MGMT_PKT_LEN) ||
++					((1 + ((ULONG)(btwt_element_num + 1) * sizeof(struct btwt_para_set))) > 255)) {
++					MlmeFreeMemory(out_buffer);
++					return;
++				}
+ 				os_zero_mem(btwt_para_out, sizeof(struct btwt_para_set));
+ 				btwt_para_out->req_type |= SET_TWT_RT_SETUP_CMD(TWT_SETUP_CMD_REJECT);
+ 				twt_handle_peer_join_btwt_id(wdev, elem->Wcid, btwt_para_in, btwt_para_out);
+@@ -1581,6 +1603,7 @@ VOID peer_twt_setup_action(
+ 					last_element, (UINT16)GET_TWT_RT_SETUP_CMD(btwt_para_out->req_type));
+ 				btwt_para_in++;
+ 				btwt_para_out++;
++				in_offset += sizeof(struct btwt_para_set);
+ 			} while (!last_element);
+ 
+ 			ActHeaderInit(ad, &btwt_frame_out->hdr, btwt_frame_in->hdr.Addr2, wdev->if_addr, wdev->bssid);
+@@ -1609,17 +1632,22 @@ static VOID peer_twt_teardown_action(
+ 	IN struct _RTMP_ADAPTER *ad,
+ 	IN struct _MLME_QUEUE_ELEM *elem)
+ {
+-	struct wifi_dev *wdev = elem->wdev;
+-	UINT16 wcid = elem->Wcid;
++	struct wifi_dev *wdev;
++	UINT16 wcid;
+ 	UINT8 nego_type = TWT_CTRL_NEGO_TYPE_ITWT;
+-	struct frame_twt_teardown *frame = (struct frame_twt_teardown *)&elem->Msg;
++	struct frame_twt_teardown *frame;
+ 
+-	if (!wdev) {
++	if (!elem || !elem->wdev || !VALID_UCAST_ENTRY_WCID(ad, elem->Wcid) ||
++		elem->MsgLen < sizeof(struct frame_twt_teardown)) {
+ 		MTWF_DBG(ad, DBG_CAT_PROTO, CATPROTO_TWT, DBG_LVL_ERROR,
+-			" wdev=NULL, please check\n");
++			"invalid twt teardown elem\n");
+ 		return;
+ 	}
+ 
++	wdev = elem->wdev;
++	wcid = elem->Wcid;
++	frame = (struct frame_twt_teardown *)&elem->Msg;
++
+ 	nego_type = GET_TEARDWON_FRAME_NEGO_TYPE(frame->twt_flow);
+ 
+ 	if (nego_type == TWT_CTRL_NEGO_TYPE_ITWT) {
+@@ -1657,8 +1685,8 @@ VOID peer_twt_info_frame_action(
+ 	IN struct _RTMP_ADAPTER *ad,
+ 	IN struct _MLME_QUEUE_ELEM *elem)
+ {
+-	struct wifi_dev *wdev = elem->wdev;
+-	UINT16 wcid = elem->Wcid;
++	struct wifi_dev *wdev;
++	UINT16 wcid;
+ 	BOOLEAN found = FALSE;
+ 	UINT8 found_num = 0;
+ 	UINT8 sch_link_idx = 0;
+@@ -1676,12 +1704,16 @@ VOID peer_twt_info_frame_action(
+ 	UINT32 tsf[2] = {0};
+ 	UINT64 tsf_64 = 0;
+ 
+-	if (!wdev) {
++	if (!elem || !elem->wdev || !VALID_UCAST_ENTRY_WCID(ad, elem->Wcid) ||
++		elem->MsgLen < LENGTH_802_11 + 3) {
+ 		MTWF_DBG(ad, DBG_CAT_PROTO, CATPROTO_TWT, DBG_LVL_ERROR,
+-			" wdev=NULL, please check\n");
++			"invalid twt info elem\n");
+ 		return;
+ 	}
+ 
++	wdev = elem->wdev;
++	wcid = elem->Wcid;
++
+ 	if (!twt_get_twt_info_frame_support(wdev)) {
+ 		MTWF_DBG(ad, DBG_CAT_PROTO, CATPROTO_TWT, DBG_LVL_ERROR,
+ 			"Not support\n");
+@@ -1696,13 +1728,16 @@ VOID peer_twt_info_frame_action(
+     /* get twt inforamtion parameters */
+ 	twt_flow_id = GET_TWT_INFO_FLOW_ID(frame_in->twt_info);
+ 	next_twt_subfield_size = GET_TWT_INFO_NEXT_TWT_SUBFIELD_SIZE(frame_in->twt_info);
+-	if (next_twt_subfield_size)
++	if (next_twt_subfield_size) {
++		if (elem->MsgLen < sizeof(struct frame_twt_information))
++			return;
+ 		os_move_mem(&tsf, &frame_in->next_twt, sizeof(tsf));
++	}
+ 	all_twt = GET_TWT_INFO_ALL_TWT(frame_in->twt_info);
+ 
+ 	MTWF_DBG(ad, DBG_CAT_PROTO, CATPROTO_TWT, DBG_LVL_INFO,
+ 		"wcid(%d),fid(%d),subfield_size(%d),all_twt(%d),next_twt(msb:0x%.8x,lsb:0x%.8x)\n",
+-		wcid, twt_flow_id, next_twt_subfield_size, all_twt, frame_in->next_twt[1], frame_in->next_twt[0]);
++		wcid, twt_flow_id, next_twt_subfield_size, all_twt, tsf[1], tsf[0]);
+ 
+ 	NdisAcquireSpinLock(&twt_ctl->twt_rec_lock);
+ 	/* find the twt agrt with flow id */
+@@ -1879,12 +1914,18 @@ VOID peer_twt_action(
+ 	IN struct _RTMP_ADAPTER *ad,
+ 	IN struct _MLME_QUEUE_ELEM *elem)
+ {
+-	PFRAME_802_11 frame = (PFRAME_802_11)&elem->Msg;
++	PFRAME_802_11 frame;
+ 	/* Bypass HTC len 4 bytes */
+-	UINT8 htc_len = (frame->Hdr.FC.Order) ? 4 : 0;
++	UINT8 htc_len;
+ 	UINT8 action = 0;
+ 	struct _MAC_TABLE_ENTRY *entry = NULL;
+ 
++	if (!elem || elem->MsgLen < LENGTH_802_11 + 2)
++		return;
++
++	frame = (PFRAME_802_11)&elem->Msg;
++	htc_len = (frame->Hdr.FC.Order) ? 4 : 0;
++
+ 	if (!VALID_UCAST_ENTRY_WCID(ad, elem->Wcid))
+ 		return;
+ 
+@@ -1900,9 +1941,13 @@ VOID peer_twt_action(
+ 	}
+ 
+ 	if (htc_len) {
+-		NdisMoveMemory((void *)(elem->Msg+LENGTH_802_11),
+-			(void *)(elem->Msg+LENGTH_802_11+htc_len),
+-			(elem->MsgLen-htc_len));
++		if (elem->MsgLen < LENGTH_802_11 + htc_len + 2)
++			return;
++
++		NdisMoveMemory((void *)(elem->Msg + LENGTH_802_11),
++			(void *)(elem->Msg + LENGTH_802_11 + htc_len),
++			(elem->MsgLen - LENGTH_802_11 - htc_len));
++		elem->MsgLen -= htc_len;
+ 	}
+ 
+ 	/* Get S1G Action */
+diff --git a/mt_wifi/rate_ctrl/ra_ctrl_mt_drv.c b/mt_wifi/rate_ctrl/ra_ctrl_mt_drv.c
+--- a/mt_wifi/rate_ctrl/ra_ctrl_mt_drv.c
++++ b/mt_wifi/rate_ctrl/ra_ctrl_mt_drv.c
+@@ -608,12 +608,12 @@ INT32 CmdRaFixRateUpdateWoSta(
+ 	INT32 ret = 0;
+ 	struct cmd_msg *msg = NULL;
+ 	struct _CMD_ATTRIBUTE attr = {0};
+-	CMD_FIX_RATE_WO_STA_UPDATE_T param;
++	CMD_FIX_RATE_WO_STA_UPDATE_T param = {0};
+ 
+ 	os_move_mem(&param.FixedRateCfg, pFixedRateCfg, sizeof(*pFixedRateCfg));
+ 	param.u1ShortPreamble = u1ShortPreamble;
+ 	param.u1SpeEn = u1SpeEn;
+-	WCID_SET_H_L(param.u1WcidL, param.u1WcidHnVer, u2Wcid);
++	WCID_SET_H_L(param.u1WcidHnVer, param.u1WcidL, u2Wcid);
+ 
+ 	msg = AndesAllocCmdMsg(pAd, sizeof(param));
+ 	if (!msg) {
+diff --git a/mt_wifi/txpwr/single_sku.c b/mt_wifi/txpwr/single_sku.c
+--- a/mt_wifi/txpwr/single_sku.c
++++ b/mt_wifi/txpwr/single_sku.c
+@@ -1076,17 +1076,17 @@ NDIS_STATUS MtPwrFillLimitParam(RTMP_ADAPTER *pAd, UINT8 ChBand, UINT8 u1Control
+ 						if ((u1Type == POWER_LIMIT_TABLE_TYPE_SKU) &&
+ 							(u1FillParamType == pChipCap->single_sku_tbl_type_ht40) &&
+ 							(u1RateIdx == (pChipCap->single_sku_fill_tbl_ht40 - 1))) {
+-							if (prPwrLimitTbl->pu1PwrLimit + u1ParamIdx2 + (pChipCap->single_sku_parse_tbl_htvht40 - 1))
++							if (prPwrLimitTbl->pu1PwrLimit)
+ 								*((INT8 *)pi1PwrLimitParam + u1ParamIdx + u1RateIdx) = *(prPwrLimitTbl->pu1PwrLimit + u1ParamIdx2 + (pChipCap->single_sku_parse_tbl_htvht40 - 1));
+ 							u1ParseParamType = u1ParseParamType - 2;
+ 						} else if ((u1Type == POWER_LIMIT_TABLE_TYPE_BACKOFF) &&
+ 							(u1FillParamType == pChipCap->backoff_tbl_bf_on_type_ht40) &&
+ 							(u1RateIdx == (pChipCap->backoff_tbl_bfon_ht40 - 1))) {
+-							if (prPwrLimitTbl->pu1PwrLimit + u1ParamIdx2 + u1RateIdx)
++							if (prPwrLimitTbl->pu1PwrLimit)
+ 								*((INT8 *)pi1PwrLimitParam + u1ParamIdx + u1RateIdx) = *(prPwrLimitTbl->pu1PwrLimit + u1ParamIdx2 + u1RateIdx);
+ 							u1ParseParamType = u1ParseParamType - 4;
+ 						} else {
+-							if (prPwrLimitTbl->pu1PwrLimit + u1ParamIdx2 + u1RateIdx)
++							if (prPwrLimitTbl->pu1PwrLimit)
+ 								*((INT8 *)pi1PwrLimitParam + u1ParamIdx + u1RateIdx) = *(prPwrLimitTbl->pu1PwrLimit + u1ParamIdx2 + u1RateIdx);
+ 						}
+ 					}
+diff --git a/mt_wifi_ap/Makefile b/mt_wifi_ap/Makefile
+--- a/mt_wifi_ap/Makefile
++++ b/mt_wifi_ap/Makefile
+@@ -13,8 +13,8 @@ EXTRA_CFLAGS = -I$(WIFI_DRV_PATH)/mt_wifi/include \
+ 				-I$(WIFI_DRV_PATH)/mt_wifi/ate/include \
+ 				-I$(WIFI_DRV_PATH)/mt_wifi/include/mcu \
+ 				-I$(WIFI_DRV_PATH)/mt_wifi/embedded/dbg_txcmd/include \
+-				-I$(WIFI_DRV_PATH)/../warp \
+-				-I$(WIFI_DRV_PATH)/../warp/mcu
++				-I$(if $(WARP_INC_DIR),$(WARP_INC_DIR),$(WIFI_DRV_PATH)/../warp) \
++				-I$(if $(WARP_INC_DIR),$(WARP_INC_DIR)/mcu,$(WIFI_DRV_PATH)/../warp/mcu)
+ 
+ ifeq ($(CONFIG_SUPPORT_OPENWRT),y)
+ GLOBAL_DEFINES = include/uapi/linux/wapp
+@@ -40,14 +40,8 @@ endif
+ 
+ SRC_DIR = ../mt_wifi
+ 
+-ifneq ($(CONFIG_GCC_VERSION), )
+-ifeq ($(shell expr $(CONFIG_GCC_VERSION) \>= 8.4.0), 1)
+-# this option only have after 8.x.x
+-# workaround of bin compare on preflight will get the .rodata.str1.8 and it's abs path of __FILE__
+-# will false the compare due to build server folder is not the same
+-ccflags-y += -fmacro-prefix-map=$(shell dirname $(realpath $(lastword $(MAKEFILE_LIST))))=
+-endif
+-endif
++EXTRA_CFLAGS += $(call cc-option,-fmacro-prefix-map=$(shell dirname $(realpath $(lastword $(MAKEFILE_LIST))))=)
++EXTRA_CFLAGS += $(call cc-option,-fstrict-flex-arrays=0)
+ 
+ SRC_EMBEDDED_DIR = ../mt_wifi/embedded
+ SERV_DIR = ../wlan_service
+@@ -1843,7 +1837,6 @@ EXTRA_CFLAGS += -DRATE_ADAPTION
+ EXTRA_CFLAGS += -DRATE_ADAPT_AGBS_SUPPORT
+ EXTRA_CFLAGS += -DRACTRL_FW_OFFLOAD_SUPPORT
+ EXTRA_CFLAGS += -DCONFIG_TX_DELAY
+-EXTRA_CFLAGS += -DDBG_AMSDU
+ EXTRA_CFLAGS += -DPRE_CAL_MT7622_SUPPORT
+ CONFIG_PROPRIETARY_DRIVER=y
+ 
+@@ -1927,7 +1920,6 @@ EXTRA_CFLAGS += -DCONFIG_FPGA_MODE
+ #EXTRA_CFLAGS += -DRX_SCATTER
+ EXTRA_CFLAGS += -DPKT_BUDGET_CTRL_SUPPORT
+ EXTRA_CFLAGS += -DHW_TX_AMSDU_SUPPORT
+-EXTRA_CFLAGS += -DDBG_AMSDU
+ EXTRA_CFLAGS += -DAXE_ASIC_WORKAROUND
+ #WFLAGS += -DCONFIG_CSO_SUPPORT
+ #WFLAGS += -DMSP_UTILITY
+@@ -2029,7 +2021,6 @@ EXTRA_CFLAGS += -DCONFIG_HW_HAL_OFFLOAD
+ EXTRA_CFLAGS += -DRX_SCATTER
+ EXTRA_CFLAGS += -DPKT_BUDGET_CTRL_SUPPORT
+ EXTRA_CFLAGS += -DHW_TX_AMSDU_SUPPORT
+-EXTRA_CFLAGS += -DDBG_AMSDU
+ EXTRA_CFLAGS += -DFW_LOG_DUMP
+ EXTRA_CFLAGS += -DDOT11V_MBSSID_SUPPORT
+ EXTRA_CFLAGS += -DA_BAND_SUPPORT
+@@ -2111,8 +2102,7 @@ ifeq ($(CONFIG_SOC_MT7621),y)
+ EXTRA_CFLAGS += -DRX_RPS_SUPPORT
+ endif
+ EXTRA_CFLAGS += -DPKTLOSS_CHK
+-EXTRA_CFLAGS += -DVERIFICATION_MODE
+-EXTRA_CFLAGS += -DWIFI_MODULE_DVT
++# VERIFICATION_MODE moved under CONFIG_WIFI_SYSDVT
+ EXTRA_CFLAGS += -DDABS_QOS
+ 
+ CONFIG_PRE_CAL_SUPPORT=y
+@@ -2144,8 +2134,6 @@ chip_objs += $(SRC_DIR)/chips/mt7915.o\
+                 $(SRC_EMBEDDED_DIR)/common/ee_efuse.o\
+                 $(SRC_EMBEDDED_DIR)/common/token.o\
+                 $(SRC_EMBEDDED_DIR)/common/dbg_ctrl.o\
+-                $(SRC_EMBEDDED_DIR)/common/verification_mode.o\
+-                $(SRC_EMBEDDED_DIR)/common/mdvt.o\
+                 $(SRC_DIR)/protocol/tmr.o\
+                 $(SRC_DIR)/os/linux/rt_rbus_pci_drv.o\
+                 $(SRC_DIR)/os/linux/pci_main_dev.o
+@@ -2185,7 +2173,6 @@ endif
+ #EXTRA_CFLAGS += -DSNR_NOISE_SUPPORT
+ 
+ #Add for default debug driver INT done issue
+-EXTRA_CFLAGS += -DCONFIG_TP_DBG
+ 
+ ifeq ($(CONFIG_7986_USE_PCI),y)
+ EXTRA_CFLAGS += -DRTMP_PCI_SUPPORT
+@@ -2230,7 +2217,6 @@ EXTRA_CFLAGS += -DSINGLE_DMAD_FIX
+ 
+ EXTRA_CFLAGS += -DPKT_BUDGET_CTRL_SUPPORT
+ EXTRA_CFLAGS += -DHW_TX_AMSDU_SUPPORT
+-EXTRA_CFLAGS += -DDBG_AMSDU
+ EXTRA_CFLAGS += -DFW_LOG_DUMP
+ EXTRA_CFLAGS += -DDOT11V_MBSSID_SUPPORT
+ EXTRA_CFLAGS += -DA_BAND_SUPPORT
+@@ -2317,8 +2303,7 @@ ifeq ($(CONFIG_SOC_MT7621),y)
+ EXTRA_CFLAGS += -DKERNEL_RPS_ADJUST
+ EXTRA_CFLAGS += -DRX_RPS_SUPPORT
+ endif
+-EXTRA_CFLAGS += -DVERIFICATION_MODE
+-EXTRA_CFLAGS += -DWIFI_MODULE_DVT
++# VERIFICATION_MODE moved under CONFIG_WIFI_SYSDVT
+ 
+ CONFIG_PRE_CAL_SUPPORT=y
+ ifeq ($(CONFIG_PRE_CAL_SUPPORT),y)
+@@ -2353,8 +2338,6 @@ chip_objs += $(SRC_DIR)/chips/mt7986.o\
+                 $(SRC_EMBEDDED_DIR)/common/ee_efuse.o\
+                 $(SRC_EMBEDDED_DIR)/common/token.o\
+                 $(SRC_EMBEDDED_DIR)/common/dbg_ctrl.o\
+-                $(SRC_EMBEDDED_DIR)/common/verification_mode.o\
+-                $(SRC_EMBEDDED_DIR)/common/mdvt.o\
+                 $(SRC_DIR)/protocol/tmr.o\
+                 $(SRC_DIR)/os/linux/rt_rbus_pci_drv.o\
+                 $(SRC_DIR)/hw_ctrl/cmm_fw_uni_cmd.o\
+@@ -2411,7 +2394,6 @@ EXTRA_CFLAGS += -DCONFIG_HW_HAL_OFFLOAD
+ EXTRA_CFLAGS += -DRX_SCATTER
+ EXTRA_CFLAGS += -DPKT_BUDGET_CTRL_SUPPORT
+ EXTRA_CFLAGS += -DHW_TX_AMSDU_SUPPORT
+-EXTRA_CFLAGS += -DDBG_AMSDU
+ EXTRA_CFLAGS += -DFW_LOG_DUMP
+ EXTRA_CFLAGS += -DDOT11V_MBSSID_SUPPORT
+ EXTRA_CFLAGS += -DA_BAND_SUPPORT
+@@ -2493,8 +2475,7 @@ ifeq ($(CONFIG_SOC_MT7621),y)
+ EXTRA_CFLAGS += -DKERNEL_RPS_ADJUST
+ EXTRA_CFLAGS += -DRX_RPS_SUPPORT
+ endif
+-EXTRA_CFLAGS += -DVERIFICATION_MODE
+-EXTRA_CFLAGS += -DWIFI_MODULE_DVT
++# VERIFICATION_MODE moved under CONFIG_WIFI_SYSDVT
+ 
+ CONFIG_PRE_CAL_SUPPORT=y
+ ifeq ($(CONFIG_PRE_CAL_SUPPORT),y)
+@@ -2529,8 +2510,6 @@ chip_objs += $(SRC_DIR)/chips/mt7916.o\
+                 $(SRC_EMBEDDED_DIR)/common/ee_efuse.o\
+                 $(SRC_EMBEDDED_DIR)/common/token.o\
+                 $(SRC_EMBEDDED_DIR)/common/dbg_ctrl.o\
+-                $(SRC_EMBEDDED_DIR)/common/verification_mode.o\
+-                $(SRC_EMBEDDED_DIR)/common/mdvt.o\
+                 $(SRC_DIR)/protocol/tmr.o\
+                 $(SRC_DIR)/os/linux/rt_rbus_pci_drv.o\
+ 
+@@ -2547,6 +2526,7 @@ ifeq ($(CONFIG_CHIP_MT7981),y)
+ EXTRA_CFLAGS += -DMT7981 -DMT_BBP -DMT_RF -DRTMP_RF_RW_SUPPORT -DMT_MAC -DRTMP_MAC_PCI
+ EXTRA_CFLAGS += -DMT_DMAC -DMT_FMAC -DDATA_TXPWR_CTRL
+ EXTRA_CFLAGS += -DICAP_FW_SUPPORT
++EXTRA_CFLAGS += -DDELAY_TCP_ACK_V2
+ EXTRA_CFLAGS += -DPS_STA_FLUSH_SUPPORT
+ EXTRA_CFLAGS += -DDFS_MT7981_DEDICATED_ZW
+ EXTRA_CFLAGS += -DDFS_ADJ_BW_ZERO_WAIT
+@@ -2562,7 +2542,6 @@ EXTRA_CFLAGS += -DDYNAMIC_TWT_NODE_SUPPORT
+ endif
+ EXTRA_CFLAGS += -DCONFIG_3_WIRE_SUPPORT
+ #Add for default debug driver INT done issue
+-EXTRA_CFLAGS += -DCONFIG_TP_DBG
+ 
+ # Turn on PCI for FPGA stage.
+ CONFIG_7981_USE_PCI=n
+@@ -2604,9 +2583,10 @@ EXTRA_CFLAGS += -DSINGLE_SKU_V2
+ #EXTRA_CFLAGS += -DTHERMAL_PROTECT_SUPPORT
+ EXTRA_CFLAGS += -DCONFIG_HW_HAL_OFFLOAD
+ EXTRA_CFLAGS += -DRX_SCATTER
++EXTRA_CFLAGS += -DRXD_WED_SCATTER_SUPPORT
++EXTRA_CFLAGS += -DSINGLE_DMAD_FIX
+ EXTRA_CFLAGS += -DPKT_BUDGET_CTRL_SUPPORT
+ EXTRA_CFLAGS += -DHW_TX_AMSDU_SUPPORT
+-EXTRA_CFLAGS += -DDBG_AMSDU
+ EXTRA_CFLAGS += -DFW_LOG_DUMP
+ EXTRA_CFLAGS += -DDOT11V_MBSSID_SUPPORT
+ EXTRA_CFLAGS += -DA_BAND_SUPPORT
+@@ -2688,8 +2668,7 @@ ifeq ($(CONFIG_SOC_MT7621),y)
+ EXTRA_CFLAGS += -DKERNEL_RPS_ADJUST
+ EXTRA_CFLAGS += -DRX_RPS_SUPPORT
+ endif
+-EXTRA_CFLAGS += -DVERIFICATION_MODE
+-EXTRA_CFLAGS += -DWIFI_MODULE_DVT
++# VERIFICATION_MODE moved under CONFIG_WIFI_SYSDVT
+ 
+ CONFIG_PRE_CAL_SUPPORT=y
+ ifeq ($(CONFIG_PRE_CAL_SUPPORT),y)
+@@ -2724,8 +2703,6 @@ chip_objs += $(SRC_DIR)/chips/mt7981.o\
+                 $(SRC_EMBEDDED_DIR)/common/ee_efuse.o\
+                 $(SRC_EMBEDDED_DIR)/common/token.o\
+                 $(SRC_EMBEDDED_DIR)/common/dbg_ctrl.o\
+-                $(SRC_EMBEDDED_DIR)/common/verification_mode.o\
+-                $(SRC_EMBEDDED_DIR)/common/mdvt.o\
+                 $(SRC_DIR)/protocol/tmr.o\
+                 $(SRC_DIR)/os/linux/rt_rbus_pci_drv.o\
+                 $(SRC_DIR)/hw_ctrl/cmm_fw_uni_cmd.o\
+@@ -2823,6 +2800,7 @@ $(DRV_NAME)-objs += $(SRC_EMBEDDED_DIR)/common/cmm_tcprack.o
+ endif
+ #CONFIG_WIFI_SYSDVT=n
+ ifeq ($(CONFIG_WIFI_SYSDVT), y)
++$(DRV_NAME)-objs += $(SRC_EMBEDDED_DIR)/common/verification_mode.o
+ EXTRA_CFLAGS += -DVERIFICATION_MODE
+ DVT_DIR=$(WIFI_DRV_PATH)/mt_wifi/embedded/dvt
+ DVT_OBJ_PATH=$(SRC_EMBEDDED_DIR)/dvt
+@@ -2832,7 +2810,7 @@ EXTRA_CFLAGS += -DCONFIG_WIFI_SYSDVT -DTRAFFIC_NOTIFY
+ EXTRA_CFLAGS += -I$(DVT_DIR)/include
+ endif
+ 
+-CONFIG_WIFI_DBG_TXCMD=y
++CONFIG_WIFI_DBG_TXCMD=n
+ ifeq ($(CONFIG_WIFI_DBG_TXCMD), y)
+ DBG_TXCMD_DIR=$(WIFI_DRV_PATH)/mt_wifi/embedded/dbg_txcmd
+ DBG_TXCMD_OBJ_PATH=$(SRC_EMBEDDED_DIR)/dbg_txcmd
+@@ -2925,7 +2903,6 @@ endif
+ 
+ ifeq ($(CONFIG_RALINK_MT7621),y)
+ EXTRA_CFLAGS += -DRACTRL_LIMIT_MAX_PHY_RATE=1300
+-EXTRA_CFLAGS += -DCONFIG_TP_DBG
+ endif
+ 
+ ifeq ($(CONFIG_FAST_NAT_SUPPORT),y)
+@@ -3005,3 +2982,30 @@ endif
+ MODULE_FLAGS=$(EXTRA_CFLAGS)
+ export MODULE_FLAGS
+ obj-m+=$(SRC_EMBEDDED_DIR)/plug_in/
++
++# Compile large cold control-plane, configuration, ioctl, ATE, WSC, and MCU command TUs with -Os
++CFLAGS_$(SRC_EMBEDDED_DIR)/ap/ap_cfg.o += -Os
++CFLAGS_$(SRC_EMBEDDED_DIR)/common/cmm_info.o += -Os
++CFLAGS_$(SRC_DIR)/mcu/mt_cmd.o += -Os
++CFLAGS_$(SRC_EMBEDDED_DIR)/common/cmm_cfg.o += -Os
++CFLAGS_$(SRC_EMBEDDED_DIR)/common/cmm_profile.o += -Os
++CFLAGS_$(SRC_EMBEDDED_DIR)/common/wsc.o += -Os
++CFLAGS_$(SRC_EMBEDDED_DIR)/common/wsc_tlv.o += -Os
++CFLAGS_$(SRC_EMBEDDED_DIR)/common/sr_cmd.o += -Os
++CFLAGS_$(SRC_DIR)/ate/mt_mac/mt_testmode.o += -Os
++CFLAGS_$(SRC_EMBEDDED_DIR)/sta/sta_cfg.o += -Os
++CFLAGS_$(SRC_DIR)/ate/testmode_ioctl.o += -Os
++CFLAGS_$(SRC_DIR)/ate/ate_agent.o += -Os
++CFLAGS_$(SERV_DIR)/agent/agent.o += -Os
++CFLAGS_$(SRC_EMBEDDED_DIR)/common/cmm_rdm_mt.o += -Os
++CFLAGS_$(SRC_DIR)/chips/mt7981_dbg.o += -Os
++CFLAGS_$(SRC_DIR)/chips/mt7986_dbg.o += -Os
++CFLAGS_$(SRC_EMBEDDED_DIR)/ap/ap_vow.o += -Os
++CFLAGS_$(SRC_EMBEDDED_DIR)/ap/ap_mumimo.o += -Os
++CFLAGS_$(SRC_EMBEDDED_DIR)/ap/ap_muru.o += -Os
++CFLAGS_$(SRC_DIR)/mcu/fw_cmd.o += -Os
++CFLAGS_$(SRC_EMBEDDED_DIR)/common/wnm.o += -Os
++CFLAGS_$(SRC_DIR)/os/linux/ap_ioctl.o += -Os
++CFLAGS_$(SRC_DIR)/os/linux/sta_ioctl.o += -Os
++CFLAGS_$(SRC_EMBEDDED_DIR)/../os/linux/cfg80211/cfg80211.o += -Os
++CFLAGS_$(SRC_DIR)/os/linux/cfg80211/cfg80211.o += -Os
+diff --git a/wlan_service/glue/osal/include/sys_adaption.h b/wlan_service/glue/osal/include/sys_adaption.h
+--- a/wlan_service/glue/osal/include/sys_adaption.h
++++ b/wlan_service/glue/osal/include/sys_adaption.h
+@@ -83,6 +83,8 @@ typedef struct serv_os_task {
+ 	struct task_struct *kthread_task;
+ 	wait_queue_head_t kthread_q;
+ 	boolean kthread_running;
++	s_int32 (*kthread_fn)(u_long);
++	u_long kthread_arg;
+ } SERV_OS_TASK;
+ typedef s_int32(*SERV_OS_TASK_CALLBACK) (u_long);
+ 
+diff --git a/wlan_service/glue/osal/jedi/sys_adaption_jedi.c b/wlan_service/glue/osal/jedi/sys_adaption_jedi.c
+--- a/wlan_service/glue/osal/jedi/sys_adaption_jedi.c
++++ b/wlan_service/glue/osal/jedi/sys_adaption_jedi.c
+@@ -92,6 +92,13 @@ static inline s_int32 _sys_ad_kill_os_task(struct serv_os_task *task)
+ 	return ret;
+ }
+ 
++static int _sys_ad_task_thread(void *data)
++{
++	struct serv_os_task *task = data;
++
++	return task->kthread_fn(task->kthread_arg);
++}
++
+ static inline s_int32 _sys_ad_attach_os_task(
+ 	IN struct serv_os_task *task, IN SERV_OS_TASK_CALLBACK fn,
+ 	IN u_long arg)
+@@ -108,7 +115,9 @@ static inline s_int32 _sys_ad_attach_os_task(
+ 		goto done;
+ 	}
+ 
+-	task->kthread_task = kthread_run((cast_fn) fn, (void *)arg,
++	task->kthread_fn = fn;
++	task->kthread_arg = arg;
++	task->kthread_task = kthread_run(_sys_ad_task_thread, task,
+ 					task->task_name);
+ 
+ 	if (IS_ERR(task->kthread_task)) {
