@@ -1,0 +1,207 @@
+Subject: [PATCH] net: dsa: unwind partial tag_8021q registration
+
+A failed standalone VID notification can leave a prefix of a switch
+tree configured. Record each successful target during registration
+and release those references in reverse order, including increments
+of existing CPU and DSA VLAN references. Avoid sending a blanket DEL
+to peers which never received the matching ADD.
+
+Propagate master filter failures, balance only completed filter adds,
+and release the context and residual VLAN records on failure. Leave
+normal bridge notifications and successful teardown semantics intact.
+
+---
+diff --git a/net/dsa/tag_8021q.c b/net/dsa/tag_8021q.c
+--- a/net/dsa/tag_8021q.c
++++ b/net/dsa/tag_8021q.c
+@@ -70,7 +70,16 @@
+ 	refcount_t refcount;
+ };
+ 
++/* One successful notification target, including a shared VLAN ref. */
++struct dsa_tag_8021q_change {
++	struct list_head list;
++	struct dsa_port *dp;
++	u16 vid;
++};
++
+ struct dsa_8021q_context {
++	/* Only set on the originating switch during synchronous setup. */
++	struct list_head *pending;
+ 	struct dsa_switch *ds;
+ 	struct list_head vlans;
+ 	/* EtherType of RX VID, used for filtering on master interface */
+@@ -214,6 +223,34 @@
+ 	return dsa_port_is_dsa(dp) || dsa_port_is_cpu(dp) || dp == info->dp;
+ }
+ 
++static int dsa_tag_8021q_add_tracked(struct dsa_port *dp, u16 vid, u16 flags,
++				     struct dsa_8021q_context *origin)
++{
++	struct dsa_tag_8021q_change *change;
++	int err;
++
++	if (!origin || !origin->pending)
++		return dsa_port_do_tag_8021q_vlan_add(dp, vid, flags);
++
++	if (!dp->ds->ops->tag_8021q_vlan_del)
++		return -EOPNOTSUPP;
++
++	change = kmalloc(sizeof(*change), GFP_KERNEL);
++	if (!change)
++		return -ENOMEM;
++
++	err = dsa_port_do_tag_8021q_vlan_add(dp, vid, flags);
++	if (err) {
++		kfree(change);
++		return err;
++	}
++
++	change->dp = dp;
++	change->vid = vid;
++	list_add(&change->list, origin->pending);
++	return 0;
++}
++
+ int dsa_switch_tag_8021q_vlan_add(struct dsa_switch *ds,
+ 				  struct dsa_notifier_tag_8021q_vlan_info *info)
+ {
+@@ -236,8 +273,8 @@
+ 				flags |= BRIDGE_VLAN_INFO_UNTAGGED |
+ 					 BRIDGE_VLAN_INFO_PVID;
+ 
+-			err = dsa_port_do_tag_8021q_vlan_add(dp, info->vid,
+-							     flags);
++			err = dsa_tag_8021q_add_tracked(dp, info->vid, flags,
++							info->dp->ds->tag_8021q_ctx);
+ 			if (err)
+ 				return err;
+ 		}
+@@ -358,9 +395,7 @@
+ 	}
+ 
+ 	/* Add the VLAN to the master's RX filter. */
+-	vlan_vid_add(master, ctx->proto, vid);
+-
+-	return err;
++	return vlan_vid_add(master, ctx->proto, vid);
+ }
+ 
+ static void dsa_tag_8021q_port_teardown(struct dsa_switch *ds, int port)
+@@ -385,21 +420,57 @@
+ 
+ static int dsa_tag_8021q_setup(struct dsa_switch *ds)
+ {
+-	int err, port;
++	struct dsa_8021q_context *ctx = ds->tag_8021q_ctx;
++	struct dsa_tag_8021q_change *change, *next;
++	LIST_HEAD(pending);
++	int err = 0, port;
+ 
+ 	ASSERT_RTNL();
+ 
++	ctx->pending = &pending;
++
+ 	for (port = 0; port < ds->num_ports; port++) {
+ 		err = dsa_tag_8021q_port_setup(ds, port);
+ 		if (err < 0) {
+ 			dev_err(ds->dev,
+ 				"Failed to setup VLAN tagging for port %d: %pe\n",
+ 				port, ERR_PTR(err));
+-			return err;
++			break;
+ 		}
+ 	}
++	ctx->pending = NULL;
+ 
+-	return 0;
++	/* Only earlier user ports acquired a master filter reference. */
++	if (err) {
++		while (--port >= 0) {
++			struct dsa_port *dp = dsa_to_port(ds, port);
++
++			if (dsa_port_is_user(dp))
++				vlan_vid_del(dsa_port_to_master(dp), ctx->proto,
++					     dsa_tag_8021q_standalone_vid(dp));
++		}
++	}
++
++	/* A notifier can fail partway through a port or a switch tree.
++	 * Invert successful adds only, in reverse order, even if a delete
++	 * fails. A blanket DEL could steal a pre-existing reference.
++	 */
++	list_for_each_entry_safe(change, next, &pending, list) {
++		if (err) {
++			struct dsa_port *dp = change->dp;
++			int ret;
++
++			ret = dsa_port_do_tag_8021q_vlan_del(dp, change->vid);
++			if (ret)
++				dev_err(dp->ds->dev,
++					"port %d VID %u rollback failed: %pe\n",
++					dp->index, change->vid, ERR_PTR(ret));
++		}
++		list_del(&change->list);
++		kfree(change);
++	}
++
++	return err;
+ }
+ 
+ static void dsa_tag_8021q_teardown(struct dsa_switch *ds)
+@@ -412,6 +483,21 @@
+ 		dsa_tag_8021q_port_teardown(ds, port);
+ }
+ 
++static void dsa_tag_8021q_free(struct dsa_switch *ds)
++{
++	struct dsa_8021q_context *ctx = ds->tag_8021q_ctx;
++	struct dsa_tag_8021q_vlan *v, *n;
++
++	list_for_each_entry_safe(v, n, &ctx->vlans, list) {
++		list_del(&v->list);
++		kfree(v);
++	}
++
++	ds->tag_8021q_ctx = NULL;
++
++	kfree(ctx);
++}
++
+ int dsa_tag_8021q_register(struct dsa_switch *ds, __be16 proto)
+ {
+ 	struct dsa_8021q_context *ctx;
+@@ -430,31 +516,16 @@
+ 
+ 	err = dsa_tag_8021q_setup(ds);
+ 	if (err)
+-		goto err_free;
++		dsa_tag_8021q_free(ds);
+ 
+-	return 0;
+-
+-err_free:
+-	kfree(ctx);
+ 	return err;
+ }
+ EXPORT_SYMBOL_GPL(dsa_tag_8021q_register);
+ 
+ void dsa_tag_8021q_unregister(struct dsa_switch *ds)
+ {
+-	struct dsa_8021q_context *ctx = ds->tag_8021q_ctx;
+-	struct dsa_tag_8021q_vlan *v, *n;
+-
+ 	dsa_tag_8021q_teardown(ds);
+-
+-	list_for_each_entry_safe(v, n, &ctx->vlans, list) {
+-		list_del(&v->list);
+-		kfree(v);
+-	}
+-
+-	ds->tag_8021q_ctx = NULL;
+-
+-	kfree(ctx);
++	dsa_tag_8021q_free(ds);
+ }
+ EXPORT_SYMBOL_GPL(dsa_tag_8021q_unregister);
+ 
