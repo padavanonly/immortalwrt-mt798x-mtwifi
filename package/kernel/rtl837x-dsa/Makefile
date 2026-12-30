@@ -4,8 +4,9 @@ include $(TOPDIR)/rules.mk
 include $(INCLUDE_DIR)/kernel.mk
 
 PKG_NAME:=rtl837x-dsa
+# src/ is verbatim airjinkela/rtl837x-dsa-driver f81d265c79bc718688e5fe502ed30bbc921ebdc2
 PKG_VERSION:=0.3.0
-PKG_RELEASE:=7
+PKG_RELEASE:=10
 
 PKG_LICENSE:=GPL-2.0-only
 PKG_MAINTAINER:=StarField Xu <air_jinkela@163.com>
@@ -30,10 +31,10 @@ endef
 
 define KernelPackage/rtl8372n-dsa/description
   Linux DSA driver for Realtek RTL8372/RTL8372N/RTL8373 multi-gigabit switches
-  from airjinkela/rtl837x-dsa-driver upstream v0.1.0 (8816694) with Linux 6.6 compatibility,
+  from airjinkela/rtl837x-dsa-driver upstream dev (f81d265) with Linux 6.6 compatibility,
   default DSA_TAG_PROTO_MXL862_8021Q for MediaTek PPE HNAT hardware offload,
   per-port link-gated MIB polling (500ms SFP+ polling), TM1 thermal hwmon,
-  and serialized MDB updates on TP-Link TL-7DR7299 v1.
+  ACL BPDU redirection and serialized MDB updates on TP-Link TL-7DR7299 v1.
 endef
 
 define Build/Prepare

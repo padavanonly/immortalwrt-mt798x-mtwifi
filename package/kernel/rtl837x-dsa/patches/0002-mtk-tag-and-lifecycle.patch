@@ -1,0 +1,439 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH 2/8] rtl837x-dsa: mtk tag and lifecycle
+
+Protect RTL8_4 master offloads, reject live database transitions and flush
+only dynamic L2 entries. Unwind partial registration before recovery.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+diff --git a/src/rtl8372n.c b/src/rtl8372n.c
+--- a/src/rtl8372n.c
++++ b/src/rtl8372n.c
+@@ -439,6 +439,9 @@
+ };
+ 
+ struct rtl8372n {
++	netdev_features_t tx_features_backup;
++	bool tx_features_saved;
++	bool tag_proto_invalid;
+ 	bool pvid_enabled[RTL837X_NUM_PORTS];
+ 	struct rtl8372n_port ports[RTL837X_NUM_PORTS];
+ 	const struct rtl837x_chip_info *chip_info;
+@@ -1028,7 +1031,7 @@
+ 	struct rtl8372n_port *port_priv;
+ 	int ret;
+ 
+-	if (!operational || !cpu_dp || cpu_dp->ds != ds)
++	if (!operational || !cpu_dp || cpu_dp->ds != ds || READ_ONCE(priv->stopping))
+ 		return;
+ 
+ 	dev_dbg(priv->dev, "conduit %s operational, retriggering CPU port SerDes\n",
+@@ -1201,31 +1204,88 @@
+ 	return 0;
+ }
+ 
++/* Learning-limit traps need an external CPU destination with either tagger. */
++static int rtl8372n_set_ext_cpu(struct dsa_switch *ds)
++{
++	struct realtek_priv *priv = ds->priv;
++	struct dsa_port *dp;
++
++	dsa_switch_for_each_cpu_port(dp, ds) {
++		return regmap_write_bits(priv->map, RTL837X_EXT_CPU_CTRL_REG,
++					 RTL837X_EXT_CPU_CTRL_PORT_IDX_MASK,
++					 FIELD_PREP(RTL837X_EXT_CPU_CTRL_PORT_IDX_MASK, dp->index));
++	}
++
++	return -ENODEV;
++}
++
++#define RTL8372N_RTL_TAG_UNSAFE_FEATURES \
++	(NETIF_F_IP_CSUM | NETIF_F_IPV6_CSUM | NETIF_F_HW_CSUM | \
++	 NETIF_F_TSO | NETIF_F_TSO6)
++
++static int rtl8372n_update_tag_rtl_features(struct dsa_switch *ds, bool disable)
++{
++	struct realtek_priv *priv = ds->priv;
++	struct rtl8372n *chip_data = priv->chip_data;
++	struct net_device *master = NULL;
++	struct dsa_port *dp;
++
++	dsa_switch_for_each_cpu_port(dp, ds) {
++		if (master && master != dp->master)
++			return -EOPNOTSUPP;
++		master = dp->master;
++	}
++	if (!master)
++		return -ENODEV;
++
++	if (disable) {
++		if (!chip_data->tx_features_saved) {
++			chip_data->tx_features_backup = master->wanted_features &
++				RTL8372N_RTL_TAG_UNSAFE_FEATURES;
++			chip_data->tx_features_saved = true;
++		}
++		master->wanted_features &= ~RTL8372N_RTL_TAG_UNSAFE_FEATURES;
++	} else if (chip_data->tx_features_saved) {
++		master->wanted_features |= chip_data->tx_features_backup;
++		chip_data->tx_features_backup = 0;
++		chip_data->tx_features_saved = false;
++	}
++
++	netdev_update_features(master);
++	return 0;
++}
++
++static int rtl8372n_flush_dynamic_l2(struct dsa_switch *ds)
++{
++	struct realtek_priv *priv = ds->priv;
++	struct dsa_port *dp;
++	int ret;
++
++	dsa_switch_for_each_available_port(dp, ds) {
++		ret = rtl837x_lut_l2_flush(priv, RTL837X_l2_FLUSH_MODE_PORT,
++					   dp->index, 0, 0);
++		if (ret)
++			return ret;
++	}
++
++	return 0;
++}
++
++static int rtl8372n_tag_8021q_vlan_del(struct dsa_switch *ds, int port,
++				       u16 vid);
++static int rtl8372n_tag_8021q_cleanup_partial(struct dsa_switch *ds);
++
+ static int rtl8372n_set_tag_rtl(struct dsa_switch *ds)
+ {
+-	struct dsa_port *dp, *cpu_dp = NULL;
+ 	struct realtek_priv *priv = ds->priv;
+ 	u32 val;
+ 	int ret;
+ 
+-	// Only support one CPU port to recv frame
+-	dsa_switch_for_each_cpu_port(dp, ds) {
+-		cpu_dp = dp;
+-		break;
+-	}
+-
+-	if (!cpu_dp)
+-		return -ENODEV;
+-
+-	// Add cpu ports to RTL8_4 TAG aware port
++	ret = rtl8372n_set_ext_cpu(ds);
++	if (ret)
++		return ret;
++
+ 	ret = regmap_set_bits(priv->map, RTL837X_CPU_TAG_AWARE_CTRL_REG, dsa_cpu_ports(ds));
+-	if (ret)
+-		return ret;
+-
+-	// Set external CPU port
+-	ret = regmap_write_bits(priv->map, RTL837X_EXT_CPU_CTRL_REG,
+-				RTL837X_EXT_CPU_CTRL_PORT_IDX_MASK,
+-				FIELD_PREP(RTL837X_EXT_CPU_CTRL_PORT_IDX_MASK, cpu_dp->index));
+ 	if (ret)
+ 		return ret;
+ 
+@@ -1238,7 +1298,7 @@
+ 	if (ret)
+ 		return ret;
+ 
+-	return 0;
++	return rtl8372n_update_tag_rtl_features(ds, true);
+ }
+ 
+ static int rtl8372n_teardown_tag_rtl(struct dsa_switch *ds)
+@@ -1261,8 +1321,11 @@
+ 	if (ret)
+ 		return ret;
+ 
+-	(void)rtl837x_lut_l2_flush_all(priv);
+-	return 0;
++	ret = rtl8372n_update_tag_rtl_features(ds, false);
++	if (ret)
++		return ret;
++
++	return rtl8372n_flush_dynamic_l2(ds);
+ }
+ 
+ static int rtl8372n_set_tag_8021q(struct dsa_switch *ds)
+@@ -1270,6 +1333,10 @@
+ 	struct realtek_priv *priv = ds->priv;
+ 	u32 val;
+ 	int ret;
++
++	ret = rtl8372n_set_ext_cpu(ds);
++	if (ret)
++		return ret;
+ 
+ 	val = FIELD_PREP(RTL837X_SVLAN_CTRL_PRIORITY_REF_MASK,
+ 			 RTL837X_SVLAN_CTRL_PRIORITY_REF_CTAG) |
+@@ -1303,10 +1370,49 @@
+ 	}
+ 
+ 	ret = dsa_tag_8021q_register(ds, htons(ETH_P_8021Q));
+-	if (ret)
+-		return ret;
++	if (ret) {
++		int cleanup_ret;
++
++		/* 6.6 frees ctx without unwinding VLANs already installed. */
++		ds->tag_8021q_ctx = NULL;
++		cleanup_ret = rtl8372n_tag_8021q_cleanup_partial(ds);
++		if (cleanup_ret) {
++			struct rtl8372n *chip_data = priv->chip_data;
++
++			chip_data->tag_proto_invalid = true;
++			dev_err(priv->dev,
++				"failed to clean partial tag_8021q registration: %d\n",
++				cleanup_ret);
++		}
++		return ret;
++	}
+ 
+ 	return 0;
++}
++
++static int rtl8372n_tag_8021q_cleanup_partial(struct dsa_switch *ds)
++{
++	struct dsa_port *user_dp, *dp;
++	int first_error = 0;
++
++	/* dsa_tag_8021q_setup() configures every user port in sequence. */
++	dsa_switch_for_each_user_port(user_dp, ds) {
++		u16 vid = dsa_tag_8021q_standalone_vid(user_dp);
++
++		dsa_switch_for_each_port(dp, ds) {
++			int ret;
++
++			if (dsa_port_is_unused(dp))
++				continue;
++			if (dsa_port_is_user(dp) && dp != user_dp)
++				continue;
++			ret = rtl8372n_tag_8021q_vlan_del(ds, dp->index, vid);
++			if (ret && !first_error)
++				first_error = ret;
++		}
++	}
++
++	return first_error;
+ }
+ 
+ static int rtl8372n_teardown_tag_8021q(struct dsa_switch *ds)
+@@ -1320,14 +1426,18 @@
+ 
+ 	// Clean service port
+ 	ret = regmap_write(priv->map, RTL837X_SVLAN_UPLINK_PORT_REG, 0);
+-
+-	dsa_switch_for_each_user_port(dp, ds)
+-		regmap_update_bits(priv->map, RTL837X_SVLAN_PORT_DFLT_SVID_REG(dp->index),
+-				   RTL837X_SVLAN_PORT_DFLT_SVID_MASK(dp->index),
+-				   0);
+-
+-	(void)rtl837x_lut_l2_flush_all(priv);
+-	return 0;
++	if (ret)
++		return ret;
++
++	dsa_switch_for_each_user_port(dp, ds) {
++		ret = regmap_update_bits(priv->map,
++					 RTL837X_SVLAN_PORT_DFLT_SVID_REG(dp->index),
++					 RTL837X_SVLAN_PORT_DFLT_SVID_MASK(dp->index), 0);
++		if (ret)
++			return ret;
++	}
++
++	return rtl8372n_flush_dynamic_l2(ds);
+ }
+ 
+ static int rtl8372n_tag_8021q_vlan_add(struct dsa_switch *ds, int port,
+@@ -1419,46 +1529,126 @@
+ }
+ 
+ /* TODO: fail rollback */
++/* RTNL excludes bridge joins here. Linux 6.6 does not replay VLAN or
++ * address databases when a tagger changes their VID interpretation.
++ */
++static bool rtl8372n_tag_busy(struct dsa_switch *ds)
++{
++	struct dsa_port *dp;
++	bool busy;
++
++	if (!ds->setup)
++		return false;
++
++	dsa_switch_for_each_available_port(dp, ds) {
++		if (dsa_port_is_user(dp)) {
++			if (dp->bridge)
++				return true;
++			if (!dp->slave)
++				continue;
++			netif_addr_lock_bh(dp->slave);
++			busy = !list_empty(&dp->user_vlans);
++			netif_addr_unlock_bh(dp->slave);
++		} else {
++			mutex_lock(&dp->addr_lists_lock);
++			busy = !list_empty(&dp->fdbs) || !list_empty(&dp->mdbs);
++			mutex_unlock(&dp->addr_lists_lock);
++			mutex_lock(&dp->vlans_lock);
++			busy |= !list_empty(&dp->vlans);
++			mutex_unlock(&dp->vlans_lock);
++		}
++		if (busy)
++			return true;
++	}
++
++	return false;
++}
++
+ static int rtl8372n_change_tag_protocol(struct dsa_switch *ds,
+ 					enum dsa_tag_protocol proto)
+ {
+ 	struct realtek_priv *priv = ds->priv;
++	struct rtl8372n *chip_data = priv->chip_data;
++	enum dsa_tag_protocol old_proto = priv->tag_proto;
++	int cleanup_ret;
+ 	int ret;
+ 
+ 	dev_dbg(priv->dev, "[%s]: proto: %d\n", __func__, proto);
+ 
+-	switch (priv->tag_proto) {
++	if (chip_data->tag_proto_invalid)
++		return -EIO;
++
++	if (proto != DSA_TAG_PROTO_MXL862_8021Q &&
++	    proto != DSA_TAG_PROTO_RTL8_4)
++		return -EPROTONOSUPPORT;
++
++	if (proto == old_proto)
++		return 0;
++	if (rtl8372n_tag_busy(ds))
++		return -EBUSY;
++
++	switch (old_proto) {
+ 	case DSA_TAG_PROTO_MXL862_8021Q:
+ 		ret = rtl8372n_teardown_tag_8021q(ds);
+-		if (ret)
+-			return ret;
+ 		break;
+ 	case DSA_TAG_PROTO_RTL8_4:
+ 		ret = rtl8372n_teardown_tag_rtl(ds);
+-		if (ret)
+-			return ret;
+-		break;
+-	default:
+-		break;
+-	}
+-
+-	switch (proto) {
+-	case DSA_TAG_PROTO_MXL862_8021Q:
+-		ret = rtl8372n_set_tag_8021q(ds);
+-		if (ret)
+-			return ret;
+-		break;
+-	case DSA_TAG_PROTO_RTL8_4:
+-		ret = rtl8372n_set_tag_rtl(ds);
+-		if (ret)
+-			return ret;
+ 		break;
+ 	default:
+ 		return -EPROTONOSUPPORT;
+ 	}
+-	priv->tag_proto = proto;
+-
+-	return 0;
++	if (ret) {
++		/* Do not reinitialize over a partially torn-down hardware state. */
++		goto invalid;
++	}
++
++	if (proto == DSA_TAG_PROTO_MXL862_8021Q)
++		ret = rtl8372n_set_tag_8021q(ds);
++	else
++		ret = rtl8372n_set_tag_rtl(ds);
++	if (!ret) {
++		priv->tag_proto = proto;
++		return 0;
++	}
++
++	/* Clean any target mode programming before trying to restore the old one. */
++	if (proto == DSA_TAG_PROTO_MXL862_8021Q)
++		cleanup_ret = rtl8372n_teardown_tag_8021q(ds);
++	else
++		cleanup_ret = rtl8372n_teardown_tag_rtl(ds);
++	if (chip_data->tag_proto_invalid)
++		goto invalid;
++	if (cleanup_ret) {
++		dev_err(priv->dev,
++			"failed to clean target tag protocol after setup error: %d\n",
++			cleanup_ret);
++		goto invalid;
++	}
++
++	if (old_proto == DSA_TAG_PROTO_MXL862_8021Q)
++		cleanup_ret = rtl8372n_set_tag_8021q(ds);
++	else
++		cleanup_ret = rtl8372n_set_tag_rtl(ds);
++	if (!cleanup_ret) {
++		priv->tag_proto = old_proto;
++		return ret;
++	}
++
++	/* Best effort teardown, then refuse future changes over uncertain state. */
++	if (old_proto == DSA_TAG_PROTO_MXL862_8021Q)
++		cleanup_ret = rtl8372n_teardown_tag_8021q(ds);
++	else
++		cleanup_ret = rtl8372n_teardown_tag_rtl(ds);
++	if (cleanup_ret)
++		dev_err(priv->dev,
++			"failed to clean old tag protocol after restore error: %d\n",
++			cleanup_ret);
++invalid:
++	/* DSA still advertises the old protocol after a failed change. */
++	if (old_proto == DSA_TAG_PROTO_RTL8_4)
++		rtl8372n_update_tag_rtl_features(ds, true);
++	chip_data->tag_proto_invalid = true;
++	return ret;
+ }
+ 
+ static int rtl8372n_port_set_isolation(struct realtek_priv *priv, int port,
+@@ -3312,7 +3502,7 @@
+ const struct rtl837x_variant rtl8372n_variant = {
+ 	.ds_ops_mdio = &rtl8372n_switch_ops_mdio,
+ 	.ops = &rtl8372n_ops,
+-	.def_tag_proto = DSA_TAG_PROTO_RTL8_4,
++	.def_tag_proto = DSA_TAG_PROTO_MXL862_8021Q,
+ 	.pl_mac_ops = &rtl8372n_phylink_mac_ops,
+ 	.chip_data_sz = sizeof(struct rtl8372n),
+ };
+diff --git a/src/rtl837x.h b/src/rtl837x.h
+--- a/src/rtl837x.h
++++ b/src/rtl837x.h
+@@ -61,6 +61,7 @@
+ 
+ 	const struct rtl837x_mib_counter *mib_counters;
+ 	unsigned int num_mib_counters;
++	bool stopping;
+ 	struct mutex mib_lock;		/* Protects MIB counter reads */
+ 
+ 	struct rtl837x_led ports_led[RTL837X_PORT_LED_COUNT *
+diff --git a/src/rtl837x_mdio.c b/src/rtl837x_mdio.c
+--- a/src/rtl837x_mdio.c
++++ b/src/rtl837x_mdio.c
+@@ -260,6 +260,7 @@
+ 	if (!priv)
+ 		return;
+ 
++	WRITE_ONCE(priv->stopping, true);
+ 	rtl837x_debug_proc_deinit(priv);
+ 
+ 	if (priv->ds->tag_8021q_ctx) {
+@@ -282,6 +283,7 @@
+ 	if (!priv)
+ 		return;
+ 
++	WRITE_ONCE(priv->stopping, true);
+ 	dsa_switch_shutdown(priv->ds);
+ 
+ 	dev_set_drvdata(&mdiodev->dev, NULL);

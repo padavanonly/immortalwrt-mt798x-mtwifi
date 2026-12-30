@@ -1,28 +1,22 @@
 From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
-Date: Fri, 25 Dec 2026 17:51:57 +0800
-Subject: [PATCH] rtl837x-dsa: expose internal TM1 thermal sensor via hwmon
+Subject: [PATCH 8/8] rtl837x-dsa: tm1 thermal hwmon
 
-Register the RTL8372N/RTL8373 internal TM1 temperature sensor through
-the Linux hwmon subsystem and hook it into the driver Makefile. Place
-all static hwmon helpers inside #if IS_REACHABLE(CONFIG_HWMON) so
-builds without CONFIG_HWMON stay clean under W=1 -Werror.
+Expose the TM1 temperature and limit registers through hwmon.
 
 Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
 ---
 diff --git a/src/Makefile b/src/Makefile
-index 28e9cb6..a9380fb 100644
 --- a/src/Makefile
 +++ b/src/Makefile
-@@ -20,3 +20,4 @@ rtl8372n_dsa-objs += rtl837x_gpio.o
+@@ -21,3 +21,4 @@
  rtl8372n_dsa-objs += rtl837x_led.o
  rtl8372n_dsa-objs += rtl837x_serdes.o
  rtl8372n_dsa-objs += rtl837x_table.o
 +rtl8372n_dsa-objs += rtl837x_hwmon.o
 diff --git a/src/rtl8372n.c b/src/rtl8372n.c
-index 2297f16..f1028b9 100644
 --- a/src/rtl8372n.c
 +++ b/src/rtl8372n.c
-@@ -562,6 +562,7 @@ static int rtl8372n_detect(struct realtek_priv *priv)
+@@ -594,6 +594,7 @@
  	}
  
  	chip_data->chip_info = chip_info;
@@ -31,10 +25,9 @@ index 2297f16..f1028b9 100644
  	priv->mib_counters = rtl8372n_mib_counters;
  	priv->num_mib_counters = ARRAY_SIZE(rtl8372n_mib_counters);
 diff --git a/src/rtl837x.h b/src/rtl837x.h
-index f4418e9..6864130 100644
 --- a/src/rtl837x.h
 +++ b/src/rtl837x.h
-@@ -71,6 +71,11 @@ struct realtek_priv {
+@@ -85,6 +85,10 @@
  	const struct rtl837x_ops *ops;
  
  	void			*chip_data; /* Per-chip extra variant data */
@@ -42,11 +35,10 @@ index f4418e9..6864130 100644
 +	const char *chip_name;
 +	struct device *hwmon_dev;
 +	bool tm_ready;
-+	bool stopping;
  };
  
  struct rtl837x_vlan_4k {
-@@ -127,6 +132,9 @@ int rtl837x_set_led(struct realtek_priv *priv);
+@@ -141,6 +145,9 @@
  int rtl837x_debug_proc_init(struct realtek_priv *priv);
  int rtl837x_debug_proc_deinit(struct realtek_priv *priv);
  
@@ -58,7 +50,6 @@ index f4418e9..6864130 100644
  int rtl837x_phy_write_ocp(struct realtek_priv *priv, u16 phy, int regnum,
 diff --git a/src/rtl837x_hwmon.c b/src/rtl837x_hwmon.c
 new file mode 100644
-index 0000000..27ccf97
 --- /dev/null
 +++ b/src/rtl837x_hwmon.c
 @@ -0,0 +1,223 @@
@@ -285,12 +276,10 @@ index 0000000..27ccf97
 +	(void)priv;
 +}
 +#endif
-\ No newline at end of file
 diff --git a/src/rtl837x_mdio.c b/src/rtl837x_mdio.c
-index adee8a6..8fa3314 100644
 --- a/src/rtl837x_mdio.c
 +++ b/src/rtl837x_mdio.c
-@@ -250,6 +250,8 @@ static int rtl837x_mdio_probe(struct mdio_device *mdiodev)
+@@ -303,6 +303,8 @@
  	if (ret)
  		dev_warn(priv->dev, "Failed to init debugfs: %d\n", ret);
  
@@ -299,21 +288,19 @@ index adee8a6..8fa3314 100644
  	return 0;
  }
  
-@@ -260,6 +262,8 @@ static void rtl837x_mdio_remove(struct mdio_device *mdiodev)
- 	if (!priv)
+@@ -314,6 +316,7 @@
  		return;
  
-+	WRITE_ONCE(priv->stopping, true);
+ 	WRITE_ONCE(priv->stopping, true);
 +	rtl837x_hwmon_exit(priv);
  	rtl837x_debug_proc_deinit(priv);
- 
- 	if (priv->ds->tag_8021q_ctx) {
-@@ -282,6 +286,8 @@ static void rtl837x_mdio_shutdown(struct mdio_device *mdiodev)
- 	if (!priv)
+ 	dsa_unregister_switch(priv->ds);
+ }
+@@ -326,6 +329,7 @@
  		return;
  
-+	WRITE_ONCE(priv->stopping, true);
+ 	WRITE_ONCE(priv->stopping, true);
 +	rtl837x_hwmon_exit(priv);
+ 	rtl837x_debug_proc_deinit(priv);
+ 	rtl8372n_stats_stop(priv->ds);
  	dsa_switch_shutdown(priv->ds);
- 
- 	dev_set_drvdata(&mdiodev->dev, NULL);

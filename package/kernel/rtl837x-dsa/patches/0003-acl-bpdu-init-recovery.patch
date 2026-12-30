@@ -1,0 +1,259 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH 3/8] rtl837x-dsa: acl bpdu init recovery
+
+Disable actions during updates, wait for ACL reset, and bypass ingress
+VLAN and STP source checks only on the BPDU redirect rule.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+diff --git a/src/rtl8372n.c b/src/rtl8372n.c
+--- a/src/rtl8372n.c
++++ b/src/rtl8372n.c
+@@ -3251,9 +3251,50 @@
+ }
+ 
+ // TODO: init chip based on rtl837x_chip_info
++/* Slot zero is invalidated by rtl837x_acl_init(). Program the action
++ * before the rule can match. No per-VLAN BPDU LUT entries are needed.
++ */
++static int rtl8372n_setup_bpdu_acl(struct dsa_switch *ds)
++{
++	struct realtek_priv *priv = ds->priv;
++	struct rtl837x_acl_rule bpdu_rule = {};
++	struct rtl837x_acl_action bpdu_action = {};
++	u32 user_ports = dsa_user_ports(ds);
++	int ret;
++
++	bpdu_rule.valid = true;
++	bpdu_rule.data.template_idx = 0;
++
++	/* 01:80:C2:00:00:00 */
++	bpdu_rule.data.field[0] = 0x0000;
++	bpdu_rule.data.field[1] = 0xC200;
++	bpdu_rule.data.field[2] = 0x0180;
++	bpdu_rule.care.field[0] = 0xFFFF;
++	bpdu_rule.care.field[1] = 0xFFFF;
++	bpdu_rule.care.field[2] = 0xFFFF;
++
++	rtl837x_acl_rule_set_active_ports(&bpdu_rule, user_ports);
++
++	bpdu_action.enable = RTL837X_ACL_ACT_EN_FWD;
++	bpdu_action.enable |= RTL837X_ACL_ACT_EN_BYPASS;
++	bpdu_action.fwd_act = RTL837X_ACL_FWD_ACTION_REDIRECT;
++	bpdu_action.fwd_port_mask = dsa_cpu_ports(ds);
++	bpdu_action.bypass_act = RTL837X_ACL_BYPASS_ACT_STP_SRC_CHK |
++				  RTL837X_ACL_BYPASS_ACT_IGR_VLAN_FLT;
++
++	ret = rtl837x_acl_action_set(priv, 0, &bpdu_action);
++	if (!ret)
++		ret = rtl837x_acl_rule_set(priv, 0, &bpdu_rule);
++	if (ret && rtl837x_acl_rule_del(priv, 0))
++		dev_warn(priv->dev, "Failed to undo BPDU ACL setup\n");
++
++	return ret;
++}
++
+ static int rtl8372n_setup(struct dsa_switch *ds)
+ {
+ 	struct realtek_priv *priv = ds->priv;
++	u32 tmp;
+ 	struct dsa_port *dp;
+ 	int ret;
+ 
+@@ -3318,6 +3359,12 @@
+ 	// Reset vlan table
+ 	ret = rtl837x_reg_bits_write(priv, RTL837X_VLAN_CTRL_REG,
+ 				     RTL837X_VLAN_CTRL_TABLE_RST_MASK, 1);
++	if (ret)
++		return ret;
++
++	ret = regmap_read_poll_timeout(priv->map, RTL837X_VLAN_CTRL_REG, tmp,
++				       !(tmp & RTL837X_VLAN_CTRL_TABLE_RST_MASK),
++				       100, 100000);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -3386,49 +3433,32 @@
+ 	if (ret)
+ 		return ret;
+ 
++	/* A failing .setup does not get .teardown from DSA. */
++	ret = rtl8372n_setup_bpdu_acl(ds);
++	if (ret)
++		return ret;
++
+ 	rtnl_lock();
+ 	switch (priv->tag_proto) {
+ 	case DSA_TAG_PROTO_MXL862_8021Q:
+ 		ret = rtl8372n_set_tag_8021q(ds);
++		if (ret && rtl8372n_teardown_tag_8021q(ds))
++			dev_warn(priv->dev, "Failed to reset service VLAN ports\n");
+ 		break;
+ 	case DSA_TAG_PROTO_RTL8_4:
+ 		ret = rtl8372n_set_tag_rtl(ds);
++		if (ret && rtl8372n_teardown_tag_rtl(ds))
++			dev_warn(priv->dev, "Failed to reset CPU tagging\n");
+ 		break;
+ 	default:
+ 		ret = -EPROTONOSUPPORT;
+ 	}
+ 	rtnl_unlock();
+-	if (ret)
+-		return ret;
+-
+-	struct rtl837x_acl_rule bpdu_rule = {};
+-	struct rtl837x_acl_action bpdu_action = {};
+-	u32 user_ports = dsa_user_ports(ds);
+-
+-	bpdu_rule.valid = true;
+-	bpdu_rule.data.template_idx = 0;
+-
+-	/* 01:80:C2:00:00:00 */
+-	bpdu_rule.data.field[0] = 0x0000;
+-	bpdu_rule.data.field[1] = 0xC200;
+-	bpdu_rule.data.field[2] = 0x0180;
+-	bpdu_rule.care.field[0] = 0xFFFF;
+-	bpdu_rule.care.field[1] = 0xFFFF;
+-	bpdu_rule.care.field[2] = 0xFFFF;
+-
+-	rtl837x_acl_rule_set_active_ports(&bpdu_rule, user_ports);
+-
+-	ret = rtl837x_acl_rule_set(priv, 0, &bpdu_rule);
+-	if (ret)
+-		return ret;
+-
+-	bpdu_action.enable = RTL837X_ACL_ACT_EN_FWD;
+-	bpdu_action.fwd_act = RTL837X_ACL_FWD_ACTION_REDIRECT;
+-	bpdu_action.fwd_port_mask = dsa_cpu_ports(ds);
+-
+-	ret = rtl837x_acl_action_set(priv, 0, &bpdu_action);
+-	if (ret)
+-		return ret;
++	if (ret) {
++		if (rtl837x_acl_rule_del(priv, 0))
++			dev_warn(priv->dev, "Failed to remove BPDU ACL after tag error\n");
++		return ret;
++	}
+ 
+ 	rtl8372n_stats_start(ds);
+ 
+diff --git a/src/rtl837x_acl.c b/src/rtl837x_acl.c
+--- a/src/rtl837x_acl.c
++++ b/src/rtl837x_acl.c
+@@ -4,6 +4,7 @@
+  */
+ #include <linux/bitfield.h>
+ #include <linux/bitops.h>
++#include <linux/iopoll.h>
+ #include <linux/string.h>
+ 
+ #include "rtl837x.h"
+@@ -371,8 +372,17 @@
+  */
+ int rtl837x_acl_table_reset(struct realtek_priv *priv)
+ {
+-	return regmap_set_bits(priv->map, RTL837X_ACL_CTRL_REG,
+-				  RTL837X_ACL_CTRL_TABLE_RST_MASK);
++	u32 val;
++	int ret;
++
++	ret = regmap_set_bits(priv->map, RTL837X_ACL_CTRL_REG,
++			      RTL837X_ACL_CTRL_TABLE_RST_MASK);
++	if (ret)
++		return ret;
++
++	return regmap_read_poll_timeout(priv->map, RTL837X_ACL_CTRL_REG, val,
++					!(val & RTL837X_ACL_CTRL_TABLE_RST_MASK),
++					10, 10000);
+ }
+ 
+ /**
+@@ -389,10 +399,6 @@
+ {
+ 	int ret;
+ 	int i;
+-
+-	ret = rtl837x_acl_table_reset(priv);
+-	if (ret)
+-		return ret;
+ 
+ 	for (i = 0; i < RTL837X_ACL_RULE_COUNT; i++) {
+ 		ret = regmap_write(priv->map, RTL837X_ACL_ACT_CTRL_REG(i),
+@@ -401,7 +407,7 @@
+ 			return ret;
+ 	}
+ 
+-	return 0;
++	return rtl837x_acl_table_reset(priv);
+ }
+ 
+ /**
+@@ -549,7 +555,6 @@
+  */
+ int rtl837x_acl_rule_del(struct realtek_priv *priv, u8 index)
+ {
+-	struct rtl837x_acl_action action = {};
+ 	struct rtl837x_acl_rule rule = {};
+ 	int ret;
+ 
+@@ -557,10 +562,6 @@
+ 		return -EINVAL;
+ 
+ 	ret = rtl837x_acl_rule_set(priv, index, &rule);
+-	if (ret)
+-		return ret;
+-
+-	ret = rtl837x_acl_action_set(priv, index, &action);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -630,8 +631,9 @@
+ 
+ 	rtl837x_acl_action_to_raw(action, raw);
+ 
+-	/* Keep the rule disabled while the action payload is replaced. */
+-	ret = regmap_write(priv->map, RTL837X_ACL_ACT_CTRL_REG(index), 0);
++	/* Keep the rule action in its OFF state while the payload is replaced. */
++	ret = regmap_write(priv->map, RTL837X_ACL_ACT_CTRL_REG(index),
++			   RTL837X_ACL_ACT_CTRL_OFF);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -660,6 +662,9 @@
+ int rtl837x_acl_port_set_enable(struct realtek_priv *priv, u8 port,
+ 				bool enable)
+ {
++	if (port >= RTL837X_ACL_PORT_COUNT)
++		return -EINVAL;
++
+ 	return regmap_update_bits(priv->map, RTL837X_ACL_PORT_EN_REG,
+ 				  BIT(port), enable ? BIT(port) : 0);
+ }
+@@ -679,7 +684,7 @@
+ 	u32 val;
+ 	int ret;
+ 
+-	if (!enable)
++	if (!enable || port >= RTL837X_ACL_PORT_COUNT)
+ 		return -EINVAL;
+ 
+ 	ret = regmap_read(priv->map, RTL837X_ACL_PORT_EN_REG, &val);
+@@ -702,6 +707,9 @@
+ int rtl837x_acl_port_set_unmatch_permit(struct realtek_priv *priv, u8 port,
+ 					bool permit)
+ {
++	if (port >= RTL837X_ACL_PORT_COUNT)
++		return -EINVAL;
++
+ 	return regmap_update_bits(priv->map,
+ 				  RTL837X_ACL_PORT_UNMATCH_PERMIT_REG,
+ 				  BIT(port), permit ? BIT(port) : 0);
+@@ -722,7 +730,7 @@
+ 	u32 val;
+ 	int ret;
+ 
+-	if (!permit)
++	if (!permit || port >= RTL837X_ACL_PORT_COUNT)
+ 		return -EINVAL;
+ 
+ 	ret = regmap_read(priv->map,

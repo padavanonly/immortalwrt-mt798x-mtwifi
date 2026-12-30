@@ -1,53 +1,29 @@
 From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
-Date: Fri, 25 Dec 2026 17:51:57 +0800
-Subject: [PATCH] rtl837x-dsa: harden MDB/FDB isolation, multicast init, 6.6 EEE/PCS, SerDes, and MDIO
+Subject: [PATCH 5/8] rtl837x-dsa: bridge fdb mdb and lut
 
-Harden multi-bridge, multicast, Linux 6.6, SerDes, and concurrency behavior
-on top of upstream v0.1.0 (8816694):
-- Isolate bridge standalone-VID FDB/MDB entries via dsa_port_offloads_bridge()
-  and rollback on failure; translate !vid MDB entries to 802.1Q standalone
-  VIDs and guard dsa_{fdb,mdb}_present_in_other_db() with both
-  dsa_is_cpu_port() and !(is_8021q_tag(priv->tag_proto) && !vid) to satisfy
-  addr_lists_lock assertions and prevent multi-bridge LUT leaks.
-- Clear dsa_tag_8021q_vid[vid] only when mbr becomes empty, and clear port
-  default SVID only if it still matches vid.
-- Poll VLAN_CTRL_TABLE_RST on setup, clear L2_CTRL LUT_IPMC_HASH (0x5350
-  BIT(3)), set IGMP_BYPASS_LOCAL (0x5290 GENMASK(25,22)) for link-local
-  multicast/mDNS safety, and set RTL837X_LEARN_LIMIT_MAX to 4160.
-- Serialize MDB, static FDB, BPDU trap, lut_l2_flush(), and debugfs LUT
-  delete under priv->lut_lock (outer to map_lock), folding the superseded
-  chip_data->mdb_lock patch.
-- Implement Linux <6.12 .get_mac_eee, cache neg_mode for <6.13 PCS status,
-  and honor neg_mode != INBAND_ENABLED in <6.7 C37 status decode.
-- Fix SerDes 1000/2500BASE-X WDIG force bits (0x1), run usxgmii_std() after
-  mac_patch only for USXGMII, keep if (!mask) guards in sds_reg_bits R/W,
-  make VLAN transparent/keep RMW atomic, and add MDIO_MUTEX_NESTED + bounded
-  reg 21 busy wait in MDIO ops.
+Keep bridge-scoped replay, serialize LUT operations and report replicated
+static bridge addresses only once per FDB walk.
 
 Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
 ---
+diff --git a/src/rtl8372n.c b/src/rtl8372n.c
 --- a/src/rtl8372n.c
 +++ b/src/rtl8372n.c
-@@ -137,6 +137,12 @@
- #define   RTL837X_VS_CTRL_SPRISEL_MASK                           GENMASK(4, 3)
- #define   RTL837X_VS_CTRL_UIFSEG_MASK                            BIT(2)
- #define   RTL837X_VS_CTRL_UNTAG_MASK                             GENMASK(1, 0)
+@@ -148,6 +148,12 @@
+ #define    RTL837X_SVLAN_CTRL_UNTAG_ACTION_DROP                    0
+ #define    RTL837X_SVLAN_CTRL_UNTAG_ACTION_TRAP                    1
+ #define    RTL837X_SVLAN_CTRL_UNTAG_ACTION_ASSIGN                  2
++
 +#define RTL837X_IGMP_CTRL_REG					0x5290
 +#define   RTL837X_IGMP_BYPASS_LOCAL_MASK			GENMASK(25, 22)
 +
 +#define RTL837X_L2_CTRL_REG					0x5350
 +#define   RTL837X_L2_CTRL_LUT_IPMC_HASH_MASK			BIT(3)
-+
- #define RTL837X_VS_PORT_DFLT_SVID_REG(_p)	\
+ 
+ #define RTL837X_SVLAN_PORT_DFLT_SVID_REG(_p)	\
  	(0x57CC + (((_p) >> 1) << 2))
- #define   RTL837X_VS_PORT_DFLT_SVID_MASK(_p)	\
-@@ -417,14 +423,24 @@
- 	struct phylink_pcs pcs;
- 	bool have_pcs;
- 	int index;
-+	unsigned int neg_mode;
- 	bool link_up;
- 	bool stats_init;
+@@ -439,7 +445,17 @@
+ 	unsigned int neg_mode;
  };
  
 +struct rtl837x_bridge_l2_entry {
@@ -55,126 +31,36 @@ Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
 +	unsigned int bridge_num;
 +	int port;
 +	bool is_mdb;
++	bool dumped; /* Per FDB walk, protected by lut_lock */
 +	u8 addr[ETH_ALEN];
 +};
 +
  struct rtl8372n {
- 	netdev_features_t csum_feature_backup;
- 	bool pvid_enabled[RTL837X_NUM_PORTS];
- 	bool dsa_tag_8021q_vid[4096];
 +	struct list_head bridge_l2_entries;
- 	struct rtl8372n_port ports[RTL837X_NUM_PORTS];
- 	const struct rtl837x_chip_info *chip_info;
- 	/* MDIO bus address -> switch port, -1 if the address is unused */
-@@ -879,7 +895,7 @@
- 	int port = port_priv->index;
- 	int ret;
- #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 13, 0)
--	unsigned int neg_mode = 0;
-+	unsigned int neg_mode = READ_ONCE(port_priv->neg_mode);
- #endif
- 
- 	switch (state->interface) {
-@@ -922,6 +938,8 @@
- 		sds_idx,
- 			  phy_modes(interface), neg_mode);
- 
-+	WRITE_ONCE(port_priv->neg_mode, neg_mode);
-+
- 	ret = rtl837x_serdes_off(priv, sds_idx);
- 	if (ret)
- 		return ret;
-@@ -937,6 +955,11 @@
- 	ret = rtl837x_serdes_mac_patch(priv, sds_idx);
- 	if (ret)
- 		return ret;
-+	if (interface == PHY_INTERFACE_MODE_USXGMII) {
-+		ret = rtl837x_serdes_usxgmii_std(priv, sds_idx);
-+		if (ret)
-+			return ret;
-+	}
- 	msleep(250);
- 
- 	ret = rtl837x_serdes_set_autoneg(priv, sds_idx,
-@@ -1370,6 +1393,8 @@
- 	return 0;
- }
- 
-+static void rtl8372n_bridge_l2_free_all(struct realtek_priv *priv);
-+
- static int rtl8372n_teardown_tag_8021q(struct dsa_switch *ds)
+ 	netdev_features_t tx_features_backup;
+ 	bool tx_features_saved;
+ 	bool tag_proto_invalid;
+@@ -1675,6 +1691,9 @@
+ static int rtl8372n_port_add_isolation(struct realtek_priv *priv, int port,
+ 				       u32 mask)
  {
- 	struct rtl837x_vlan_data vlan_data = { 0 };
-@@ -1405,6 +1430,7 @@
- 	}
- 
- 	(void)rtl837x_lut_l2_flush_all(priv);
-+	rtl8372n_bridge_l2_free_all(priv);
- 	return 0;
- }
- 
-@@ -1482,13 +1508,23 @@
- 		return ret;
- 	}
- 
--	chip_data->dsa_tag_8021q_vid[vid] = false;
-+	if (!vlan_data.mbr)
-+		chip_data->dsa_tag_8021q_vid[vid] = false;
- 
--	// Clean Port SVID
--	if (dsa_is_user_port(ds, port))
--		ret = rtl837x_reg_bits_write(priv, RTL837X_VS_PORT_DFLT_SVID_REG(port),
--					     RTL837X_VS_PORT_DFLT_SVID_MASK(port), 0
--				);
-+	// Clean Port SVID only if still matching deleted VID
-+	if (dsa_is_user_port(ds, port)) {
-+		u32 cur_svid = 0;
++	if (!mask)
++		return 0;
 +
-+		ret = rtl837x_reg_bits_read(priv, RTL837X_VS_PORT_DFLT_SVID_REG(port),
-+					    RTL837X_VS_PORT_DFLT_SVID_MASK(port),
-+					    &cur_svid);
-+		if (ret)
-+			return ret;
-+
-+		if (cur_svid == vid)
-+			ret = rtl837x_reg_bits_write(priv, RTL837X_VS_PORT_DFLT_SVID_REG(port),
-+						     RTL837X_VS_PORT_DFLT_SVID_MASK(port), 0);
-+	}
- 	if (ret) {
- 		dev_err(priv->dev,
- 			"failed to clean port(%d) SVID %u\n",
-@@ -1892,18 +1928,25 @@
- 	entry.mc.key.ivl = true;
- 	entry.mc.key.vid_fid = vid;
- 
-+	mutex_lock(&priv->lut_lock);
- 	if (add) {
- 		entry.mc.mbr = (u16)cpu_port_mask;
--		return rtl837x_lut_set(priv, &entry);
-+		ret = rtl837x_lut_set(priv, &entry);
-+		goto unlock;
- 	}
- 
- 	ret = rtl837x_lut_query(priv, RTL837X_LUT_METHOD_MAC, &entry);
--	if (ret == -ENOENT)
--		return 0;
-+	if (ret == -ENOENT) {
-+		ret = 0;
-+		goto unlock;
-+	}
- 	if (ret)
--		return ret;
-+		goto unlock;
- 
--	return rtl837x_lut_del(priv, entry.addr);
-+	ret = rtl837x_lut_del(priv, entry.addr);
-+unlock:
-+	mutex_unlock(&priv->lut_lock);
-+	return ret;
+ 	return rtl837x_reg_bits_write(priv, RTL837X_PORT_ISOLATION_REG(port),
+ 				  mask, 0xffffffff);
  }
- 
- static int rtl8372n_vlan_add(struct dsa_switch *ds, int port,
-@@ -2149,6 +2192,155 @@
+@@ -1682,6 +1701,9 @@
+ static int rtl8372n_port_remove_isolation(struct realtek_priv *priv, int port,
+ 					  u32 mask)
+ {
++	if (!mask)
++		return 0;
++
+ 	return rtl837x_reg_bits_write(priv, RTL837X_PORT_ISOLATION_REG(port),
+ 				  mask, 0);
+ }
+@@ -2083,6 +2105,155 @@
  	return 0;
  }
  
@@ -330,10 +216,11 @@ Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
  static int
  rtl8372n_port_bridge_join(struct dsa_switch *ds, int port,
  			  struct dsa_bridge bridge,
-@@ -2195,6 +2387,14 @@
+@@ -2128,6 +2299,14 @@
+ 	ret = rtl837x_lut_port_set_learning(priv, port, true);
  	if (ret)
  		goto fail_rollback;
- 
++
 +	if (is_8021q_tag(priv->tag_proto)) {
 +		ret = rtl8372n_bridge_l2_replay_port(ds, port, bridge);
 +		if (ret) {
@@ -341,11 +228,10 @@ Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
 +			goto fail_rollback;
 +		}
 +	}
-+
+ 
  	return 0;
  
- fail_rollback:
-@@ -2265,6 +2465,9 @@
+@@ -2199,6 +2378,9 @@
  		dev_err(priv->dev,
  			"failed to disable learning on port %d: %pe\n",
  			port, ERR_PTR(ret));
@@ -355,30 +241,9 @@ Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
  }
  
  static int rtl8372n_set_mac_eee(struct dsa_switch *ds, int port, struct ethtool_keee *eee)
-@@ -2287,13 +2490,34 @@
- 	return 0;
- }
+@@ -2242,12 +2424,13 @@
+ #endif
  
-+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 12, 0)
-+static int rtl8372n_get_mac_eee(struct dsa_switch *ds, int port,
-+				struct ethtool_keee *eee)
-+{
-+	struct realtek_priv *priv = ds->priv;
-+	u32 val = 0;
-+	int ret;
-+
-+	ret = rtl837x_reg_bits_read(priv, RTL837X_EEE_CTRL_REG(port),
-+				    RTL837X_EEE_CTRL_TX_EN_MASK |
-+				    RTL837X_EEE_CTRL_RX_EN_MASK, &val);
-+	if (ret)
-+		return ret;
-+
-+	eee->eee_enabled = !!val;
-+	eee->tx_lpi_enabled = !!val;
-+	return 0;
-+}
-+#endif
-+
  static int
 -rtl8372n_port_fdb_static_add(struct realtek_priv *priv, int port,
 -			     const unsigned char *addr, u16 vid)
@@ -392,7 +257,7 @@ Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
  	memcpy(entry.uc.key.mac_addr, addr, ETH_ALEN);
  	entry.type = RTL837X_LUT_TYPE_L2_UC;
  	entry.uc.key.vid_fid = vid;
-@@ -2317,12 +2541,25 @@
+@@ -2271,12 +2454,25 @@
  }
  
  static int
@@ -419,10 +284,13 @@ Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
  	memcpy(entry.uc.key.mac_addr, addr, ETH_ALEN);
  	entry.type = RTL837X_LUT_TYPE_L2_UC;
  	entry.uc.key.vid_fid = vid;
-@@ -2346,6 +2583,18 @@
- }
- 
- static int
+@@ -2297,6 +2493,18 @@
+ 	dev_dbg(priv->dev, "[%s]:deleted mac:%pM vid:%04d addr: %04d\n",
+ 		__func__, addr, vid, entry.addr);
+ 	return rtl837x_lut_del(priv, entry.addr);
++}
++
++static int
 +rtl8372n_port_fdb_static_del(struct realtek_priv *priv,
 +			     const unsigned char *addr, u16 vid)
 +{
@@ -432,13 +300,10 @@ Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
 +	ret = rtl8372n_port_fdb_static_del_locked(priv, addr, vid);
 +	mutex_unlock(&priv->lut_lock);
 +	return ret;
-+}
-+
-+static int
- rtl8372n_port_fdb_add(struct dsa_switch *ds, int port,
- 		      const unsigned char *addr, u16 vid,
- 		    struct dsa_db db)
-@@ -2368,17 +2617,63 @@
+ }
+ 
+ static int
+@@ -2322,17 +2530,63 @@
  		 * We need add the correct fdb entry
  		 */
  		if (!vid) {
@@ -475,7 +340,7 @@ Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
 -					return ret;
 +					goto rollback_fdb;
 +				added_ports |= BIT(dp->index);
-+			}
+ 			}
 +			if (!existing) {
 +				ent->bridge_num = db.bridge.num;
 +				ent->port = port;
@@ -485,7 +350,7 @@ Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
 +			} else {
 +				existing->port = port;
 +				kfree(ent);
- 			}
++			}
 +			mutex_unlock(&priv->lut_lock);
  			return 0;
 +
@@ -507,7 +372,7 @@ Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
  		}
  	}
  
-@@ -2401,23 +2696,43 @@
+@@ -2355,23 +2609,43 @@
  	if (db.type != DSA_DB_PORT && db.type != DSA_DB_BRIDGE)
  		return -EOPNOTSUPP;
  
@@ -522,8 +387,9 @@ Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
 +			struct rtl8372n *chip_data = priv->chip_data;
 +			struct rtl837x_bridge_l2_entry *ent;
  			struct dsa_port *dp;
+-
 +			int err = 0;
- 
++
 +			mutex_lock(&priv->lut_lock);
 +			ent = rtl8372n_bridge_l2_find_locked(chip_data, db.bridge.num,
 +							   false, port, addr);
@@ -559,7 +425,50 @@ Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
  		}
  	}
  
-@@ -2462,16 +2777,13 @@
+@@ -2389,7 +2663,13 @@
+ {
+ 	struct rtl837x_lut_entry entry = {0};
+ 	struct realtek_priv *priv = ds->priv;
+-	int ret;
++	struct rtl8372n *chip_data = priv->chip_data;
++	struct rtl837x_bridge_l2_entry *ent;
++	int ret;
++
++	guard(mutex)(&priv->lut_lock);
++	list_for_each_entry(ent, &chip_data->bridge_l2_entries, list)
++		ent->dumped = false;
+ 
+ 	for (int i = 0; i < RTL837X_LUT_MAX; i++) {
+ 		entry.addr = i;
+@@ -2403,29 +2683,40 @@
+ 		if (entry.addr < i)
+ 			break;
+ 		/* We need to hide the dsa_8021q VLANs from the user. */
+-		if (vid_is_dsa_8021q(entry.uc.key.vid_fid) && is_8021q_tag(priv->tag_proto))
++		if (vid_is_dsa_8021q(entry.uc.key.vid_fid) && is_8021q_tag(priv->tag_proto)) {
++			/* Report replicated bridge entries only once per destination. */
++			if (entry.uc.is_static) {
++				list_for_each_entry(ent, &chip_data->bridge_l2_entries, list) {
++					if (ent->is_mdb || ent->port != port ||
++					    !ether_addr_equal(ent->addr, entry.uc.key.mac_addr))
++						continue;
++					if (ent->dumped)
++						goto next;
++					ent->dumped = true;
++					break;
++				}
++			}
+ 			entry.uc.key.vid_fid = 0;
++		}
+ 		ret = cb(entry.uc.key.mac_addr, entry.uc.key.vid_fid, entry.uc.is_static,
+ 			 data);
+ 		/* Pass errors on: -EMSGSIZE makes DSA continue in a new message */
+ 		if (ret)
+ 			return ret;
++next:
+ 		i = entry.addr;
+ 	}
+ 	return 0;
  }
  
  static int
@@ -573,13 +482,15 @@ Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
 -	struct realtek_priv *priv = ds->priv;
 -	const u8 *addr = mdb->addr;
 -	u16 vid = mdb->vid;
- 	int ret;
- 
+-	int ret;
+-
++	int ret;
++
 +	lockdep_assert_held(&priv->lut_lock);
  	memcpy(entry.mc.key.mac_addr, addr, ETH_ALEN);
  	entry.type = RTL837X_LUT_TYPE_L2_MC;
  	entry.mc.key.vid_fid = vid;
-@@ -2506,16 +2818,25 @@
+@@ -2460,16 +2751,25 @@
  }
  
  static int
@@ -605,16 +516,20 @@ Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
 -	struct realtek_priv *priv = ds->priv;
 -	const u8 *addr = mdb->addr;
 -	u16 vid = mdb->vid;
- 	int ret;
- 
+-	int ret;
+-
++	int ret;
++
 +	lockdep_assert_held(&priv->lut_lock);
  	dev_dbg(priv->dev, "[%s]:mac:%pM port:%d vid:%04d\n",
  		__func__, addr, port, vid);
  
-@@ -2557,6 +2878,132 @@
+@@ -2509,6 +2809,132 @@
+ 	dev_dbg(priv->dev, "[%s]:delsucceed mac:%pM port:%d vid:%04d addr: %04d\n",
+ 		__func__, addr, port, vid, entry.addr);
  	return ret;
- }
- 
++}
++
 +static int
 +rtl8372n_port_mdb_del_vid(struct realtek_priv *priv, int port,
 +			  const u8 *addr, u16 vid)
@@ -739,54 +654,34 @@ Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
 +	}
 +
 +	return rtl8372n_port_mdb_del_vid(priv, port, mdb->addr, mdb->vid);
-+}
-+
+ }
+ 
  static void rtl8372n_port_fast_age(struct dsa_switch *ds, int port)
- {
- 	struct realtek_priv *priv = ds->priv;
-@@ -3224,7 +3671,10 @@
- 
- static void rtl8372n_teardown(struct dsa_switch *ds)
- {
-+	struct realtek_priv *priv = ds->priv;
-+
- 	rtl8372n_stats_stop(ds);
-+	rtl8372n_bridge_l2_free_all(priv);
- 
- 	if (ds->tag_8021q_ctx) {
- 		rtnl_lock();
-@@ -3237,10 +3687,14 @@
+@@ -3233,9 +3659,12 @@
  static int rtl8372n_setup(struct dsa_switch *ds)
  {
  	struct realtek_priv *priv = ds->priv;
 +	struct rtl8372n *chip_data = priv->chip_data;
+ 	u32 tmp;
  	struct dsa_port *dp;
- 	int cpu_dp_cnt = 0;
-+	u32 tmp;
  	int ret;
- 
-+	INIT_LIST_HEAD(&chip_data->bridge_l2_entries);
 +
++	INIT_LIST_HEAD(&chip_data->bridge_l2_entries);
+ 
  	dsa_switch_for_each_port(dp, ds) {
  		if (dsa_port_is_dsa(dp)) {
- 			dev_err(priv->dev, "Cascading (DSA link) not supported\n");
-@@ -3318,14 +3772,32 @@
+@@ -3293,6 +3722,7 @@
  	}
  
  	ds->fdb_isolation = true;
 +	ds->max_num_bridges = RTL837X_NUM_PORTS;
  	ds->assisted_learning_on_cpu_port = true;
  
--	// Reset vlan table
-+	// Reset vlan table and wait for completion
- 	ret = rtl837x_reg_bits_write(priv, RTL837X_VLAN_CTRL_REG,
- 				     RTL837X_VLAN_CTRL_TABLE_RST_MASK, 1);
- 	if (ret)
- 		return ret;
- 
-+	ret = regmap_read_poll_timeout(priv->map, RTL837X_VLAN_CTRL_REG, tmp,
-+				       !(tmp & RTL837X_VLAN_CTRL_TABLE_RST_MASK),
-+				       100, 100000);
+ 	// Reset vlan table
+@@ -3304,6 +3734,17 @@
+ 	ret = regmap_read_poll_timeout(priv->map, RTL837X_VLAN_CTRL_REG, tmp,
+ 				       !(tmp & RTL837X_VLAN_CTRL_TABLE_RST_MASK),
+ 				       100, 100000);
 +	if (ret)
 +		return ret;
 +
@@ -798,43 +693,21 @@ Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
 +
 +	ret = rtl837x_reg_bits_write(priv, RTL837X_IGMP_CTRL_REG,
 +				     RTL837X_IGMP_BYPASS_LOCAL_MASK, 0xf);
-+	if (ret)
-+		return ret;
-+
- 	dsa_switch_for_each_user_port(dp, ds) {
- 		/* Forward only to the CPU */
- 		ret = rtl8372n_port_set_isolation(priv, dp->index,
-@@ -3448,6 +3920,8 @@
+ 	if (ret)
+ 		return ret;
  
- #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
- 	.support_eee		= dsa_supports_eee,
-+#else
-+	.get_mac_eee		= rtl8372n_get_mac_eee,
- #endif
- 	.set_mac_eee		= rtl8372n_set_mac_eee,
- };
---- a/src/rtl837x_dbg.c
-+++ b/src/rtl837x_dbg.c
-@@ -606,7 +606,9 @@
- 			kfree(buf);
- 			return -EINVAL;
- 		}
-+		mutex_lock(&priv->lut_lock);
- 		ret = rtl837x_lut_del(priv, (u16)index);
-+		mutex_unlock(&priv->lut_lock);
- 		BUF_APPEND(l2uc, "addr:%d deleted %d\n", index, ret);
- 	} else {
- 		BUF_APPEND(l2uc, "echo \"r/d <Dindex>\" > l2uc\n");
+diff --git a/src/rtl837x.h b/src/rtl837x.h
 --- a/src/rtl837x.h
 +++ b/src/rtl837x.h
-@@ -62,6 +62,7 @@
+@@ -61,6 +61,7 @@
+ 
  	const struct rtl837x_mib_counter *mib_counters;
  	unsigned int num_mib_counters;
- 	struct mutex mib_lock;		/* Protects MIB counter reads */
 +	struct mutex lut_lock;		/* Serializes LUT/MDB/FDB RMW (outer to map_lock) */
- 
- 	struct rtl837x_led ports_led[RTL837X_PORT_LED_COUNT *
- 				      RTL837X_MAX_PORT_COUNT];
+ 	struct mutex vlan_lock; /* Serialize port VLAN updates, outside map_lock */
+ 	bool stopping;
+ 	struct mutex mib_lock;		/* Protects MIB counter reads */
+diff --git a/src/rtl837x_l2.c b/src/rtl837x_l2.c
 --- a/src/rtl837x_l2.c
 +++ b/src/rtl837x_l2.c
 @@ -8,7 +8,7 @@
@@ -862,7 +735,7 @@ Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
  
  	/* Configure flushing mode; only flush dynamic entries */
  	ret = rtl837x_reg_write(priv, RTL837X_L2_FLUSH_CTRL_REG,
-@@ -378,30 +380,30 @@
+@@ -378,47 +380,50 @@
  		   FIELD_PREP(RTL837X_L2_FLUSH_CTRL_TYPE_MASK, RTL837X_L2_FLUSH_CTRL_TYPE_DYNAMIC)
  		);
  	if (ret)
@@ -891,20 +764,21 @@ Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
  		  10, 10000);
 -	if (ret)
 -		return ret;
- 
+-
 -	return 0;
++
 +unlock:
 +	mutex_unlock(&priv->lut_lock);
 +	return ret;
  }
  
  int rtl837x_lut_l2_flush_all(struct realtek_priv *priv)
-@@ -409,16 +411,19 @@
+ {
  	int ret;
  	u32 tmp;
- 
-+	mutex_lock(&priv->lut_lock);
 +
++	mutex_lock(&priv->lut_lock);
+ 
  	ret = rtl837x_reg_write(priv, RTL837X_L2_FLUSH_ALL_REG,
  				FIELD_PREP(RTL837X_L2_FLUSH_ALL_MASK, 1)
  		);
@@ -918,93 +792,16 @@ Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
 -	if (ret)
 -		return ret;
 -	return 0;
+-}
 +
 +unlock:
 +	mutex_unlock(&priv->lut_lock);
 +	return ret;
- }
++}
+diff --git a/src/rtl837x_mdio.c b/src/rtl837x_mdio.c
 --- a/src/rtl837x_mdio.c
 +++ b/src/rtl837x_mdio.c
-@@ -6,6 +6,8 @@
- #include <linux/module.h>
- #include <linux/device.h>
- #include <linux/of.h>
-+#include <linux/delay.h>
-+#include <linux/mdio.h>
- #include <linux/mutex.h>
- #include <linux/gpio/consumer.h>
- 
-@@ -18,6 +20,23 @@
- #define REALTEK_RTL837X_MDIO_DATA_HIGH          24
- #define REALTEK_RTL837X_MDIO_READ_CMD           0x1B
- #define REALTEK_RTL837X_MDIO_WRITE_CMD          0x19
-+#define REALTEK_RTL837X_MDIO_BUSY_BIT           BIT(2)
-+
-+static int rtl837x_mdio_wait_busy(struct mii_bus *bus, int mdio_addr)
-+{
-+	int val, tries;
-+
-+	for (tries = 0; tries < 200; tries++) {
-+		val = bus->read(bus, mdio_addr, REALTEK_RTL837X_MDIO_CTRL_REG);
-+		if (val < 0)
-+			return val;
-+		if (!(val & REALTEK_RTL837X_MDIO_BUSY_BIT))
-+			return 0;
-+		udelay(2);
-+	}
-+
-+	return -ETIMEDOUT;
-+}
- 
- static int rtl837x_mdio_write(void *ctx, u32 reg, u32 val)
- {
-@@ -25,7 +44,11 @@
- 	struct mii_bus *bus = priv->bus;
- 	int ret;
- 
--	mutex_lock(&bus->mdio_lock);
-+	mutex_lock_nested(&bus->mdio_lock, MDIO_MUTEX_NESTED);
-+
-+	ret = rtl837x_mdio_wait_busy(bus, priv->mdio_addr);
-+	if (ret)
-+		goto out_unlock;
- 
- 	ret = bus->write(bus, priv->mdio_addr,
- 			 REALTEK_RTL837X_MDIO_ADDRESS_REG, reg);
-@@ -47,7 +70,7 @@
- 	if (ret)
- 		goto out_unlock;
- 
--	ret = 0;
-+	ret = rtl837x_mdio_wait_busy(bus, priv->mdio_addr);
- out_unlock:
- 	mutex_unlock(&bus->mdio_lock);
- 	return ret;
-@@ -61,7 +84,11 @@
- 
- 	bus = priv->bus;
- 
--	mutex_lock(&bus->mdio_lock);
-+	mutex_lock_nested(&bus->mdio_lock, MDIO_MUTEX_NESTED);
-+
-+	ret = rtl837x_mdio_wait_busy(bus, priv->mdio_addr);
-+	if (ret)
-+		goto out_unlock;
- 
- 	ret = bus->write(bus, priv->mdio_addr,
- 			 REALTEK_RTL837X_MDIO_ADDRESS_REG, reg);
-@@ -73,6 +100,10 @@
- 	if (ret)
- 		goto out_unlock;
- 
-+	ret = rtl837x_mdio_wait_busy(bus, priv->mdio_addr);
-+	if (ret)
-+		goto out_unlock;
-+
- 	val_l = bus->read(bus, priv->mdio_addr, REALTEK_RTL837X_MDIO_DATA_LOW);
- 	if (val_l < 0) {
- 		ret = val_l;
-@@ -161,6 +192,10 @@
+@@ -161,6 +161,10 @@
  	if (ret)
  		return ret;
  
@@ -1012,170 +809,6 @@ Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
 +	if (ret)
 +		return ret;
 +
- 	ret = devm_mutex_init(dev, &priv->map_lock);
+ 	ret = devm_mutex_init(dev, &priv->vlan_lock);
  	if (ret)
  		return ret;
---- a/src/rtl837x_reg.c
-+++ b/src/rtl837x_reg.c
-@@ -404,6 +404,11 @@
- 	int ret;
- 	u16 val;
- 
-+	if (!mask) {
-+		*pdata = 0;
-+		return 0;
-+	}
-+
- 	ret = rtl837x_sds_reg_read(priv, sds_idx, sds_page, sds_reg, &val);
- 	if (ret)
- 		return ret;
-@@ -418,6 +423,9 @@
- 	int ret;
- 	u16 val;
- 
-+	if (!mask)
-+		return 0;
-+
- 	mutex_lock(&priv->map_lock);
- 	ret = __rtl837x_sds_reg_read(priv, sds_idx, sds_page, sds_reg, &val);
- 	if (!ret) {
---- a/src/rtl837x_serdes.c
-+++ b/src/rtl837x_serdes.c
-@@ -611,7 +611,7 @@
-  * Same values as the RTL930x PCS driver in OpenWrt; pages 6 and 7 are
-  * TGR_PRO_0 and TGR_PRO_1.
-  */
--static int rtl837x_serdes_usxgmii_std(struct realtek_priv *priv, u8 sds_idx)
-+int rtl837x_serdes_usxgmii_std(struct realtek_priv *priv, u8 sds_idx)
- {
- 	static const u16 cfg[][3] = {
- 		{ PAGE_TGR_PRO_0, 0x0d, 0x0f00 },
-@@ -715,12 +715,6 @@
- 			return ret;
- 	}
- 
--	if (interface == PHY_INTERFACE_MODE_USXGMII) {
--		ret = rtl837x_serdes_usxgmii_std(priv, sds_idx);
--		if (ret)
--			return ret;
--	}
--
- 	return 0;
- }
- 
-@@ -958,7 +952,7 @@
- 		ret = rtl837x_sds_reg_bits_write(priv, sds_idx,
- 						 PAGE_WDIG, WDIG_REG05,
- 						 WDIG_REG05_FRC_REG04_CFG_MASK,
--						 0x2);
-+						 0x1);
- 		if (ret)
- 			return ret;
- 
-@@ -1074,7 +1068,12 @@
- #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 7, 0)
- 	phylink_mii_c22_pcs_decode_state(state, neg_mode, bmsr, lpa);
- #else
--	phylink_mii_c22_pcs_decode_state(state, bmsr, lpa);
-+	if (neg_mode == PHYLINK_PCS_NEG_INBAND_ENABLED) {
-+		phylink_mii_c22_pcs_decode_state(state, bmsr, lpa);
-+	} else {
-+		state->link = !!(bmsr & BMSR_LSTATUS);
-+		state->an_complete = !!(bmsr & BMSR_ANEGCOMPLETE);
-+	}
- #endif
- 	return ret;
- }
---- a/src/rtl837x_serdes.h
-+++ b/src/rtl837x_serdes.h
-@@ -21,6 +21,7 @@
- int rtl837x_serdes_off(struct realtek_priv *priv, u8 sds_idx);
- int rtl837x_serdes_ana_patch(struct realtek_priv *priv, u8 sds_idx, phy_interface_t interface);
- int rtl837x_serdes_mac_patch(struct realtek_priv *priv, u8 sds_idx);
-+int rtl837x_serdes_usxgmii_std(struct realtek_priv *priv, u8 sds_idx);
- 
- int rtl837x_serdes_set_autoneg(struct realtek_priv *priv, u8 sds_idx,
- 			       phy_interface_t interface,
---- a/src/rtl837x_vlan.c
-+++ b/src/rtl837x_vlan.c
-@@ -125,8 +125,10 @@
- int rtl837x_vlan_port_set_transparent(struct realtek_priv *priv,
- 				      int igr_port, int egr_port, bool enable)
- {
--	int ret;
--	u32 tmp;
-+	u32 bit;
-+
-+	if ((unsigned int)igr_port >= 10 || (unsigned int)egr_port >= 10)
-+		return -EINVAL;
- 
- 	dev_dbg(priv->dev, "%s transparent VLAN from %d to %d\n",
- 		enable ? "Enable" : "Disable", igr_port, egr_port);
-@@ -136,22 +138,11 @@
- 	 * VLAN membership settings.
- 	 * It is the same as the RTL8365MB
- 	 */
--	ret = rtl837x_reg_bits_read(priv,
--				    RTL837X_VLAN_EGRESS_TRANSPARENT_REG(egr_port),
--				    RTL837X_VLAN_EGRESS_TRANSPARENT_MBR_MASK(egr_port),
--				    &tmp);
--	if (ret)
--		return ret;
--
--	if (enable)
--		tmp |= BIT(igr_port);
--	else
--		tmp &= ~BIT(igr_port);
--
--	return rtl837x_reg_bits_write(priv,
--				      RTL837X_VLAN_EGRESS_TRANSPARENT_REG(egr_port),
--				      RTL837X_VLAN_EGRESS_TRANSPARENT_MBR_MASK(egr_port),
--				      tmp);
-+	bit = BIT(((egr_port % 0x3) * 10) + igr_port);
-+
-+	return regmap_update_bits(priv->map,
-+				  RTL837X_VLAN_EGRESS_TRANSPARENT_REG(egr_port),
-+				  bit, enable ? bit : 0);
- }
- 
- int rtl837x_vlan_port_get_transparent_mbr(struct realtek_priv *priv,
-@@ -170,8 +161,10 @@
- 					   int igr_port, int egr_port,
- 					   bool enable)
- {
--	int ret;
--	u32 tmp;
-+	u32 bit;
-+
-+	if ((unsigned int)igr_port >= 10 || (unsigned int)egr_port >= 10)
-+		return -EINVAL;
- 
- 	dev_dbg(priv->dev, "%s VLAN Keep from %d to %d\n",
- 		enable ? "Enable" : "Disable", igr_port, egr_port);
-@@ -181,21 +174,11 @@
- 	 * instead of being stripped by the untagged setting of the VLAN
- 	 * entry, but they are still subject to the VLAN membership rules.
- 	 */
--	ret = rtl837x_reg_bits_read(priv, RTL837X_VLAN_EGRESS_KEEP_REG(egr_port),
--				    RTL837X_VLAN_EGRESS_KEEP_MBR_MASK(egr_port),
--				    &tmp);
--	if (ret)
--		return ret;
--
--	if (enable)
--		tmp |= BIT(igr_port);
--	else
--		tmp &= ~BIT(igr_port);
--
--	return rtl837x_reg_bits_write(priv,
--				      RTL837X_VLAN_EGRESS_KEEP_REG(egr_port),
--				      RTL837X_VLAN_EGRESS_KEEP_MBR_MASK(egr_port),
--				      tmp);
-+	bit = BIT(((egr_port % 0x3) * 10) + igr_port);
-+
-+	return regmap_update_bits(priv->map,
-+				  RTL837X_VLAN_EGRESS_KEEP_REG(egr_port),
-+				  bit, enable ? bit : 0);
- }
- 
- int rtl837x_vlan_port_get_egress_vlan_keep_mbr(struct realtek_priv *priv,

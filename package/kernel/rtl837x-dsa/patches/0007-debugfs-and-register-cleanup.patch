@@ -1,0 +1,1395 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH 7/8] rtl837x-dsa: debugfs and register cleanup
+
+Serialize register and table diagnostics, validate PVID targets and
+propagate SerDes read errors. Avoid high-order LUT dump allocations.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+diff --git a/src/rtl8372n.c b/src/rtl8372n.c
+--- a/src/rtl8372n.c
++++ b/src/rtl8372n.c
+@@ -16,7 +16,7 @@
+ #include "rtl837x_vlan.h"
+ #include "rtl837x_serdes.h"
+ 
+-#define RTL837X_NUM_PORTS 9
++#define RTL837X_NUM_PORTS RTL837X_MAX_PORT_COUNT
+ #define RTL837X_LUT_MAX 4160
+ 
+ #define RTL8372N_SUPPORTED_BRIDGE_FLAGS \
+@@ -95,13 +95,6 @@
+ #define   RTL837X_MAC_MAX_LEN_HI_MASK                   GENMASK(27, 14)
+ #define RTL837X_MAC_MAX_LEN_MAX                         0x3FFF
+ #define RTL837X_CPU_TAG_OVERHEAD                        8
+-
+-/* Energy Efficient Ethernet control and status */
+-#define RTL837X_EEE_CTRL_REG(_p)                        (0x125C + (((_p) << 8)))
+-#define   RTL837X_EEE_CTRL_RX_STS_MASK                  BIT(3)
+-#define   RTL837X_EEE_CTRL_TX_STS_MASK                  BIT(2)
+-#define   RTL837X_EEE_CTRL_TX_EN_MASK                   BIT(1)
+-#define   RTL837X_EEE_CTRL_RX_EN_MASK                   BIT(0)
+ 
+ /* L2 forwarding and learning control */
+ #define RTL837X_MAC_L2_GLOBAL_CTRL_REG                  0x5FD4
+@@ -784,7 +777,7 @@
+ 	return ret;
+ }
+ 
+-static int rtl8372n_set_pvid(struct realtek_priv *priv, int port, u16 vid)
++int rtl8372n_set_pvid(struct realtek_priv *priv, int port, u16 vid)
+ {
+ 	guard(mutex)(&priv->vlan_lock);
+ 	return rtl8372n_update_pvid(priv, port, vid, false);
+diff --git a/src/rtl837x.h b/src/rtl837x.h
+--- a/src/rtl837x.h
++++ b/src/rtl837x.h
+@@ -10,6 +10,16 @@
+ #include <linux/debugfs.h>
+ #include <linux/dsa/8021q.h>
+ #include <net/dsa.h>
++
++/* Per-port EEE control and status. */
++#define RTL837X_EEE_CTRL_REG(_p)                   (0x125C + (((_p) << 8)))
++#define   RTL837X_EEE_CTRL_RX_STS_MASK          BIT(3)
++#define   RTL837X_EEE_CTRL_TX_STS_MASK          BIT(2)
++#define   RTL837X_EEE_CTRL_TX_EN_MASK           BIT(1)
++#define   RTL837X_EEE_CTRL_RX_EN_MASK           BIT(0)
++
++/* Internal SerDes mode selection. */
++#define RTL837X_SDS_MODE_SEL_REG                          0x7B20
+ 
+ #define RTL837x_C2SIDXMAX       127
+ #define RTL837x_FIDMAX          15
+@@ -155,6 +165,7 @@
+ int rtl837x_sds_reg_bits_read(struct realtek_priv *priv, u8 sds_idx,
+ 			      u16 sds_page, u16 sds_reg, u16 mask, u16 *pdata);
+ 
++int rtl8372n_set_pvid(struct realtek_priv *priv, int port, u16 vid);
+ void rtl8372n_stats_stop(struct dsa_switch *ds);
+ 
+ extern const struct rtl837x_variant rtl8372n_variant;
+diff --git a/src/rtl837x_dbg.c b/src/rtl837x_dbg.c
+--- a/src/rtl837x_dbg.c
++++ b/src/rtl837x_dbg.c
+@@ -4,6 +4,10 @@
+  */
+ #include <linux/debugfs.h>
+ #include <linux/regmap.h>
++#include <linux/seq_file.h>
++#include <linux/if_vlan.h>
++#include <linux/mutex.h>
++#include <linux/vmalloc.h>
+ 
+ #include "rtl837x.h"
+ #include "rtl837x_acl.h"
+@@ -19,22 +23,10 @@
+ #define   RTL837X_EEE_LPI_DLY_CYCLE_TX_LPI_DLY_CYCLE_MASK             GENMASK(7, 4)
+ #define   RTL837X_EEE_LPI_DLY_CYCLE_RX_LPI_DLY_CYCLE_MASK             GENMASK(3, 0)
+ 
+-/* Per-port EEE control and status. Also defined in rtl8372n.c */
+-#define RTL837X_EEE_CTRL_REG(_p)                   (0x125C + (((_p) << 8)))
+-#define   RTL837X_EEE_CTRL_RX_STS_MASK          BIT(3)
+-#define   RTL837X_EEE_CTRL_TX_STS_MASK          BIT(2)
+-#define   RTL837X_EEE_CTRL_TX_EN_MASK           BIT(1)
+-#define   RTL837X_EEE_CTRL_RX_EN_MASK           BIT(0)
+-
+-/* Internal SerDes mode selection. Also defined in rtl8372n.c */
+-#define RTL837X_SDS_MODE_SEL_REG                          0x7B20
++/* Serialize the legacy per-file static result buffers across devices and opens. */
++static DEFINE_MUTEX(rtl837x_debugfs_buf_lock);
+ 
+ #define TO_FOPS(name) _##name##_rw_fops
+-
+-static int simple_debugfs_open(struct inode *inode, struct file *file)
+-{
+-	return single_open(file, NULL, inode->i_private);
+-}
+ 
+ #define MAKE_WRITE_FUNCNAME(_name) _##_name##_rw_write
+ #define MK_BUFNAME(_name) _buf_rd_##_name
+@@ -46,29 +38,35 @@
+ 	static ssize_t _##name##_rw_read(struct file *filep, char __user *ubuf, \
+ 					 size_t count, loff_t *offp) \
+ 	{ \
+-		return simple_read_from_buffer(ubuf, count, offp, \
++		ssize_t ret; \
++		mutex_lock(&rtl837x_debugfs_buf_lock); \
++		ret = simple_read_from_buffer(ubuf, count, offp, \
+ 					       _buf_rd_##name, \
+ 					       strlen(_buf_rd_##name)); \
++		mutex_unlock(&rtl837x_debugfs_buf_lock); \
++		return ret; \
+ 	} \
+ 	ssize_t _##name##_rw_write(struct file *filep, \
+ 				   const char __user *ubuf, \
+ 				   size_t count, loff_t *offp); \
+ 	static const struct file_operations _##name##_rw_fops = { \
+ 		.owner = THIS_MODULE, \
+-		.open = simple_debugfs_open, \
++		.open = simple_open, \
+ 		.write = _##name##_rw_write, \
+ 		.read = _##name##_rw_read \
+ 	}
+ 
++#define BUF_PRINTF(bname, fmt, ...) do { \
++	mutex_lock(&rtl837x_debugfs_buf_lock); \
++	snprintf(_buf_rd_##bname, _buf_size_##bname, fmt, ##__VA_ARGS__); \
++	mutex_unlock(&rtl837x_debugfs_buf_lock); \
++} while (0)
++
++/* The caller owns either the l2uc lock or a private dump buffer. */
+ #define BUF_APPEND(bname, fmt, ...) do { \
+-	size_t _len = strlen(_buf_rd_##bname); \
+-	if (_len + 1 < _buf_size_##bname) \
+-		snprintf(_buf_rd_##bname + _len, _buf_size_##bname - _len, \
++	len += scnprintf(_buf_rd_##bname + len, _buf_size_##bname - len, \
+ 			 fmt, ##__VA_ARGS__); \
+ } while (0)
+-
+-#define BUF_PRINTF(bname, fmt, ...) \
+-	snprintf(_buf_rd_##bname, _buf_size_##bname, fmt, ##__VA_ARGS__)
+ 
+ REGRWFUNC(vlan, 128);
+ REGRWFUNC(pvid, 64);
+@@ -86,117 +84,96 @@
+ ssize_t MAKE_WRITE_FUNCNAME(vlan)(struct file *filep, const char __user *ubuf,
+ 				  size_t count, loff_t *offp)
+ {
+-	u32 vlan_id, member, untag, fid;
+-	struct realtek_priv *priv;
+-	struct seq_file *sfile;
+-	char *buf;
+-
+-	sfile = filep->private_data;
+-	priv = sfile->private;
+-
++	struct realtek_priv *priv = filep->private_data;
++	struct rtl837x_vlan_4k vlan = {};
++	u32 vid, member, untag, fid;
++	int ret = -EINVAL;
++	char *buf;
++
++	if (!count || count > 256)
++		return -EINVAL;
+ 	buf = memdup_user_nul(ubuf, count);
+ 	if (IS_ERR(buf))
+ 		return PTR_ERR(buf);
+ 
+-	if (buf[0] == 'r') {
+-		struct rtl837x_vlan_4k vlan4k;
+-
+-		if (sscanf(buf, "r %d", &vlan_id) != 1) {
+-			kfree(buf);
+-			return -EFAULT;
+-		}
+-
+-		memset(&vlan4k, 0, sizeof(vlan4k));
+-		priv->ops->get_vlan_4k(priv, vlan_id, &vlan4k);
+-		BUF_PRINTF(vlan, "vid: %d, mbr: 0x%04X, utag: 0x%04X, fid: %d\n",
+-			   vlan4k.vid, vlan4k.member, vlan4k.untag, vlan4k.fid);
+-	} else if (buf[0] == 'd') {
+-		struct rtl837x_vlan_4k vlan4k;
+-
+-		if (sscanf(buf, "d %d", &vlan_id) != 1) {
+-			kfree(buf);
+-			return -EFAULT;
+-		}
+-
+-		memset(&vlan4k, 0, sizeof(vlan4k));
+-		priv->ops->get_vlan_4k(priv, vlan_id, &vlan4k);
+-		BUF_PRINTF(vlan, "vid: %d, mbr: 0x%04X, utag: 0x%04X, fid: %d\n",
+-			   vlan4k.vid, vlan4k.member, vlan4k.untag, vlan4k.fid);
+-		vlan4k.member = 0;
+-		vlan4k.untag = 0;
+-		priv->ops->set_vlan_4k(priv, &vlan4k);
++	guard(mutex)(&priv->vlan_lock);
++
++	if (buf[0] == 'r' || buf[0] == 'd') {
++		if (sscanf(buf + 1, "%u", &vid) != 1 || vid >= VLAN_N_VID)
++			goto out;
++		ret = priv->ops->get_vlan_4k(priv, vid, &vlan);
++		if (ret)
++			goto out;
+ 	} else if (buf[0] == 'w') {
+-		struct rtl837x_vlan_4k vlan4k;
+-
+-		if (sscanf(buf, "w %d %x %x %d", &vlan_id, &member, &untag, &fid) != 4) {
+-			kfree(buf);
+-			return -EFAULT;
+-		}
+-
+-		memset(&vlan4k, 0, sizeof(vlan4k));
+-		vlan4k.vid = vlan_id;
+-		vlan4k.member = member;
+-		vlan4k.untag = untag;
+-		vlan4k.fid = fid;
+-		priv->ops->set_vlan_4k(priv, &vlan4k);
+-		BUF_PRINTF(vlan, "vid: %d, mbr: 0x%04X, utag: 0x%04X, fid: %d\n",
+-			   vlan4k.vid, vlan4k.member, vlan4k.untag, vlan4k.fid);
++		if (sscanf(buf + 1, "%u %x %x %u", &vid, &member, &untag, &fid) != 4 ||
++		    vid >= VLAN_N_VID || fid > RTL837x_FIDMAX ||
++		    (member | untag) & ~GENMASK(priv->num_ports - 1, 0))
++			goto out;
++		vlan.vid = vid;
++		vlan.member = member;
++		vlan.untag = untag;
++		vlan.fid = fid;
++		ret = priv->ops->set_vlan_4k(priv, &vlan);
++		if (ret)
++			goto out;
+ 	} else {
+-		BUF_PRINTF(vlan,
+-			   "echo \"r/d <Dvlan_id> | w <Dvlan_id> <Xmbr> <Xutag> <Dfid>\" > vlan_dump\n");
+-	}
+-	kfree(buf);
+-	return count;
++		BUF_PRINTF(vlan, "echo \"r/d <Dvid> | w <Dvid> <Xmbr> <Xutag> <Dfid>\" > vlan\n");
++		ret = 0;
++		goto out;
++	}
++
++	BUF_PRINTF(vlan, "vid: %u, mbr: 0x%04X, utag: 0x%04X, fid: %u\n",
++		   vlan.vid, vlan.member, vlan.untag, vlan.fid);
++	if (buf[0] == 'd') {
++		vlan.member = 0;
++		vlan.untag = 0;
++		ret = priv->ops->set_vlan_4k(priv, &vlan);
++	}
++out:
++	kfree(buf);
++	return ret ? ret : count;
+ }
+ 
+ ssize_t MAKE_WRITE_FUNCNAME(pvid)(struct file *filep, const char __user *ubuf,
+ 				  size_t count, loff_t *offp)
+ {
+-	struct realtek_priv *priv;
+-	struct seq_file *sfile;
+-	u32 port, pvid;
+-	char *buf;
+-	int ret;
+-
+-	sfile = filep->private_data;
+-	priv = sfile->private;
+-
++	struct realtek_priv *priv = filep->private_data;
++	unsigned int port, vid;
++	u16 readback;
++	char *buf;
++	int ret = -EINVAL;
++
++	if (!count || count > 256)
++		return -EINVAL;
+ 	buf = memdup_user_nul(ubuf, count);
+ 	if (IS_ERR(buf))
+ 		return PTR_ERR(buf);
+ 
+ 	if (buf[0] == 'w') {
+-		if (sscanf(buf, "w %d %d", &port, &pvid) != 2) {
+-			kfree(buf);
+-			return -EFAULT;
+-		}
+-		if (port > 8) {
+-			kfree(buf);
+-			return -EFAULT;
+-		}
+-		rtl837x_vlan_port_set_pvid(priv, port, (u16)pvid);
+-		goto readback;
++		if (sscanf(buf, "w %u %u", &port, &vid) != 2 ||
++		    port >= priv->num_ports || dsa_is_unused_port(priv->ds, port) ||
++		    vid >= VLAN_N_VID)
++			goto out;
++		/* Keep the DSA PVID cache, frame filter and KEEP bits in sync. */
++		ret = rtl8372n_set_pvid(priv, port, vid);
++		if (ret)
++			goto out;
+ 	} else if (buf[0] == 'r') {
+-		if (sscanf(buf, "r %d", &port) != 1) {
+-			kfree(buf);
+-			return -EFAULT;
+-		}
+-		if (port > 8) {
+-			kfree(buf);
+-			return -EFAULT;
+-		}
+-readback:
+-		ret = rtl837x_vlan_port_get_pvid(priv, port, (u16 *)&pvid);
+-		if (ret) {
+-			kfree(buf);
+-			return -EIO;
+-		}
+-		BUF_PRINTF(pvid, "port: %d, pvid: %d\n", port, pvid);
++		if (sscanf(buf, "r %u", &port) != 1 || port >= priv->num_ports)
++			goto out;
+ 	} else {
+ 		BUF_PRINTF(pvid, "echo \"w/r <Dport> [<Dpvid>]\" > pvid\n");
+-	}
+-	kfree(buf);
+-	return count;
++		ret = 0;
++		goto out;
++	}
++	mutex_lock(&priv->vlan_lock);
++	ret = rtl837x_vlan_port_get_pvid(priv, port, &readback);
++	mutex_unlock(&priv->vlan_lock);
++	if (!ret)
++		BUF_PRINTF(pvid, "port: %u, pvid: %u\n", port, readback);
++out:
++	kfree(buf);
++	return ret ? ret : count;
+ }
+ 
+ ssize_t MAKE_WRITE_FUNCNAME(sdsreg)(struct file *filep, const char __user *ubuf,
+@@ -204,17 +181,21 @@
+ {
+ 	u32 sds_id, page, reg, val;
+ 	struct realtek_priv *priv;
+-	struct seq_file *sfile;
+-	u16 tmp16;
+-	char *buf;
+-
+-	sfile = filep->private_data;
+-	priv = sfile->private;
++	u16 tmp16 = 0;
++	char *buf;
++	int ret;
++
++	if (!count || count > 256)
++		return -EINVAL;
++
++	priv = filep->private_data;
+ 
+ 	buf = memdup_user_nul(ubuf, count);
+ 	if (IS_ERR(buf))
+ 		return PTR_ERR(buf);
+ 
++	guard(mutex)(&priv->sds_lock);
++
+ 	if (buf[0] == 'w') {
+ 		if (sscanf(buf, "w %d %x %x %x", &sds_id, &page, &reg, &val) != 4) {
+ 			kfree(buf);
+@@ -222,9 +203,13 @@
+ 		}
+ 		if (sds_id > 1) {
+ 			kfree(buf);
+-			return -EFAULT;
+-		}
+-		rtl837x_sds_reg_write(priv, sds_id, page, reg, val);
++			return -EINVAL;
++		}
++		ret = rtl837x_sds_reg_write(priv, sds_id, page, reg, val);
++		if (ret) {
++			kfree(buf);
++			return -EIO;
++		}
+ 		goto read_back;
+ 	} else if (buf[0] == 'r') {
+ 		if (sscanf(buf, "r %d %x %x", &sds_id, &page, &reg) != 3) {
+@@ -233,10 +218,14 @@
+ 		}
+ 		if (sds_id > 1) {
+ 			kfree(buf);
+-			return -EFAULT;
++			return -EINVAL;
+ 		}
+ read_back:
+-		rtl837x_sds_reg_read(priv, sds_id, page, reg, &tmp16);
++		ret = rtl837x_sds_reg_read(priv, sds_id, page, reg, &tmp16);
++		if (ret) {
++			kfree(buf);
++			return -EIO;
++		}
+ 		BUF_PRINTF(sdsreg,
+ 			   "sds_id: %d, page: 0x%08x, reg: 0x%08x, val: 0x%08x\n",
+ 			   sds_id, page, reg, tmp16);
+@@ -252,12 +241,13 @@
+ {
+ 	u32 port, devad, reg, val;
+ 	struct realtek_priv *priv;
+-	struct seq_file *sfile;
+-	u16 tmp16;
+-	char *buf;
+-
+-	sfile = filep->private_data;
+-	priv = sfile->private;
++	u16 tmp16 = 0;
++	char *buf;
++
++	if (!count || count > 256)
++		return -EINVAL;
++
++	priv = filep->private_data;
+ 
+ 	buf = memdup_user_nul(ubuf, count);
+ 	if (IS_ERR(buf))
+@@ -268,19 +258,22 @@
+ 			kfree(buf);
+ 			return -EFAULT;
+ 		}
+-		if (port >= 9) {
+-			kfree(buf);
+-			return -EFAULT;
+-		}
+-		priv->ops->phy_write_c45(priv, port, devad, reg, val);
++		if (port >= priv->num_ports) {
++			kfree(buf);
++			return -EINVAL;
++		}
++		if (priv->ops->phy_write_c45(priv, port, devad, reg, val)) {
++			kfree(buf);
++			return -EIO;
++		}
+ 	} else if (buf[0] == 'r') {
+ 		if (sscanf(buf, "r %d %x %x", &port, &devad, &reg) != 3) {
+ 			kfree(buf);
+ 			return -EFAULT;
+ 		}
+-		if (port >= 9) {
+-			kfree(buf);
+-			return -EFAULT;
++		if (port >= priv->num_ports) {
++			kfree(buf);
++			return -EINVAL;
+ 		}
+ 		if (priv->ops->phy_read_c45(priv, port, devad, reg, &tmp16)) {
+ 			kfree(buf);
+@@ -301,13 +294,14 @@
+ 					size_t count, loff_t *offp)
+ {
+ 	struct realtek_priv *priv;
+-	struct seq_file *sfile;
+ 	u32 port, reg, val;
+-	u16 tmp16;
+-	char *buf;
+-
+-	sfile = filep->private_data;
+-	priv = sfile->private;
++	u16 tmp16 = 0;
++	char *buf;
++
++	if (!count || count > 256)
++		return -EINVAL;
++
++	priv = filep->private_data;
+ 
+ 	buf = memdup_user_nul(ubuf, count);
+ 	if (IS_ERR(buf))
+@@ -318,19 +312,22 @@
+ 			kfree(buf);
+ 			return -EFAULT;
+ 		}
+-		if (port >= 9) {
+-			kfree(buf);
+-			return -EFAULT;
+-		}
+-		rtl837x_phy_write_c22(priv, port, reg, val);
++		if (port >= priv->num_ports) {
++			kfree(buf);
++			return -EINVAL;
++		}
++		if (rtl837x_phy_write_c22(priv, port, reg, val)) {
++			kfree(buf);
++			return -EIO;
++		}
+ 	} else if (buf[0] == 'r') {
+ 		if (sscanf(buf, "r %d %x", &port, &reg) != 2) {
+ 			kfree(buf);
+ 			return -EFAULT;
+ 		}
+-		if (port >= 9) {
+-			kfree(buf);
+-			return -EFAULT;
++		if (port >= priv->num_ports) {
++			kfree(buf);
++			return -EINVAL;
+ 		}
+ 		if (rtl837x_phy_read_c22(priv, port, reg, &tmp16)) {
+ 			kfree(buf);
+@@ -348,13 +345,14 @@
+ 					size_t count, loff_t *offp)
+ {
+ 	struct realtek_priv *priv;
+-	struct seq_file *sfile;
+ 	u32 port, reg, val;
+-	u16 tmp16;
+-	char *buf;
+-
+-	sfile = filep->private_data;
+-	priv = sfile->private;
++	u16 tmp16 = 0;
++	char *buf;
++
++	if (!count || count > 256)
++		return -EINVAL;
++
++	priv = filep->private_data;
+ 
+ 	buf = memdup_user_nul(ubuf, count);
+ 	if (IS_ERR(buf))
+@@ -365,21 +363,24 @@
+ 			kfree(buf);
+ 			return -EFAULT;
+ 		}
+-		if (port >= 9) {
+-			kfree(buf);
+-			return -EFAULT;
+-		}
+-		rtl837x_phy_write_c22(priv, port, reg, val);
++		if (port >= priv->num_ports) {
++			kfree(buf);
++			return -EINVAL;
++		}
++		if (rtl837x_phy_write_ocp(priv, port, reg, val)) {
++			kfree(buf);
++			return -EIO;
++		}
+ 	} else if (buf[0] == 'r') {
+ 		if (sscanf(buf, "r %d %x", &port, &reg) != 2) {
+ 			kfree(buf);
+ 			return -EFAULT;
+ 		}
+-		if (port >= 9) {
+-			kfree(buf);
+-			return -EFAULT;
+-		}
+-		if (rtl837x_phy_read_c22(priv, port, reg, &tmp16)) {
++		if (port >= priv->num_ports) {
++			kfree(buf);
++			return -EINVAL;
++		}
++		if (rtl837x_phy_read_ocp(priv, port, reg, &tmp16)) {
+ 			kfree(buf);
+ 			return -EIO;
+ 		}
+@@ -395,15 +396,17 @@
+ 				 size_t count, loff_t *offp)
+ {
+ 	struct realtek_priv *priv;
+-	struct seq_file *sfile;
+-	u32 reg, val;
+-	char *buf;
++	u32 reg, val = 0;
++	char *buf;
++	int ret;
+ 
+ 	if (*offp)
+ 		return 0;
+ 
+-	sfile = filep->private_data;
+-	priv = sfile->private;
++	if (!count || count > 256)
++		return -EINVAL;
++
++	priv = filep->private_data;
+ 
+ 	buf = memdup_user_nul(ubuf, count);
+ 	if (IS_ERR(buf))
+@@ -414,7 +417,11 @@
+ 			kfree(buf);
+ 			return -EFAULT;
+ 		}
+-		rtl837x_reg_write(priv, reg, val);
++		ret = rtl837x_reg_write(priv, reg, val);
++		if (ret) {
++			kfree(buf);
++			return -EIO;
++		}
+ 		goto reg_readback;
+ 	} else if (buf[0] == 'r') {
+ 		if (sscanf(buf, "r %x", &reg) != 1) {
+@@ -422,7 +429,11 @@
+ 			return -EFAULT;
+ 		}
+ reg_readback:
+-		rtl837x_reg_read(priv, reg, &val);
++		ret = rtl837x_reg_read(priv, reg, &val);
++		if (ret) {
++			kfree(buf);
++			return -EIO;
++		}
+ 		BUF_PRINTF(reg, "reg: 0x%08x, val: 0x%08x\n", reg, val);
+ 	} else {
+ 		BUF_PRINTF(reg, "echo \"w/r <Xreg> [<Xval>]\" > reg\n");
+@@ -436,25 +447,33 @@
+ {
+ 	struct rtl837x_lut_entry entry = {0};
+ 	struct realtek_priv *priv;
+-	struct seq_file *sfile;
+ 	u32 index;
+ 	char *buf;
+-	int ret;
+-
+-	sfile = filep->private_data;
+-	priv = sfile->private;
++	size_t len = 0;
++	int ret = 0;
++
++	if (!count || count > 256)
++		return -EINVAL;
++
++	priv = filep->private_data;
+ 
+ 	buf = memdup_user_nul(ubuf, count);
+ 	if (IS_ERR(buf))
+ 		return PTR_ERR(buf);
+ 
+-	/* reset the static output buffer before generating new result */
++	/* Publish the complete multi-line result under one buffer lock. */
++	mutex_lock(&priv->lut_lock);
++	mutex_lock(&rtl837x_debugfs_buf_lock);
+ 	MK_BUFNAME(l2uc)[0] = '\0';
+ 
+ 	if (buf[0] == 'r') {
+ 		if (sscanf(buf, "r %d", &index) != 1) {
+-			kfree(buf);
+-			return -EFAULT;
++			ret = -EFAULT;
++			goto out;
++		}
++		if (index >= 4160) {
++			ret = -EINVAL;
++			goto out;
+ 		}
+ 		entry.addr = index;
+ 		ret = rtl837x_lut_query(priv, RTL837X_LUT_METHOD_ADDRESS, &entry);
+@@ -510,8 +529,12 @@
+ 		}
+ 	} else if (buf[0] == 'd') {
+ 		if (sscanf(buf, "d %d", &index) != 1) {
+-			kfree(buf);
+-			return -EFAULT;
++			ret = -EFAULT;
++			goto out;
++		}
++		if (index >= 4160) {
++			ret = -EINVAL;
++			goto out;
+ 		}
+ 		ret = rtl837x_lut_del(priv, (u16)index);
+ 		BUF_APPEND(l2uc, "addr:%d deleted %d\n", index, ret);
+@@ -519,124 +542,117 @@
+ 		BUF_APPEND(l2uc, "echo \"r/d <Dindex>\" > l2uc\n");
+ 	}
+ out:
+-	kfree(buf);
+-	return count;
+-}
+-
+-ssize_t MAKE_WRITE_FUNCNAME(vlan_trans)(struct file *filep, const char __user *ubuf,
+-					size_t count, loff_t *offp)
+-{
+-	struct realtek_priv *priv;
+-	struct seq_file *sfile;
+-	int port, igr_port;
+-	bool is_en = false;
+-	char *buf;
+-	u32 mbr;
+-
+-	sfile = filep->private_data;
+-	priv = sfile->private;
+-
++	mutex_unlock(&rtl837x_debugfs_buf_lock);
++	mutex_unlock(&priv->lut_lock);
++	kfree(buf);
++	return ret < 0 ? ret : count;
++}
++
++static ssize_t rtl837x_matrix_write(struct realtek_priv *priv, const char __user *ubuf,
++				     size_t count, bool keep)
++{
++	unsigned int port, ingress;
++	char *buf;
++	u32 members;
++	int ret = -EINVAL;
++
++	if (!count || count > 256)
++		return -EINVAL;
+ 	buf = memdup_user_nul(ubuf, count);
+ 	if (IS_ERR(buf))
+ 		return PTR_ERR(buf);
+ 
++	mutex_lock(&priv->vlan_lock);
+ 	if (buf[0] == 'r') {
+-		if (sscanf(buf, "r %d", &port) != 1) {
+-			kfree(buf);
+-			return -EFAULT;
+-		}
+-read_back:
+-		rtl837x_vlan_port_get_transparent_mbr(priv, port, &mbr);
+-		BUF_PRINTF(vlan_trans, "port: %d, igr_mbr: 0x%04X\n",
+-			   port, mbr);
++		if (sscanf(buf, "r %u", &port) != 1 || port >= priv->num_ports)
++			goto out;
+ 	} else if (buf[0] == 's' || buf[0] == 'd') {
+-		if (sscanf(buf + 1, " %d %d", &port, &igr_port) != 2) {
+-			kfree(buf);
+-			return -EFAULT;
+-		}
+-		if (buf[0] == 's')
+-			is_en = true;
+-		rtl837x_vlan_port_set_transparent(priv, igr_port, port, is_en);
+-		goto read_back;
++		if (sscanf(buf + 1, "%u %u", &port, &ingress) != 2 ||
++		    port >= priv->num_ports || ingress >= priv->num_ports)
++			goto out;
++		if (keep)
++			ret = rtl837x_vlan_port_set_egress_vlan_keep(priv, ingress, port,
++								    buf[0] == 's');
++		else
++			ret = rtl837x_vlan_port_set_transparent(priv, ingress, port,
++							       buf[0] == 's');
++		if (ret)
++			goto out;
+ 	} else {
+-		BUF_PRINTF(vlan_trans, "echo \"r/s/d <Degr_port> [<Digr_port>]\" > vlan_trans\n");
+-	}
+-	kfree(buf);
+-	return count;
++		if (keep)
++			BUF_PRINTF(vlan_keep, "echo \"r/s/d <Dport> [<Digr_port>]\" > vlan_keep\n");
++		else
++			BUF_PRINTF(vlan_trans, "echo \"r/s/d <Degr_port> [<Digr_port>]\" > vlan_trans\n");
++		ret = 0;
++		goto out;
++	}
++
++	if (keep)
++		ret = rtl837x_vlan_port_get_egress_vlan_keep_mbr(priv, port, &members);
++	else
++		ret = rtl837x_vlan_port_get_transparent_mbr(priv, port, &members);
++	if (!ret) {
++		if (keep)
++			BUF_PRINTF(vlan_keep, "port: %u, igr_mbr: 0x%04X\n", port, members);
++		else
++			BUF_PRINTF(vlan_trans, "port: %u, igr_mbr: 0x%04X\n", port, members);
++	}
++out:
++	mutex_unlock(&priv->vlan_lock);
++	kfree(buf);
++	return ret ? ret : count;
++}
++
++ssize_t MAKE_WRITE_FUNCNAME(vlan_trans)(struct file *filep, const char __user *ubuf,
++					size_t count, loff_t *offp)
++{
++	return rtl837x_matrix_write(filep->private_data, ubuf, count, false);
+ }
+ 
+ ssize_t MAKE_WRITE_FUNCNAME(vlan_keep)(struct file *filep, const char __user *ubuf,
+ 				       size_t count, loff_t *offp)
+ {
++	return rtl837x_matrix_write(filep->private_data, ubuf, count, true);
++}
++
++ssize_t MAKE_WRITE_FUNCNAME(vlan_tag_rewrite)(struct file *filep, const char __user *ubuf,
++					      size_t count, loff_t *offp)
++{
+ 	struct realtek_priv *priv;
+-	struct seq_file *sfile;
+-	int port, igr_port;
+-	bool is_en = false;
+-	char *buf;
+-	u32 mbr;
+-
+-	sfile = filep->private_data;
+-	priv = sfile->private;
++	char *buf;
++	int port;
++	u32 tmp;
++	int ret;
++
++	if (!count || count > 256)
++		return -EINVAL;
++
++	priv = filep->private_data;
+ 
+ 	buf = memdup_user_nul(ubuf, count);
+ 	if (IS_ERR(buf))
+ 		return PTR_ERR(buf);
+ 
++	guard(mutex)(&priv->vlan_lock);
++
+ 	if (buf[0] == 'r') {
++		enum rtl837x_vlan_egress_mode mode = RTL837X_VLAN_EGRESS_MODE_ORIGINAL;
++		const char *stmp = "Unknown";
++
+ 		if (sscanf(buf, "r %d", &port) != 1) {
+ 			kfree(buf);
+ 			return -EFAULT;
+ 		}
+-
+-read_back:
+-		rtl837x_vlan_port_get_egress_vlan_keep_mbr(priv, port, &mbr);
+-		BUF_PRINTF(vlan_keep, "port: %d, igr_mbr: 0x%04X\n",
+-			   port, mbr);
+-	} else if (buf[0] == 's' || buf[0] == 'd') {
+-		if (sscanf(buf + 1, " %d %d", &port, &igr_port) != 2) {
+-			kfree(buf);
+-			return -EFAULT;
+-		}
+-
+-		if (buf[0] == 's')
+-			is_en = true;
+-
+-		rtl837x_vlan_port_set_egress_vlan_keep(priv, igr_port, port, is_en);
+-		goto read_back;
+-	} else {
+-		BUF_PRINTF(vlan_keep, "echo \"r/s/d <Dport> [<Digr_port>]\" > vlan_keep\n");
+-	}
+-	kfree(buf);
+-	return count;
+-}
+-
+-ssize_t MAKE_WRITE_FUNCNAME(vlan_tag_rewrite)(struct file *filep, const char __user *ubuf,
+-					      size_t count, loff_t *offp)
+-{
+-	struct realtek_priv *priv;
+-	struct seq_file *sfile;
+-	char *buf;
+-	int port;
+-	u32 tmp;
+-
+-	sfile = filep->private_data;
+-	priv = sfile->private;
+-
+-	buf = memdup_user_nul(ubuf, count);
+-	if (IS_ERR(buf))
+-		return PTR_ERR(buf);
+-
+-	if (buf[0] == 'r') {
+-		const char *stmp = "Unknown";
+-
+-		if (sscanf(buf, "r %d", &port) != 1) {
+-			kfree(buf);
+-			return -EFAULT;
+-		}
+-
+-		enum rtl837x_vlan_egress_mode mode;
+-
+-		rtl837x_vlan_port_get_vlan_egress_mode(priv, port, &mode);
++		if ((unsigned int)port >= priv->num_ports) {
++			kfree(buf);
++			return -EINVAL;
++		}
++
++		ret = rtl837x_vlan_port_get_vlan_egress_mode(priv, port, &mode);
++		if (ret) {
++			kfree(buf);
++			return -EIO;
++		}
+ 
+ 		switch (mode) {
+ 		case RTL837X_VLAN_EGRESS_MODE_ORIGINAL:
+@@ -661,9 +677,17 @@
+ 			kfree(buf);
+ 			return -EFAULT;
+ 		}
+-
+-		rtl837x_vlan_port_set_vlan_egress_mode(priv, port,
+-						       (enum rtl837x_vlan_egress_mode)tmp);
++		if ((unsigned int)port >= priv->num_ports || tmp > RTL837X_VLAN_EGRESS_MODE_REAL_KEEP) {
++			kfree(buf);
++			return -EINVAL;
++		}
++
++		ret = rtl837x_vlan_port_set_vlan_egress_mode(priv, port,
++							     (enum rtl837x_vlan_egress_mode)tmp);
++		if (ret) {
++			kfree(buf);
++			return -EIO;
++		}
+ 	} else {
+ 		BUF_PRINTF(vlan_tag_rewrite, "echo \"r/w <Dport> [<Xval>]\" > vlan_tag_rewrite\n");
+ 	}
+@@ -675,26 +699,38 @@
+ 						 size_t count, loff_t *offp)
+ {
+ 	struct realtek_priv *priv;
+-	struct seq_file *sfile;
+-	bool igr_flt_en;
++	bool igr_flt_en = false;
+ 	char *buf;
+ 	int port;
+ 	int tmp;
+-
+-	sfile = filep->private_data;
+-	priv = sfile->private;
++	int ret;
++
++	if (!count || count > 256)
++		return -EINVAL;
++
++	priv = filep->private_data;
+ 
+ 	buf = memdup_user_nul(ubuf, count);
+ 	if (IS_ERR(buf))
+ 		return PTR_ERR(buf);
+ 
++	guard(mutex)(&priv->vlan_lock);
++
+ 	if (buf[0] == 'r') {
+ 		if (sscanf(buf, "r %d", &port) != 1) {
+ 			kfree(buf);
+ 			return -EFAULT;
+ 		}
++		if ((unsigned int)port >= priv->num_ports) {
++			kfree(buf);
++			return -EINVAL;
++		}
+ readback:
+-		rtl837x_vlan_port_get_ingress_filtering(priv, port, &igr_flt_en);
++		ret = rtl837x_vlan_port_get_ingress_filtering(priv, port, &igr_flt_en);
++		if (ret) {
++			kfree(buf);
++			return -EIO;
++		}
+ 		BUF_PRINTF(vlan_ingress_filter, "port: %d, ingress_filter: %s\n",
+ 			   port, igr_flt_en ? "Enable" : "Disable");
+ 	} else if (buf[0] == 'w') {
+@@ -702,7 +738,15 @@
+ 			kfree(buf);
+ 			return -EFAULT;
+ 		}
+-		rtl837x_vlan_port_set_ingress_filtering(priv, port, !!tmp);
++		if ((unsigned int)port >= priv->num_ports) {
++			kfree(buf);
++			return -EINVAL;
++		}
++		ret = rtl837x_vlan_port_set_ingress_filtering(priv, port, !!tmp);
++		if (ret) {
++			kfree(buf);
++			return -EIO;
++		}
+ 		goto readback;
+ 	} else {
+ 		BUF_PRINTF(vlan_ingress_filter,
+@@ -716,106 +760,70 @@
+ 				   size_t count, loff_t *offp)
+ {
+ 	struct realtek_priv *priv;
+-	struct seq_file *sfile;
+ 	int ret, len = 0;
+ 	char *buf;
++	static const struct { u8 page, reg; } regs[] = {
++		{ 0x21, 0x10 }, { 0x21, 0x13 }, { 0x21, 0x18 }, { 0x21, 0x1b },
++		{ 0x21, 0x1d }, { 0x36, 0x1c }, { 0x36, 0x14 }, { 0x36, 0x10 },
++		{ 0x2e, 0x04 }, { 0x2e, 0x06 }, { 0x2e, 0x07 }, { 0x2e, 0x09 },
++		{ 0x2e, 0x0b }, { 0x2e, 0x0c }, { 0x2e, 0x0d }, { 0x2e, 0x15 },
++		{ 0x2e, 0x16 }, { 0x2e, 0x1d }, { 0x05, 0x00 }
++	};
+ 	u16 tmp16;
+ 	u32 tmp32;
+ 
+-	sfile = filep->private_data;
+-	priv = sfile->private;
+-
+-#define SDS_DUMP_BUF_SIZE 2048
+-	buf = kmalloc(SDS_DUMP_BUF_SIZE, GFP_KERNEL);
+-	if (!buf)
+-		return -ENOMEM;
+-
+-#define SDS_DUMP_APPEND(fmt, ...) do { \
+-		if (len < SDS_DUMP_BUF_SIZE) { \
+-			int _n = snprintf(buf + len, SDS_DUMP_BUF_SIZE - len, \
+-					  fmt, ##__VA_ARGS__); \
+-			if (_n > 0) \
+-				len += _n; \
+-			if (len >= SDS_DUMP_BUF_SIZE) \
+-				len = SDS_DUMP_BUF_SIZE - 1; \
+-		} \
+-	} while (0)
+-
+-	rtl837x_reg_read(priv, RTL837X_SDS_MODE_SEL_REG, &tmp32);
+-	SDS_DUMP_APPEND("reg 0x7b20: %#08x\n", tmp32);
+-	rtl837x_sds_reg_read(priv, 0, 0x21, 0x10, &tmp16);
+-	SDS_DUMP_APPEND("sds page 0x21  reg 0x10; data = 0x%04x\n", tmp16);
+-	rtl837x_sds_reg_read(priv, 0, 0x21, 0x13, &tmp16);
+-	SDS_DUMP_APPEND("sds page 0x21  reg 0x13; data = 0x%04x\n", tmp16);
+-	rtl837x_sds_reg_read(priv, 0, 0x21, 0x18, &tmp16);
+-	SDS_DUMP_APPEND("sds page 0x21  reg 0x18; data = 0x%04x\n", tmp16);
+-	rtl837x_sds_reg_read(priv, 0, 0x21, 0x1B, &tmp16);
+-	SDS_DUMP_APPEND("sds page 0x21  reg 0x1b; data = 0x%04x\n", tmp16);
+-	rtl837x_sds_reg_read(priv, 0, 0x21, 0x1D, &tmp16);
+-	SDS_DUMP_APPEND("sds page 0x21  reg 0x1d; data = 0x%04x\n", tmp16);
+-	rtl837x_sds_reg_read(priv, 0, 0x36, 0x1C, &tmp16);
+-	SDS_DUMP_APPEND("sds page 0x36  reg 0x1c; data = 0x%04x\n", tmp16);
+-	rtl837x_sds_reg_read(priv, 0, 0x36, 0x14, &tmp16);
+-	SDS_DUMP_APPEND("sds page 0x36  reg 0x14; data = 0x%04x\n", tmp16);
+-	rtl837x_sds_reg_read(priv, 0, 0x36, 0x10, &tmp16);
+-	SDS_DUMP_APPEND("sds page 0x36  reg 0x10; data = 0x%04x\n", tmp16);
+-	rtl837x_sds_reg_read(priv, 0, 0x2E, 4, &tmp16);
+-	SDS_DUMP_APPEND("sds page 0x2e  reg 0x04; data = 0x%04x\n", tmp16);
+-	rtl837x_sds_reg_read(priv, 0, 0x2E, 6, &tmp16);
+-	SDS_DUMP_APPEND("sds page 0x2e  reg 0x06; data = 0x%04x\n", tmp16);
+-	rtl837x_sds_reg_read(priv, 0, 0x2E, 7, &tmp16);
+-	SDS_DUMP_APPEND("sds page 0x2e  reg 0x07; data = 0x%04x\n", tmp16);
+-	rtl837x_sds_reg_read(priv, 0, 0x2E, 9, &tmp16);
+-	SDS_DUMP_APPEND("sds page 0x2e  reg 0x09; data = 0x%04x\n", tmp16);
+-	rtl837x_sds_reg_read(priv, 0, 0x2E, 0xB, &tmp16);
+-	SDS_DUMP_APPEND("sds page 0x2e  reg 0x0b; data = 0x%04x\n", tmp16);
+-	rtl837x_sds_reg_read(priv, 0, 0x2E, 0xC, &tmp16);
+-	SDS_DUMP_APPEND("sds page 0x2e  reg 0x0c; data = 0x%04x\n", tmp16);
+-	rtl837x_sds_reg_read(priv, 0, 0x2E, 0xD, &tmp16);
+-	SDS_DUMP_APPEND("sds page 0x2e  reg 0x0d; data = 0x%04x\n", tmp16);
+-	rtl837x_sds_reg_read(priv, 0, 0x2E, 0x15, &tmp16);
+-	SDS_DUMP_APPEND("sds page 0x2e  reg 0x15; data = 0x%04x\n", tmp16);
+-	rtl837x_sds_reg_read(priv, 0, 0x2E, 0x16, &tmp16);
+-	SDS_DUMP_APPEND("sds page 0x2e  reg 0x16; data = 0x%04x\n", tmp16);
+-	rtl837x_sds_reg_read(priv, 0, 0x2E, 0x1D, &tmp16);
+-	SDS_DUMP_APPEND("sds page 0x2e  reg 0x1d; data = 0x%04x\n", tmp16);
+-
+-	rtl837x_sds_reg_read(priv, 0, 0x05, 0x00, &tmp16);
+-	SDS_DUMP_APPEND("sds page 0x05  reg 0x00; data = 0x%04x\n", tmp16);
+-
+-#undef SDS_DUMP_APPEND
+-
+-	ret = simple_read_from_buffer(ubuf, count, offp, buf, strlen(buf));
+-	kfree(buf);
+-	return ret;
+-}
+-
+-static const struct file_operations _sds_page_dump_fops = {
+-	.owner = THIS_MODULE,
+-	.open = simple_debugfs_open,
+-	.read = _sds_page_dump_read
+-};
+-
+-static ssize_t _vlan_dump_read(struct file *filep, char __user *ubuf,
+-			       size_t count, loff_t *offp)
+-{
+-	struct rtl837x_vlan_4k vlan4k;
+-	struct realtek_priv *priv;
+-	struct seq_file *sfile;
+-	int ret, len = 0;
+-	char *buf;
+-	u32 vid;
+-
+-	sfile = filep->private_data;
+-	priv = sfile->private;
+-
++	priv = filep->private_data;
+ 	buf = kmalloc(PAGE_SIZE, GFP_KERNEL);
+ 	if (!buf)
+ 		return -ENOMEM;
+ 
++	mutex_lock(&priv->sds_lock);
++	ret = rtl837x_reg_read(priv, RTL837X_SDS_MODE_SEL_REG, &tmp32);
++	if (ret)
++		goto out;
++	len = scnprintf(buf, PAGE_SIZE, "reg 0x7b20: %#08x\n", tmp32);
++	for (int i = 0; i < ARRAY_SIZE(regs); i++) {
++		ret = rtl837x_sds_reg_read(priv, 0, regs[i].page, regs[i].reg, &tmp16);
++		if (ret)
++			goto out;
++		len += scnprintf(buf + len, PAGE_SIZE - len,
++				 "sds page 0x%02x  reg 0x%02x; data = 0x%04x\n",
++				 regs[i].page, regs[i].reg, tmp16);
++	}
++out:
++	mutex_unlock(&priv->sds_lock);
++	if (!ret)
++		ret = simple_read_from_buffer(ubuf, count, offp, buf, len);
++	kfree(buf);
++	return ret;
++}
++
++static const struct file_operations _sds_page_dump_fops = {
++	.owner = THIS_MODULE,
++	.open = simple_open,
++	.read = _sds_page_dump_read
++};
++
++static ssize_t _vlan_dump_read(struct file *filep, char __user *ubuf,
++			       size_t count, loff_t *offp)
++{
++	struct rtl837x_vlan_4k vlan4k;
++	struct realtek_priv *priv;
++	int ret, len = 0;
++	char *buf;
++	u32 vid;
++
++	priv = filep->private_data;
++
++	buf = kmalloc(PAGE_SIZE, GFP_KERNEL);
++	if (!buf)
++		return -ENOMEM;
++
+ 	for (vid = 0; vid <= 4095; vid++) {
+ 		memset(&vlan4k, 0, sizeof(vlan4k));
++		mutex_lock(&priv->vlan_lock);
+ 		ret = priv->ops->get_vlan_4k(priv, vid, &vlan4k);
++		mutex_unlock(&priv->vlan_lock);
+ 		if (ret)
+ 			continue;
+ 
+@@ -837,7 +845,7 @@
+ 
+ static const struct file_operations _vlan_dump_fops = {
+ 	.owner = THIS_MODULE,
+-	.open = simple_debugfs_open,
++	.open = simple_open,
+ 	.read = _vlan_dump_read
+ };
+ 
+@@ -846,23 +854,22 @@
+ {
+ 	struct rtl837x_lut_entry entry = {0};
+ 	struct realtek_priv *priv;
+-	struct seq_file *sfile;
+ 	int ret;
+ 
+-	sfile = filep->private_data;
+-	priv = sfile->private;
+-
++	priv = filep->private_data;
++
++	size_t len = 0;
+ 	const int MK_BUFLEN(l2uc_dump) = PAGE_SIZE * 64;
+-	char *_buf_rd_l2uc_dump = kmalloc(MK_BUFLEN(l2uc_dump), GFP_KERNEL);
++	char *_buf_rd_l2uc_dump = kvzalloc(MK_BUFLEN(l2uc_dump), GFP_KERNEL);
+ 
+ 	if (!MK_BUFNAME(l2uc_dump))
+ 		return -ENOMEM;
+ 
+-	memset(MK_BUFNAME(l2uc_dump), 0, MK_BUFLEN(l2uc_dump));
+-
+ 	for (int i = 0; i < 4160; i++) {
+ 		entry.addr = i;
++		mutex_lock(&priv->lut_lock);
+ 		ret = rtl837x_lut_query(priv, RTL837X_LUT_METHOD_NEXT_ADDRESS, &entry);
++		mutex_unlock(&priv->lut_lock);
+ 		if (ret)
+ 			break;
+ 		if (entry.addr < i)
+@@ -921,14 +928,14 @@
+ 
+ 	ret = simple_read_from_buffer(ubuf, count, offp,
+ 				      MK_BUFNAME(l2uc_dump),
+-				      strlen(MK_BUFNAME(l2uc_dump)));
+-	kfree(MK_BUFNAME(l2uc_dump));
++				      len);
++	kvfree(MK_BUFNAME(l2uc_dump));
+ 	return ret;
+ }
+ 
+ static const struct file_operations _l2uc_dump_fops = {
+ 	.owner = THIS_MODULE,
+-	.open = simple_debugfs_open,
++	.open = simple_open,
+ 	.read = _l2uc_dump_read
+ };
+ 
+@@ -936,14 +943,12 @@
+ 					  size_t count, loff_t *offp)
+ {
+ 	struct realtek_priv *priv;
+-	struct seq_file *sfile;
+ 	unsigned int port;
+ 	int ret, len = 0;
+ 	char *buf;
+ 	u32 reg;
+ 
+-	sfile = filep->private_data;
+-	priv = sfile->private;
++	priv = filep->private_data;
+ 
+ 	buf = kmalloc(PAGE_SIZE, GFP_KERNEL);
+ 	if (!buf)
+@@ -990,7 +995,7 @@
+ 
+ static const struct file_operations _port_eee_status_dump_fops = {
+ 	.owner = THIS_MODULE,
+-	.open = simple_debugfs_open,
++	.open = simple_open,
+ 	.read = _port_eee_status_dump_read
+ };
+ 
+@@ -1000,13 +1005,11 @@
+ 	struct rtl837x_led_set *led_set;
+ 	struct rtl837x_led *port_led;
+ 	struct realtek_priv *priv;
+-	struct seq_file *sfile;
+ 	int ret, len = 0;
+ 	char *buf;
+ 	int i;
+ 
+-	sfile = filep->private_data;
+-	priv = sfile->private;
++	priv = filep->private_data;
+ 
+ 	buf = kmalloc(PAGE_SIZE, GFP_KERNEL);
+ 	if (!buf)
+@@ -1049,40 +1052,24 @@
+ 
+ static const struct file_operations _led_dump_fops = {
+ 	.owner = THIS_MODULE,
+-	.open = simple_debugfs_open,
++	.open = simple_open,
+ 	.read = _led_dump_read
+ };
+ 
+-#define ACL_DUMP_BUF_SIZE (PAGE_SIZE * 32)
+-
+-static ssize_t _acl_dump_read(struct file *filep, char __user *ubuf,
+-			      size_t count, loff_t *offp)
++static int acl_dump_show(struct seq_file *m, void *v)
+ {
+ 	struct rtl837x_acl_action action;
+ 	struct rtl837x_acl_rule rule;
+-	struct realtek_priv *priv;
+-	struct seq_file *sfile;
+-	int ret, len = 0;
+-	char *buf;
++	struct realtek_priv *priv = m->private;
++	int ret;
+ 	int i;
+ 
+-	sfile = filep->private_data;
+-	priv = sfile->private;
+-
+-	buf = kmalloc(ACL_DUMP_BUF_SIZE, GFP_KERNEL);
+-	if (!buf)
+-		return -ENOMEM;
+-
+-#define ACL_DUMP_APPEND(fmt, ...) do { \
+-		if (len < ACL_DUMP_BUF_SIZE) \
+-			len += scnprintf(buf + len, ACL_DUMP_BUF_SIZE - len, \
+-					 fmt, ##__VA_ARGS__); \
+-	} while (0)
++	(void)v;
+ 
+ 	for (i = 0; i < RTL837X_ACL_RULE_COUNT; i++) {
+ 		ret = rtl837x_acl_rule_get(priv, i, &rule);
+ 		if (ret) {
+-			ACL_DUMP_APPEND("rule[%d]: read failed: %d\n", i, ret);
++			seq_printf(m, "rule[%d]: read failed: %d\n", i, ret);
+ 			break;
+ 		}
+ 
+@@ -1091,56 +1078,48 @@
+ 
+ 		ret = rtl837x_acl_action_get(priv, i, &action);
+ 		if (ret) {
+-			ACL_DUMP_APPEND("rule[%d]: action read failed: %d\n",
+-					i, ret);
+-			break;
+-		}
+-
+-		ACL_DUMP_APPEND("rule[%d] valid:%d tpl:%u tag:0x%x/0x%x\n",
+-				i, rule.valid, rule.data.template_idx,
+-				rule.data.tag_pppoe, rule.care.tag_pppoe);
+-		ACL_DUMP_APPEND("  match: l3:%u/%u l4:%u/%u pmsk:0x%03x/0x%03x\n",
+-				rule.data.l3_fmt, rule.care.l3_fmt,
+-				rule.data.l4_fmt, rule.care.l4_fmt,
+-				rule.data.active_port_mask,
+-				rule.care.active_port_mask);
+-		ACL_DUMP_APPEND("  data: %04x %04x %04x %04x %04x %04x %04x %04x\n",
+-				rule.data.field[0], rule.data.field[1],
+-				rule.data.field[2], rule.data.field[3],
+-				rule.data.field[4], rule.data.field[5],
+-				rule.data.field[6], rule.data.field[7]);
+-		ACL_DUMP_APPEND("  care: %04x %04x %04x %04x %04x %04x %04x %04x\n",
+-				rule.care.field[0], rule.care.field[1],
+-				rule.care.field[2], rule.care.field[3],
+-				rule.care.field[4], rule.care.field[5],
+-				rule.care.field[6], rule.care.field[7]);
+-		ACL_DUMP_APPEND("  action: enable:0x%02x invert:%d cact:%u/%u cvid:%u\n",
+-				action.enable, action.invert, action.cact,
+-				action.cact_ext, action.cvid);
+-		ACL_DUMP_APPEND("    tag:%u sact:%u svid:%u pri:%u rmk:%u/%u\n",
+-				action.tag_fmt, action.sact, action.svid,
+-				action.pri, action.rmk_act, action.rmk_val);
+-		ACL_DUMP_APPEND("    meter:%u log:%u fwd:%u/%d/0x%03x acl_int:%d\n",
+-				action.meter_log_idx, action.log_act,
+-				action.fwd_act, action.fwd_act_ext,
+-				action.fwd_port_mask, action.acl_int);
+-		ACL_DUMP_APPEND("    gpio:%d/%u bypass:0x%x\n",
+-				action.gpio_en, action.gpio_pin,
+-				action.bypass_act);
+-	}
+-
+-#undef ACL_DUMP_APPEND
+-
+-	ret = simple_read_from_buffer(ubuf, count, offp, buf, len);
+-	kfree(buf);
+-	return ret;
+-}
+-
+-static const struct file_operations _acl_dump_fops = {
+-	.owner = THIS_MODULE,
+-	.open = simple_debugfs_open,
+-	.read = _acl_dump_read
+-};
++			seq_printf(m, "rule[%d]: action read failed: %d\n",
++				   i, ret);
++			break;
++		}
++
++		seq_printf(m, "rule[%d] valid:%d tpl:%u tag:0x%x/0x%x\n",
++			   i, rule.valid, rule.data.template_idx,
++			   rule.data.tag_pppoe, rule.care.tag_pppoe);
++		seq_printf(m, "  match: l3:%u/%u l4:%u/%u pmsk:0x%03x/0x%03x\n",
++			   rule.data.l3_fmt, rule.care.l3_fmt,
++			   rule.data.l4_fmt, rule.care.l4_fmt,
++			   rule.data.active_port_mask,
++			   rule.care.active_port_mask);
++		seq_printf(m, "  data: %04x %04x %04x %04x %04x %04x %04x %04x\n",
++			   rule.data.field[0], rule.data.field[1],
++			   rule.data.field[2], rule.data.field[3],
++			   rule.data.field[4], rule.data.field[5],
++			   rule.data.field[6], rule.data.field[7]);
++		seq_printf(m, "  care: %04x %04x %04x %04x %04x %04x %04x %04x\n",
++			   rule.care.field[0], rule.care.field[1],
++			   rule.care.field[2], rule.care.field[3],
++			   rule.care.field[4], rule.care.field[5],
++			   rule.care.field[6], rule.care.field[7]);
++		seq_printf(m, "  action: enable:0x%02x invert:%d cact:%u/%u cvid:%u\n",
++			   action.enable, action.invert, action.cact,
++			   action.cact_ext, action.cvid);
++		seq_printf(m, "    tag:%u sact:%u svid:%u pri:%u rmk:%u/%u\n",
++			   action.tag_fmt, action.sact, action.svid,
++			   action.pri, action.rmk_act, action.rmk_val);
++		seq_printf(m, "    meter:%u log:%u fwd:%u/%d/0x%03x acl_int:%d\n",
++			   action.meter_log_idx, action.log_act,
++			   action.fwd_act, action.fwd_act_ext,
++			   action.fwd_port_mask, action.acl_int);
++		seq_printf(m, "    gpio:%d/%u bypass:0x%x\n",
++			   action.gpio_en, action.gpio_pin,
++			   action.bypass_act);
++	}
++
++	return 0;
++}
++
++DEFINE_SHOW_ATTRIBUTE(acl_dump);
+ 
+ int rtl837x_debug_proc_init(struct realtek_priv *priv)
+ {
+@@ -1218,7 +1197,7 @@
+ 
+ 	debugfs_create_file("acl_dump", 0400,
+ 			    priv->debugfs_parent, priv,
+-		&_acl_dump_fops);
++			    &acl_dump_fops);
+ 
+ 	return 0;
+ }
+@@ -1226,5 +1205,6 @@
+ int rtl837x_debug_proc_deinit(struct realtek_priv *priv)
+ {
+ 	debugfs_remove_recursive(priv->debugfs_parent);
++	priv->debugfs_parent = NULL;
+ 	return 0;
+ }
+diff --git a/src/rtl837x_serdes.c b/src/rtl837x_serdes.c
+--- a/src/rtl837x_serdes.c
++++ b/src/rtl837x_serdes.c
+@@ -21,7 +21,6 @@
+  * Internal SerDes configuration. SDS0 feeds MAC3 and SDS1 feeds MAC8; each
+  * SerDes has a link mode and, for USXGMII, a separate sub-mode field.
+  */
+-#define RTL837X_SDS_MODE_SEL_REG                          0x7B20
+ #define   RTL837X_SDS_MODE_SEL_CFG_MAC8_8221B_MASK         BIT(22)
+ #define   RTL837X_SDS_MODE_SEL_CFG_MAC3_8221B_MASK         BIT(21)
+ #define   RTL837X_SDS_MODE_SEL_SDS1_USX_SUB_MODE_MASK      GENMASK(20, 16)
