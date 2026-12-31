@@ -853,18 +853,109 @@ turboacc_status_lock_path() {
 	fi
 }
 
+_turboacc_status_parse_wait_secs() {
+	local raw="$1" val=""
+
+	case "$raw" in
+	''|*[!0-9]*) printf '5\n'; return 0 ;;
+	esac
+	val="${raw#"${raw%%[!0]*}"}"
+	[ -n "$val" ] || val="0"
+	if [ "${#val}" -gt 9 ] || [ "$val" -gt 60 ]; then
+		printf '60\n'
+		return 0
+	fi
+	printf '%s\n' "$val"
+}
+
+_turboacc_status_flock_supports_wait() {
+	local help=""
+
+	help="$(flock --help 2>&1 || true)"
+	case "$help" in
+	*-w*)
+		case "$help" in
+		*-E*) return 0 ;;
+		esac
+		;;
+	esac
+	return 1
+}
+
 turboacc_with_status_lock() {
-	local lock_file lock_dir
+	local lock_file lock_dir wait_s i=0 rc=0 frc=0 crc=0
 	lock_file="$(turboacc_status_lock_path)"
-	lock_dir="${lock_file%/*}"
+	lock_dir="$(dirname "$lock_file")"
+	wait_s="$(_turboacc_status_parse_wait_secs "${TURBOACC_STATUS_LOCK_WAIT_SECS:-5}")"
 	if command -v flock >/dev/null 2>&1 && \
 	   mkdir -p "$lock_dir" 2>/dev/null && \
 	   touch "$lock_file" 2>/dev/null && \
 	   [ -w "$lock_file" ]; then
-		(
-			flock -x 9 || exit 1
-			"$@"
-		) 9>"$lock_file"
+		if _turboacc_status_flock_supports_wait; then
+			(
+				{ command exec 9>"$lock_file"; } 2>/dev/null || exit 125
+				frc=0
+				if [ "$wait_s" -eq 0 ]; then
+					flock -x -n 9 2>/dev/null || frc=$?
+					if [ "$frc" -eq 0 ]; then
+						crc=0
+						"$@" || crc=$?
+						case "$crc" in 124|125) exit 1 ;; esac
+						exit "$crc"
+					fi
+					[ "$frc" -eq 1 ] && exit 124
+					exit 125
+				fi
+				flock -x -w "$wait_s" -E 124 9 2>/dev/null || frc=$?
+				if [ "$frc" -eq 0 ]; then
+					crc=0
+					"$@" || crc=$?
+					case "$crc" in 124|125) exit 1 ;; esac
+					exit "$crc"
+				fi
+				[ "$frc" -eq 124 ] && exit 124
+				exit 125
+			) || rc=$?
+			if [ "$rc" -eq 125 ]; then
+				logger -t turboacc "WARNING: failed acquiring status lock $lock_file"
+				return 75
+			fi
+			if [ "$rc" -eq 124 ]; then
+				logger -t turboacc "WARNING: status lock $lock_file busy after ${wait_s}s"
+				return 75
+			fi
+			return "$rc"
+		fi
+		while [ "$i" -le "$wait_s" ]; do
+			rc=0
+			(
+				{ command exec 9>"$lock_file"; } 2>/dev/null || exit 125
+				frc=0
+				flock -x -n 9 2>/dev/null || frc=$?
+				if [ "$frc" -eq 0 ]; then
+					crc=0
+					"$@" || crc=$?
+					case "$crc" in 124|125) exit 1 ;; esac
+					exit "$crc"
+				fi
+				[ "$frc" -eq 1 ] && exit 124
+				exit 125
+			) || rc=$?
+			if [ "$rc" -eq 125 ]; then
+				logger -t turboacc "WARNING: failed acquiring status lock $lock_file"
+				return 75
+			fi
+			if [ "$rc" -ne 124 ]; then
+				return "$rc"
+			fi
+			if [ "$i" -eq "$wait_s" ]; then
+				logger -t turboacc "WARNING: status lock $lock_file busy after ${wait_s}s"
+				return 75
+			fi
+			sleep 1
+			i=$((i + 1))
+		done
+		return 75
 	else
 		"$@"
 	fi

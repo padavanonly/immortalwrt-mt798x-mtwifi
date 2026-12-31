@@ -68,6 +68,24 @@ function trimValue(value) {
 	return value == null ? '' : String(value).replace(/^\s+|\s+$/g, '');
 }
 
+function uciBoolEnabled(value, defVal) {
+	var v = trimValue(value).toLowerCase();
+	if (v === '')
+		return !!defVal;
+	if (v === '1' || v === 'on' || v === 'true' || v === 'yes' || v === 'enabled')
+		return true;
+	if (v === '0' || v === 'off' || v === 'false' || v === 'no' || v === 'disabled')
+		return false;
+	return !!defVal;
+}
+
+function effectiveEthHnat(section_id) {
+	var legacy = trimValue(uci.get('turboacc', section_id, 'fastpath_mh_hnat'));
+	if (legacy !== '')
+		return uciBoolEnabled(legacy, true);
+	return uciBoolEnabled(uci.get('turboacc', section_id, 'fastpath_mh_eth_hnat'), true);
+}
+
 function normalizeFastpathValue(value) {
 	value = trimValue(value);
 
@@ -211,22 +229,27 @@ function syncPPERows(tableEl, ppeResult) {
 	}
 }
 
-function getConfiguredEngineLabel(fastpath) {
+function getConfiguredEngineLabel(fastpath, ethHnat) {
+	if (fastpath === 'mediatek_hnat' && ethHnat === false)
+		return getRuntimeLabel('HNAT Disabled');
 	return getRuntimeLabel(fastpath === 'disabled' ? _('Disabled') : ({
 		mediatek_hnat: 'MediaTek HNAT', flow_offloading: 'Flow offloading',
 		fast_classifier: 'Fast classifier', shortcut_fe_cm: 'Shortcut-FE CM'
 	})[fastpath] || _('Status unavailable'));
 }
 
-function fastpathMatchesConfig(savedFastpath, stat) {
+function fastpathMatchesConfig(savedFastpath, savedEthHnat, stat) {
 	if (!stat || (!stat.type && stat.hnat_hook === 'unknown'))
 		return true;
 	var type = trimValue(stat.type);
 	var primary = type ? type.split(' / ')[0] : '';
 	if (savedFastpath === 'disabled')
 		return !primary || primary === 'HNAT Disabled' || primary === 'Ethernet HNAT Disabled';
-	if (savedFastpath === 'mediatek_hnat')
+	if (savedFastpath === 'mediatek_hnat') {
+		if (!savedEthHnat)
+			return !primary || primary === 'HNAT Disabled' || primary === 'Ethernet HNAT Disabled';
 		return primary === 'MediaTek HNAT' || primary === 'MediaTek HWNAT';
+	}
 	if (savedFastpath === 'flow_offloading')
 		return primary === 'Flow offloading' || primary === 'Flow Offloading';
 	if (savedFastpath === 'fast_classifier')
@@ -335,12 +358,13 @@ function applyStatusSnapshot(rootEl, res) {
 		if (fpNode) {
 			var fpStatus = renderStatus(res[0]);
 			var savedFastpath = tableEl.getAttribute('data-saved-fastpath') || '';
+			var savedEthHnat = tableEl.getAttribute('data-saved-eth-hnat') !== '0';
 			var stat = (res[0] && res[0].ok) ? res[0].data : null;
-			if (savedFastpath && !fastpathMatchesConfig(savedFastpath, stat)) {
+			if (savedFastpath && !fastpathMatchesConfig(savedFastpath, savedEthHnat, stat)) {
 				dom.content(fpNode, [
 					fpStatus,
 					E('span', { 'style': 'color:#888;margin-left:0.4em' },
-						'(%s: %s)'.format(_('Configured'), getConfiguredEngineLabel(savedFastpath)))
+						'(%s: %s)'.format(_('Configured'), getConfiguredEngineLabel(savedFastpath, savedEthHnat)))
 				]);
 			} else {
 				dom.content(fpNode, fpStatus);
@@ -422,6 +446,7 @@ return view.extend({
 		var features = data[1] || {};
 		var initialStatus = data.slice(2);
 		var savedFastpath = normalizeFastpathValue(uci.get('turboacc', 'config', 'fastpath'));
+		var savedEthHnat = effectiveEthHnat('config');
 		var savedFullcone = trimValue(uci.get('turboacc', 'config', 'fullcone'));
 		var savedTcpcca = trimValue(uci.get('turboacc', 'config', 'tcpcca')) || 'cubic';
 		var legacyFlowOffloading = !features.hasFLOWOFFLOADING && savedFastpath === 'flow_offloading';
@@ -437,7 +462,8 @@ return view.extend({
 				'class': 'table',
 				'width': '100%',
 				'cellspacing': '10',
-				'data-saved-fastpath': savedFastpath
+				'data-saved-fastpath': savedFastpath,
+				'data-saved-eth-hnat': savedEthHnat ? '1' : '0'
 			}, [
 				E('tr', {}, [
 					E('td', { 'width': '33%' }, _('FastPath Engine')),
@@ -469,7 +495,7 @@ return view.extend({
 				]),
 				E('tr', {}, [
 					E('td', { 'width': '33%' }, _('Configured engine')),
-					E('td', {}, getConfiguredEngineLabel(savedFastpath))
+					E('td', {}, getConfiguredEngineLabel(savedFastpath, savedEthHnat))
 				]),
 				E('tr', {}, [
 					E('td', { 'width': '33%' }, _('Last TurboACC service run')),
@@ -559,9 +585,16 @@ return view.extend({
 		o.rmempty = false;
 		o.default = '1';
 		o.depends('fastpath', 'mediatek_hnat');
+		o.cfgvalue = function(section_id) {
+			return effectiveEthHnat(section_id) ? '1' : '0';
+		};
+		o.write = function(section_id, value) {
+			uci.unset('turboacc', section_id, 'fastpath_mh_hnat');
+			return uci.set('turboacc', section_id, 'fastpath_mh_eth_hnat', value);
+		};
 
 		o = s.option(form.Flag, 'fastpath_mh_eth_hnat_v6', _('Enable IPv6 HNAT'),
-			_('Enable hardware offloading for IPv6 connections when global HNAT is enabled.'));
+			_('Configure IPv6 HNAT accounting and expectation-refresh state when global HNAT is enabled; does not block IPv6 hardware binding.'));
 		o.rmempty = false;
 		o.default = '1';
 		o.depends({ fastpath: 'mediatek_hnat', fastpath_mh_eth_hnat: '1' });

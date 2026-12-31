@@ -32,6 +32,7 @@ if [ -z "$(uci -q get turboacc.config.fastpath)" ]; then
 		uci -q set "turboacc.config.fastpath_mh_eth_hnat"="1"
 		uci -q set "turboacc.config.fastpath_mh_eth_hnat_v6"="1"
 		uci -q set "turboacc.config.fastpath_mh_eth_hnat_bind_rate"="5"
+		uci -q set "turboacc.config.bind_rate_migrated"="1"
 		uci -q set "turboacc.config.fastpath_mh_sw_fallback"="1"
 	elif has_module_file "fast-classifier" "fast_classifier"; then
 		uci -q set "turboacc.config.fastpath"="fast_classifier"
@@ -48,12 +49,14 @@ if [ -z "$(uci -q get turboacc.config.fastpath)" ]; then
 	fi
 fi
 
-# One-time upgrade migration: align legacy default bind rate 30 -> 5 when uci-defaults runs
-if [ "$(uci -q get turboacc.config.fastpath)" = "mediatek_hnat" ]; then
+# One-time upgrade migration: align legacy default bind rate 30 -> 5 once
+if [ "$(uci -q get turboacc.config.fastpath)" = "mediatek_hnat" ] && \
+   [ "$(uci -q get turboacc.config.bind_rate_migrated)" != "1" ]; then
 	cur_bind_rate="$(uci -q get turboacc.config.fastpath_mh_eth_hnat_bind_rate)"
 	if [ -z "$cur_bind_rate" ] || [ "$cur_bind_rate" = "30" ]; then
 		uci -q set "turboacc.config.fastpath_mh_eth_hnat_bind_rate"="5"
 	fi
+	uci -q set "turboacc.config.bind_rate_migrated"="1"
 fi
 
 if [ -z "$(uci -q get turboacc.config.fullcone)" ]; then
@@ -84,8 +87,8 @@ uci -q commit "turboacc"
 # leave any existing firewall changes for their owner to commit.
 if uci -q get "firewall.@defaults[0]" >/dev/null 2>&1; then
 	uc_fastpath="$(uci -q get turboacc.config.fastpath)"
-	uc_eth_hnat="$(uci -q get turboacc.config.fastpath_mh_eth_hnat)"
-	[ -n "$uc_eth_hnat" ] || uc_eth_hnat="$(uci -q get turboacc.config.fastpath_mh_hnat)"
+	uc_eth_hnat="$(uci -q get turboacc.config.fastpath_mh_hnat)"
+	[ -n "$uc_eth_hnat" ] || uc_eth_hnat="$(uci -q get turboacc.config.fastpath_mh_eth_hnat)"
 	[ -n "$uc_eth_hnat" ] || uc_eth_hnat="1"
 	uc_sw_fallback="$(uci -q get turboacc.config.fastpath_mh_sw_fallback)"
 	[ -n "$uc_sw_fallback" ] || uc_sw_fallback="1"

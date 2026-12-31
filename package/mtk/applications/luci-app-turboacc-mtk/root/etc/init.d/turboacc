@@ -9,6 +9,98 @@ USE_PROCD=1
 
 . "${TURBOACC_FW4_POLICY_LIB:-${IPKG_INSTROOT:-}/usr/libexec/turboacc/fw4-policy.sh}"
 
+_TURBOACC_SIG_DEPTH=0
+_TURBOACC_DEFERRED_RC=0
+_TURBOACC_IGN_HUP=0
+_TURBOACC_IGN_INT=0
+_TURBOACC_IGN_TERM=0
+_TURBOACC_IN_RESTART_STOP=0
+
+_turboacc_is_sig_ignored_in_snap() {
+	local snap="$1" sig="$2" line="" rest=""
+	local nl="
+"
+	rest="${snap}${nl}"
+	while [ -n "$rest" ]; do
+		line="${rest%%"$nl"*}"
+		rest="${rest#*"$nl"}"
+		case "$line" in
+		"trap -- '' ${sig}"|"trap -- '' SIG${sig}"|"trap '' ${sig}"|"trap '' SIG${sig}")
+			return 0
+			;;
+		"trap -- '' "*|"trap '' "*)
+			case " ${line#*"'' "} " in
+			*" ${sig} "*|*" SIG${sig} "*) return 0 ;;
+			esac
+			;;
+		esac
+	done
+	return 1
+}
+
+_turboacc_enter_defer() {
+	local snap=""
+
+	[ "$_TURBOACC_IN_RESTART_STOP" = "1" ] && return 0
+	if [ "$_TURBOACC_SIG_DEPTH" -eq 0 ]; then
+		_TURBOACC_DEFERRED_RC=0
+		_TURBOACC_IGN_HUP=0
+		_TURBOACC_IGN_INT=0
+		_TURBOACC_IGN_TERM=0
+		snap="$(trap 2>/dev/null || true)"
+		_turboacc_is_sig_ignored_in_snap "$snap" HUP && _TURBOACC_IGN_HUP=1
+		_turboacc_is_sig_ignored_in_snap "$snap" INT && _TURBOACC_IGN_INT=1
+		_turboacc_is_sig_ignored_in_snap "$snap" TERM && _TURBOACC_IGN_TERM=1
+		[ "$_TURBOACC_IGN_HUP" -eq 0 ] && trap '[ "$_TURBOACC_DEFERRED_RC" -ne 0 ] || _TURBOACC_DEFERRED_RC=129' HUP
+		[ "$_TURBOACC_IGN_INT" -eq 0 ] && trap '[ "$_TURBOACC_DEFERRED_RC" -ne 0 ] || _TURBOACC_DEFERRED_RC=130' INT
+		[ "$_TURBOACC_IGN_TERM" -eq 0 ] && trap '[ "$_TURBOACC_DEFERRED_RC" -ne 0 ] || _TURBOACC_DEFERRED_RC=143' TERM
+	fi
+	_TURBOACC_SIG_DEPTH=$((_TURBOACC_SIG_DEPTH + 1))
+}
+
+_turboacc_restore_signals() {
+	[ "$_TURBOACC_IGN_HUP" -eq 0 ] && trap - HUP
+	[ "$_TURBOACC_IGN_INT" -eq 0 ] && trap - INT
+	[ "$_TURBOACC_IGN_TERM" -eq 0 ] && trap - TERM
+}
+
+_turboacc_leave_defer() {
+	[ "$_TURBOACC_IN_RESTART_STOP" = "1" ] && return 0
+	if [ "$_TURBOACC_SIG_DEPTH" -gt 0 ]; then
+		_TURBOACC_SIG_DEPTH=$((_TURBOACC_SIG_DEPTH - 1))
+	fi
+	if [ "$_TURBOACC_SIG_DEPTH" -eq 0 ]; then
+		_turboacc_restore_signals
+	fi
+}
+
+_turboacc_parse_u32_hex_or_dec() {
+	local v="$1" h="" hi="" lo=""
+
+	case "$v" in
+	0x*|0X*)
+		h="${v#??}"
+		[ -n "$h" ] && [ "${#h}" -le 8 ] || return 1
+		case "$h" in *[!0-9a-fA-F]*) return 1 ;; esac
+		printf '%d' "$((0x$h))" 2>/dev/null || return 1
+		;;
+	''|*[!0-9]*) return 1 ;;
+	*)
+		v="${v#"${v%%[!0]*}"}"
+		[ -n "$v" ] || v="0"
+		[ "${#v}" -le 10 ] || return 1
+		if [ "${#v}" -eq 10 ]; then
+			hi="${v%?}"
+			lo="${v#?????????}"
+			if [ "$hi" -gt 429496729 ] || { [ "$hi" -eq 429496729 ] && [ "$lo" -gt 5 ]; }; then
+				return 1
+			fi
+		fi
+		printf '%s\n' "$v"
+		;;
+	esac
+}
+
 # ---------------------------------------------------------------------------
 # helpers
 # ---------------------------------------------------------------------------
@@ -60,28 +152,458 @@ load_hnat_module() {
 	try_modprobe "mtkhnat" "mediatek_hnat"
 }
 
-with_hnat_lock() {
+_has_hnat_lock_support() {
 	local lock_file="${HNAT_QDMA_LOCK:-/var/lock/mtk-hnat-qdma.lock}"
-	local lock_dir
+	local lock_dir=""
 	lock_dir="$(dirname "$lock_file")"
-	if command -v flock >/dev/null 2>&1 && \
-	   mkdir -p "$lock_dir" 2>/dev/null && \
-	   touch "$lock_file" 2>/dev/null && \
-	   [ -w "$lock_file" ]; then
-		(
-			flock -x 9 || exit 1
-			"$@"
-		) 9>"$lock_file"
-	else
-		"$@"
+	command -v flock >/dev/null 2>&1 && \
+		mkdir -p "$lock_dir" 2>/dev/null && \
+		touch "$lock_file" 2>/dev/null && \
+		[ -w "$lock_file" ]
+}
+
+_turboacc_parse_uint_clamped() {
+	local raw="$1" def="$2" min="$3" max="$4" val=""
+
+	case "$raw" in
+	''|*[!0-9]*) printf '%s\n' "$def"; return 0 ;;
+	esac
+	val="${raw#"${raw%%[!0]*}"}"
+	[ -n "$val" ] || val="0"
+	if [ "${#val}" -gt 9 ]; then
+		printf '%s\n' "$max"
+		return 0
 	fi
+	if [ "$val" -lt "$min" ]; then
+		printf '%s\n' "$def"
+		return 0
+	fi
+	if [ "$val" -gt "$max" ]; then
+		printf '%s\n' "$max"
+		return 0
+	fi
+	printf '%s\n' "$val"
+}
+
+_turboacc_flock_supports_wait() {
+	local help=""
+
+	help="$(flock --help 2>&1 || true)"
+	case "$help" in
+	*-w*)
+		case "$help" in
+		*-E*) return 0 ;;
+		esac
+		;;
+	esac
+	return 1
+}
+
+# Intentional asymmetry: compat mode permits emergency lockless disable if
+# flock or /var/lock is unavailable; strict_enable refuses lockless enable on
+# the RTL8_4 DSA board (rc=75). Post-flock SIG_IGN shield prevents orphaned lock
+# holders; SIGKILL remains the hard-abort mechanism.
+_turboacc_with_hnat_lock_mode() {
+	local mode="$1"
+	local lock_file="${HNAT_QDMA_LOCK:-/var/lock/mtk-hnat-qdma.lock}"
+	local wait_s i=0 rc=0 frc=0 crc=0 def_rc=0
+
+	shift
+	wait_s="$(_turboacc_parse_uint_clamped "${TURBOACC_HNAT_LOCK_WAIT_SECS:-5}" 5 0 60)"
+	if _has_hnat_lock_support; then
+		_turboacc_enter_defer
+		if _turboacc_flock_supports_wait; then
+			(
+				{ command exec 9>"$lock_file"; } 2>/dev/null || exit 125
+				frc=0
+				if [ "$wait_s" -eq 0 ]; then
+					flock -x -n 9 2>/dev/null || frc=$?
+					if [ "$frc" -eq 0 ]; then
+						trap '' TERM INT HUP
+						crc=0
+						"$@" || crc=$?
+						case "$crc" in 124|125) exit 1 ;; esac
+						exit "$crc"
+					fi
+					[ "$frc" -eq 1 ] && exit 124
+					exit 125
+				fi
+				flock -x -w "$wait_s" -E 124 9 2>/dev/null || frc=$?
+				if [ "$frc" -eq 0 ]; then
+					trap '' TERM INT HUP
+					crc=0
+					"$@" || crc=$?
+					case "$crc" in 124|125) exit 1 ;; esac
+					exit "$crc"
+				fi
+				[ "$frc" -eq 124 ] && exit 124
+				exit 125
+			) || rc=$?
+			if [ "$rc" -eq 125 ]; then
+				def_rc="$_TURBOACC_DEFERRED_RC"
+				[ "$def_rc" -ne 0 ] || logger -t turboacc "ERROR: failed acquiring HNAT/QDMA shared lock"
+				_turboacc_leave_defer
+				[ "$def_rc" -ne 0 ] && return "$def_rc"
+				return 75
+			fi
+			if [ "$rc" -eq 124 ]; then
+				def_rc="$_TURBOACC_DEFERRED_RC"
+				[ "$def_rc" -ne 0 ] || logger -t turboacc "ERROR: HNAT/QDMA shared lock busy after ${wait_s}s; deferring operation"
+				_turboacc_leave_defer
+				[ "$def_rc" -ne 0 ] && return "$def_rc"
+				return 75
+			fi
+			if [ "$_TURBOACC_SIG_DEPTH" -eq 1 ] && [ "$_TURBOACC_DEFERRED_RC" -ne 0 ] && [ "$rc" -eq 0 ]; then
+				def_rc="$_TURBOACC_DEFERRED_RC"
+				_turboacc_leave_defer
+				return "$def_rc"
+			fi
+			_turboacc_leave_defer
+			return "$rc"
+		fi
+		while [ "$i" -le "$wait_s" ]; do
+			if [ "$_TURBOACC_DEFERRED_RC" -ne 0 ]; then
+				def_rc="$_TURBOACC_DEFERRED_RC"
+				_turboacc_restore_signals
+				[ "$_TURBOACC_SIG_DEPTH" -gt 0 ] && _TURBOACC_SIG_DEPTH=$((_TURBOACC_SIG_DEPTH - 1))
+				return "$def_rc"
+			fi
+			rc=0
+			(
+				{ command exec 9>"$lock_file"; } 2>/dev/null || exit 125
+				frc=0
+				flock -x -n 9 2>/dev/null || frc=$?
+				if [ "$frc" -eq 0 ]; then
+					trap '' TERM INT HUP
+					crc=0
+					"$@" || crc=$?
+					case "$crc" in 124|125) exit 1 ;; esac
+					exit "$crc"
+				fi
+				[ "$frc" -eq 1 ] && exit 124
+				exit 125
+			) || rc=$?
+			if [ "$rc" -eq 125 ]; then
+				def_rc="$_TURBOACC_DEFERRED_RC"
+				[ "$def_rc" -ne 0 ] || logger -t turboacc "ERROR: failed acquiring HNAT/QDMA shared lock"
+				_turboacc_leave_defer
+				[ "$def_rc" -ne 0 ] && return "$def_rc"
+				return 75
+			fi
+			if [ "$rc" -ne 124 ]; then
+				if [ "$_TURBOACC_SIG_DEPTH" -eq 1 ] && [ "$_TURBOACC_DEFERRED_RC" -ne 0 ] && [ "$rc" -eq 0 ]; then
+					def_rc="$_TURBOACC_DEFERRED_RC"
+					_turboacc_leave_defer
+					return "$def_rc"
+				fi
+				_turboacc_leave_defer
+				return "$rc"
+			fi
+			if [ "$_TURBOACC_DEFERRED_RC" -ne 0 ]; then
+				def_rc="$_TURBOACC_DEFERRED_RC"
+				_turboacc_restore_signals
+				[ "$_TURBOACC_SIG_DEPTH" -gt 0 ] && _TURBOACC_SIG_DEPTH=$((_TURBOACC_SIG_DEPTH - 1))
+				return "$def_rc"
+			fi
+			if [ "$i" -eq "$wait_s" ]; then
+				logger -t turboacc "ERROR: HNAT/QDMA shared lock busy after ${wait_s}s; deferring operation"
+				_turboacc_leave_defer
+				return 75
+			fi
+			sleep 1
+			i=$((i + 1))
+		done
+		_turboacc_leave_defer
+		return 75
+	fi
+	if [ "$mode" = "strict_enable" ]; then
+		logger -t turboacc "ERROR: flock or HNAT/QDMA lock unavailable; refusing lockless HNAT enable on RTL8_4 board"
+		return 75
+	fi
+	logger -t turboacc "WARNING: flock or HNAT/QDMA lock unavailable; running HNAT runtime update without lock"
+	"$@"
+}
+
+with_hnat_lock() {
+	_turboacc_with_hnat_lock_mode compat "$@"
+}
+
+_is_rtl84_default_board() {
+	local board="${TURBOACC_BOARD_NAME:-}"
+
+	if [ -z "$board" ]; then
+		if ! command -v board_name >/dev/null 2>&1 && [ -r /lib/functions.sh ]; then
+			. /lib/functions.sh
+		fi
+		if command -v board_name >/dev/null 2>&1; then
+			board="$(board_name 2>/dev/null)"
+		fi
+	fi
+
+	[ "$board" = "tplink,tl-7dr7299-v1-dsa" ]
+}
+
+_turboacc_rtl84_read_status() {
+	local status_file="$1/rtl84_status"
+	local raw="" rc=0 rem="" line="" k="" rest="" v="" seen_keys=" " req_cnt=0 norm=""
+	local nl="
+"
+	local cr=""
+	cr="$(printf '\r')"
+
+	TURBOACC_RTL84_ST_READ_OK=0
+	TURBOACC_RTL84_ST_REQ="unknown"
+	TURBOACC_RTL84_ST_EFF="unknown"
+	TURBOACC_RTL84_ST_STATE="UNKNOWN"
+	TURBOACC_RTL84_ST_DETACHING="unknown"
+	TURBOACC_RTL84_ST_ATTACHING="unknown"
+	TURBOACC_RTL84_ST_PENDING="unknown"
+	TURBOACC_RTL84_ST_FW_FLAGS_KNOWN="unknown"
+	TURBOACC_RTL84_ST_FW_SYNC_PENDING="unknown"
+	TURBOACC_RTL84_ST_TX_ARMED="unknown"
+	TURBOACC_RTL84_ST_RX_ARMED="unknown"
+	TURBOACC_RTL84_ST_RX_FPORT="unknown"
+	TURBOACC_RTL84_ST_CACHE_PENDING="unknown"
+
+	[ -r "$status_file" ] || return 1
+	raw="$(cat "$status_file" 2>/dev/null; rc=$?; printf 'X'; exit "$rc")" || return 1
+	raw="${raw%X}"
+	[ -n "$raw" ] || return 1
+	case "$raw" in *"$nl") ;; *) return 1 ;; esac
+
+	rem="$raw"
+	while [ -n "$rem" ]; do
+		line="${rem%%"$nl"*}"
+		rem="${rem#*"$nl"}"
+		case "$line" in *"$cr"*) return 1 ;; esac
+		line="${line#"${line%%[! 	]*}"}"
+		line="${line%"${line##*[! 	]}"}"
+		[ -n "$line" ] || return 1
+		k="${line%%[ 	]*}"
+		rest="${line#"$k"}"
+		[ -n "$rest" ] || return 1
+		v="${rest#"${rest%%[! 	]*}"}"
+		[ -n "$k" ] && [ -n "$v" ] || return 1
+		case "$v" in *" "*|*"	"*) return 1 ;; esac
+		case "$k" in ''|*[!A-Za-z0-9_-]*) return 1 ;; esac
+		case "$seen_keys" in *" $k "*) return 1 ;; esac
+		seen_keys="${seen_keys}${k} "
+
+		case "$k" in
+		requested_mode)
+			norm="$(_turboacc_parse_u32_hex_or_dec "$v")" || return 1
+			TURBOACC_RTL84_ST_REQ="$norm"
+			req_cnt=$((req_cnt + 1))
+			;;
+		effective_mode)
+			norm="$(_turboacc_parse_u32_hex_or_dec "$v")" || return 1
+			TURBOACC_RTL84_ST_EFF="$norm"
+			req_cnt=$((req_cnt + 1))
+			;;
+		state)
+			case "$v" in DISABLED|STARTING|ACTIVE|DRAINING|RECOVERING|FAULTED) ;; *) return 1 ;; esac
+			TURBOACC_RTL84_ST_STATE="$v"
+			req_cnt=$((req_cnt + 1))
+			;;
+		detaching)
+			case "$v" in 0|1) ;; *) return 1 ;; esac
+			TURBOACC_RTL84_ST_DETACHING="$v"
+			req_cnt=$((req_cnt + 1))
+			;;
+		attaching)
+			case "$v" in 0|1) ;; *) return 1 ;; esac
+			TURBOACC_RTL84_ST_ATTACHING="$v"
+			req_cnt=$((req_cnt + 1))
+			;;
+		tx_fw_disable_pending)
+			case "$v" in 0|1) ;; *) return 1 ;; esac
+			TURBOACC_RTL84_ST_PENDING="$v"
+			req_cnt=$((req_cnt + 1))
+			;;
+		fw_flags_known)
+			case "$v" in 0|1) ;; *) return 1 ;; esac
+			TURBOACC_RTL84_ST_FW_FLAGS_KNOWN="$v"
+			req_cnt=$((req_cnt + 1))
+			;;
+		fw_sync_pending)
+			case "$v" in 0|1) ;; *) return 1 ;; esac
+			TURBOACC_RTL84_ST_FW_SYNC_PENDING="$v"
+			req_cnt=$((req_cnt + 1))
+			;;
+		tx_armed)
+			case "$v" in 0|1) ;; *) return 1 ;; esac
+			TURBOACC_RTL84_ST_TX_ARMED="$v"
+			req_cnt=$((req_cnt + 1))
+			;;
+		rx_armed)
+			case "$v" in 0|1) ;; *) return 1 ;; esac
+			TURBOACC_RTL84_ST_RX_ARMED="$v"
+			req_cnt=$((req_cnt + 1))
+			;;
+		rx_fport)
+			case "$v" in TDMA|PDMA|DROP|PPE|PPE1|PPE2|N/A|OTHER) ;; *) return 1 ;; esac
+			TURBOACC_RTL84_ST_RX_FPORT="$v"
+			req_cnt=$((req_cnt + 1))
+			;;
+		ppe_cache_pending)
+			case "$v" in 0|1) ;; *) return 1 ;; esac
+			TURBOACC_RTL84_ST_CACHE_PENDING="$v"
+			req_cnt=$((req_cnt + 1))
+			;;
+		esac
+	done
+
+	[ "$req_cnt" -eq 12 ] || return 1
+	TURBOACC_RTL84_ST_READ_OK=1
+	return 0
+}
+
+_turboacc_rtl84_confirmed_disabled() {
+	[ "$TURBOACC_RTL84_ST_READ_OK" = "1" ] || return 1
+	[ "$TURBOACC_RTL84_ST_REQ" = "0" ] && \
+	[ "$TURBOACC_RTL84_ST_EFF" = "0" ] && \
+	[ "$TURBOACC_RTL84_ST_STATE" = "DISABLED" ] && \
+	[ "$TURBOACC_RTL84_ST_DETACHING" = "0" ] && \
+	[ "$TURBOACC_RTL84_ST_ATTACHING" = "0" ] && \
+	[ "$TURBOACC_RTL84_ST_PENDING" = "0" ] && \
+	[ "$TURBOACC_RTL84_ST_FW_FLAGS_KNOWN" = "1" ] && \
+	[ "$TURBOACC_RTL84_ST_FW_SYNC_PENDING" = "0" ] && \
+	[ "$TURBOACC_RTL84_ST_TX_ARMED" = "0" ] && \
+	[ "$TURBOACC_RTL84_ST_RX_ARMED" = "0" ] || return 1
+	case "$TURBOACC_RTL84_ST_RX_FPORT" in
+	PDMA|DROP|PPE|PPE1|PPE2) return 0 ;;
+	*) return 1 ;;
+	esac
+}
+
+_turboacc_rtl84_disabled_na_reset() {
+	[ "$TURBOACC_RTL84_ST_READ_OK" = "1" ] && \
+	[ "$TURBOACC_RTL84_ST_DETACHING" = "0" ] && \
+	[ "$TURBOACC_RTL84_ST_ATTACHING" = "0" ] && \
+	[ "$TURBOACC_RTL84_ST_REQ" = "0" ] && \
+	[ "$TURBOACC_RTL84_ST_EFF" = "0" ] && \
+	[ "$TURBOACC_RTL84_ST_STATE" = "DISABLED" ] && \
+	[ "$TURBOACC_RTL84_ST_PENDING" = "0" ] && \
+	[ "$TURBOACC_RTL84_ST_FW_FLAGS_KNOWN" = "1" ] && \
+	[ "$TURBOACC_RTL84_ST_FW_SYNC_PENDING" = "0" ] && \
+	[ "$TURBOACC_RTL84_ST_TX_ARMED" = "0" ] && \
+	[ "$TURBOACC_RTL84_ST_RX_ARMED" = "0" ] && \
+	[ "$TURBOACC_RTL84_ST_RX_FPORT" = "N/A" ]
+}
+
+# Called strictly inside with_hnat_lock (never acquires HNAT_QDMA_LOCK recursively)
+_disarm_rtl84_runtime_locked() {
+	local hnat_path="${1:-$(resolve_hnat_path)}"
+	local rtl84_param="${TURBOACC_RTL84_PARAM:-${TURBOACC_SYS_MODULE:-/sys/module}/mtkhnat/parameters/hnat_npu_rtl84_mode}"
+	local write_rc=0 retry=0
+
+	_is_rtl84_default_board || return 0
+	if [ ! -e "$rtl84_param" ]; then
+		if [ ! -d "${TURBOACC_SYS_MODULE:-/sys/module}/mtkhnat" ]; then
+			return 0
+		fi
+		logger -t turboacc "ERROR: RTL8_4 parameter node ${rtl84_param} missing while mtkhnat is loaded"
+		return 1
+	fi
+
+	_turboacc_rtl84_read_status "$hnat_path" || true
+	if _turboacc_rtl84_confirmed_disabled; then
+		return 0
+	fi
+	if [ ! -w "$rtl84_param" ]; then
+		logger -t turboacc "ERROR: RTL8_4 parameter node ${rtl84_param} not writable"
+		return 1
+	fi
+
+	echo "0" >"$rtl84_param" 2>/dev/null || write_rc=$?
+	_turboacc_rtl84_read_status "$hnat_path" || true
+	if [ "$write_rc" -eq 0 ] && _turboacc_rtl84_confirmed_disabled; then
+		return 0
+	fi
+	if [ "$write_rc" -eq 0 ] && _turboacc_rtl84_disabled_na_reset; then
+		while [ "$retry" -lt 2 ]; do
+			sleep 1
+			_turboacc_rtl84_read_status "$hnat_path" || true
+			if _turboacc_rtl84_confirmed_disabled; then
+				return 0
+			fi
+			_turboacc_rtl84_disabled_na_reset || break
+			retry=$((retry + 1))
+		done
+		if _turboacc_rtl84_disabled_na_reset; then
+			logger -t turboacc "ERROR: RTL8_4 disarm masked by FE reset (rx_fport=N/A after ${retry}s re-read)"
+			return 1
+		fi
+	fi
+
+	logger -t turboacc "ERROR: failed to confirm RTL8_4 NPU disarm (write_rc=${write_rc} status_ok=${TURBOACC_RTL84_ST_READ_OK} req=${TURBOACC_RTL84_ST_REQ} eff=${TURBOACC_RTL84_ST_EFF} state=${TURBOACC_RTL84_ST_STATE} detaching=${TURBOACC_RTL84_ST_DETACHING} attaching=${TURBOACC_RTL84_ST_ATTACHING} pending=${TURBOACC_RTL84_ST_PENDING} fw_known=${TURBOACC_RTL84_ST_FW_FLAGS_KNOWN} fw_sync_pending=${TURBOACC_RTL84_ST_FW_SYNC_PENDING} tx=${TURBOACC_RTL84_ST_TX_ARMED} rx=${TURBOACC_RTL84_ST_RX_ARMED} rx_fport=${TURBOACC_RTL84_ST_RX_FPORT} cache_pending=${TURBOACC_RTL84_ST_CACHE_PENDING})"
+	return 1
+}
+
+_turboacc_hook_confirmed_disabled() {
+	local hook_file="$1/hook_toggle"
+	local val=""
+
+	[ -r "$hook_file" ] || return 1
+	val="$(tr -d ' \t\r\n' <"$hook_file" 2>/dev/null)" || return 1
+	case "$val" in
+	0|disabled|disable|off) return 0 ;;
+	*) return 1 ;;
+	esac
+}
+
+_turboacc_hook_confirmed_enabled() {
+	local hook_file="$1/hook_toggle"
+	local val=""
+
+	[ -r "$hook_file" ] || return 1
+	val="$(tr -d ' \t\r\n' <"$hook_file" 2>/dev/null)" || return 1
+	case "$val" in
+	1|enabled|enable|on) return 0 ;;
+	*) return 1 ;;
+	esac
+}
+
+_turboacc_hnat_disable_err_msg() {
+	case "$1" in
+	10) printf 'MediaTek HNAT debugfs hook_toggle is not available\n' ;;
+	11) printf 'failed to write MediaTek HNAT hook_toggle=0\n' ;;
+	14) printf 'failed to disable HNAT IPv6 setting\n' ;;
+	15) printf 'HNAT disabled, but RTL8_4 NPU offload could not be confirmed disarmed\n' ;;
+	16) printf 'failed to confirm MediaTek HNAT hook_toggle disabled\n' ;;
+	17) printf 'failed to confirm MediaTek HNAT hook_toggle enabled\n' ;;
+	75) printf 'HNAT/QDMA shared lock busy or unavailable; runtime update deferred\n' ;;
+	*)  printf 'failed disabling MediaTek HNAT runtime settings\n' ;;
+	esac
 }
 
 _disable_hnat_runtime_locked() {
 	local hnat_path="$1"
+	local rtl84_rc=0 hook_rc=0 setting_rc=0
 
-	[ -w "$hnat_path/hook_toggle" ] && echo "0" >"$hnat_path/hook_toggle" 2>/dev/null
-	[ -w "$hnat_path/hnat_setting" ] && echo "8 0" >"$hnat_path/hnat_setting" 2>/dev/null
+	if ! hnat_module_loaded; then
+		return 0
+	fi
+
+	_disarm_rtl84_runtime_locked "$hnat_path" || rtl84_rc=15
+	if [ ! -e "$hnat_path/hook_toggle" ] || [ ! -w "$hnat_path/hook_toggle" ]; then
+		hook_rc=10
+	elif ! echo "0" >"$hnat_path/hook_toggle" 2>/dev/null; then
+		hook_rc=11
+	elif ! _turboacc_hook_confirmed_disabled "$hnat_path"; then
+		hook_rc=16
+	fi
+	if [ -w "$hnat_path/hnat_setting" ]; then
+		hwrite "$hnat_path/hnat_setting" "8 0" || setting_rc=14
+	fi
+
+	if [ "$rtl84_rc" -ne 0 ] && [ "$hook_rc" -ne 0 ]; then
+		logger -t turboacc "ERROR: $(_turboacc_hnat_disable_err_msg 15) (also hook_toggle failed rc=${hook_rc})"
+	fi
+	[ "$hook_rc" -eq 0 ] || return "$hook_rc"
+	[ "$rtl84_rc" -eq 0 ] || return "$rtl84_rc"
+	[ "$setting_rc" -eq 0 ] || return "$setting_rc"
+	return 0
 }
 
 disable_hnat_runtime() {
@@ -93,37 +615,119 @@ _enable_hnat_runtime_locked() {
 	local enable_val="$2"
 	local v6_val="$3"
 	local bind_rate="$4"
-
-	[ -w "$hnat_path/hook_toggle" ] || return 10
-	echo "$enable_val" >"$hnat_path/hook_toggle" 2>/dev/null || return 11
+	local rtl84_rc=0 hook_rc=0 setting_rc=0
 
 	if _uci_bool_enabled "$enable_val"; then
+		[ -e "$hnat_path/hook_toggle" ] && [ -w "$hnat_path/hook_toggle" ] || return 10
+		# Write hnat_setting (accounting ipv6_en + bind_rate) before enabling hook_toggle
+		# so initial PPE binding uses the configured threshold. On reload_service(), if
+		# "8 $v6_val" succeeds and "11 $bind_rate" returns rc=13, hook_toggle remains 1.
 		if [ -w "$hnat_path/hnat_setting" ]; then
 			hwrite "$hnat_path/hnat_setting" "8 $v6_val" || return 12
 			hwrite "$hnat_path/hnat_setting" "11 $bind_rate" || return 13
+		else
+			logger -t turboacc "WARNING: $hnat_path/hnat_setting is missing or not writable; skipping IPv6/bind-rate settings"
 		fi
-	else
-		if [ -w "$hnat_path/hnat_setting" ]; then
-			hwrite "$hnat_path/hnat_setting" "8 0" || return 14
-		fi
+		echo "1" >"$hnat_path/hook_toggle" 2>/dev/null || return 11
+		_turboacc_hook_confirmed_enabled "$hnat_path" || return 17
+		return 0
 	fi
 
+	_disarm_rtl84_runtime_locked "$hnat_path" || rtl84_rc=15
+	if [ ! -e "$hnat_path/hook_toggle" ] || [ ! -w "$hnat_path/hook_toggle" ]; then
+		hook_rc=10
+	elif ! echo "0" >"$hnat_path/hook_toggle" 2>/dev/null; then
+		hook_rc=11
+	elif ! _turboacc_hook_confirmed_disabled "$hnat_path"; then
+		hook_rc=16
+	fi
+	if [ -w "$hnat_path/hnat_setting" ]; then
+		hwrite "$hnat_path/hnat_setting" "8 0" || setting_rc=14
+	fi
+
+	if [ "$rtl84_rc" -ne 0 ] && [ "$hook_rc" -ne 0 ]; then
+		logger -t turboacc "ERROR: $(_turboacc_hnat_disable_err_msg 15) (also hook_toggle failed rc=${hook_rc})"
+	fi
+	[ "$hook_rc" -eq 0 ] || return "$hook_rc"
+	[ "$rtl84_rc" -eq 0 ] || return "$rtl84_rc"
+	[ "$setting_rc" -eq 0 ] || return "$setting_rc"
 	return 0
+}
+
+_turboacc_parse_ms() {
+	local raw="$1" sec="0" frac=""
+
+	case "$raw" in
+	''|.*.*|*.*.*|*[!0-9.]*) return 1 ;;
+	*.*)
+		sec="${raw%%.*}"
+		frac="${raw#*.}"
+		[ -n "$sec" ] || sec="0"
+		[ -n "$frac" ] || return 1
+		;;
+	*)
+		sec="$raw"
+		;;
+	esac
+	case "$frac" in
+	'') frac="000" ;;
+	?) frac="${frac}00" ;;
+	??) frac="${frac}0" ;;
+	*) frac="$(printf '%.3s' "$frac")" ;;
+	esac
+	sec="${sec#"${sec%%[!0]*}"}"
+	[ -n "$sec" ] || sec="0"
+	[ "${#sec}" -le 6 ] || return 1
+	frac="${frac#"${frac%%[!0]*}"}"
+	[ -n "$frac" ] || frac="0"
+	printf '%d\n' "$((sec * 1000 + frac))"
+}
+
+_turboacc_sleep_ms() {
+	local ms="$1"
+	local ucode_bin="${TURBOACC_UCODE:-ucode}"
+
+	case "$ms" in
+	''|*[!0-9]*) return 1 ;;
+	esac
+	[ "$ms" -gt 0 ] || return 0
+	if [ -x "$ucode_bin" ] || command -v "$ucode_bin" >/dev/null 2>&1; then
+		"$ucode_bin" -e "sleep($ms)" >/dev/null 2>&1 && return 0
+	fi
+	return 1
+}
+
+_turboacc_hnat_debugfs_ready() {
+	local hnat_path="$1"
+
+	[ -d "$hnat_path" ] && return 0
+	[ -z "${TURBOACC_HNAT_PATH:-}" ] && [ -d "/sys/kernel/debug/mtk_ppe" ] && return 0
+	return 1
 }
 
 wait_hnat_debugfs() {
 	local hnat_path="${1:-$(resolve_hnat_path)}"
-	local i
+	local budget_ms="${TURBOACC_DEBUGFS_WAIT_MS:-2000}"
+	local step_ms="${TURBOACC_DEBUGFS_STEP_MS:-200}"
+	local remaining_ms want_ms
 
-	[ -n "${TURBOACC_HNAT_PATH:-}" ] && [ -d "$hnat_path" ] && return 0
+	budget_ms="$(_turboacc_parse_uint_clamped "${TURBOACC_DEBUGFS_WAIT_MS:-2000}" 2000 0 60000)"
+	step_ms="$(_turboacc_parse_uint_clamped "${TURBOACC_DEBUGFS_STEP_MS:-200}" 200 1 60000)"
+	remaining_ms="$budget_ms"
 
-	for i in 1 2 3 4 5 6 7 8 9 10; do
-		[ -d "$hnat_path" ] && return 0
-		[ -d "/sys/kernel/debug/mtk_ppe" ] && return 0
-		sleep 0.2
+	while [ "$remaining_ms" -gt 0 ]; do
+		_turboacc_hnat_debugfs_ready "$hnat_path" && return 0
+		want_ms="$step_ms"
+		[ "$want_ms" -gt "$remaining_ms" ] && want_ms="$remaining_ms"
+		if _turboacc_sleep_ms "$want_ms"; then
+			remaining_ms=$((remaining_ms - want_ms))
+		else
+			sleep 1
+			remaining_ms=$((remaining_ms - 1000))
+		fi
 	done
 
-	return 1
+	_turboacc_hnat_debugfs_ready "$hnat_path"
 }
 
 # busybox-safe debugfs mount check; avoids `mountpoint -q` which may be absent
@@ -161,8 +765,27 @@ write_service_status() {
 }
 
 turboacc_error() {
-	TURBOACC_START_ERROR="$1"
+	[ -n "${TURBOACC_START_ERROR:-}" ] || TURBOACC_START_ERROR="$1"
 	logger -t turboacc "ERROR: $1"
+}
+
+_turboacc_sync_mtk_qos() {
+	local qos_bin="${TURBOACC_MTK_QOS_BIN:-/usr/sbin/mtk-qos}"
+	local qos_err="" qos_rc=0
+
+	{ [ -n "${TURBOACC_MTK_QOS_BIN:-}" ] || [ -z "${TURBOACC_HNAT_PATH:-}" ]; } || return 0
+	[ -x "$qos_bin" ] || return 0
+
+	qos_err="$("$qos_bin" sync 2>&1 >/dev/null)" || qos_rc=$?
+	if [ "$qos_rc" -ne 0 ]; then
+		qos_err="$(printf '%s' "$qos_err" | awk 'NF {print; exit}')"
+		if [ -n "$qos_err" ]; then
+			logger -t turboacc "WARNING: mtk-qos sync failed (rc=$qos_rc: $qos_err)"
+		else
+			logger -t turboacc "WARNING: mtk-qos sync failed (rc=$qos_rc)"
+		fi
+	fi
+	return "$qos_rc"
 }
 
 has_nft_fullcone() {
@@ -193,12 +816,24 @@ nft_fullcone_active() {
 wait_nft_fullcone_inactive() {
 	local retries="${TURBOACC_WAIT_RETRIES:-30}"
 	local wait_sleep="${TURBOACC_WAIT_SLEEP:-0.1}"
-	local i=0
+	local step_ms remaining_ms want_ms
 
-	while [ "$i" -lt "$retries" ]; do
+	retries="$(_turboacc_parse_uint_clamped "${TURBOACC_WAIT_RETRIES:-30}" 30 0 600)"
+	step_ms="$(_turboacc_parse_ms "$wait_sleep")" || step_ms=100
+	step_ms="$(_turboacc_parse_uint_clamped "$step_ms" 100 1 10000)"
+	remaining_ms=$((retries * step_ms))
+
+	while [ "$remaining_ms" -gt 0 ]; do
 		nft_fullcone_active || return 0
-		sleep "$wait_sleep" 2>/dev/null || sleep 1
-		i=$((i + 1))
+		want_ms="$step_ms"
+		[ "$want_ms" -gt "$remaining_ms" ] && want_ms="$remaining_ms"
+		[ "$want_ms" -gt 0 ] || break
+		if _turboacc_sleep_ms "$want_ms"; then
+			remaining_ms=$((remaining_ms - want_ms))
+		else
+			sleep 1
+			remaining_ms=$((remaining_ms - 1000))
+		fi
 	done
 
 	! nft_fullcone_active
@@ -421,20 +1056,35 @@ sync_fw4_defaults() {
 		fw_action="start"
 	fi
 
-	fw_err="$("$fw_init" "$fw_action" 2>&1 >/dev/null)"
-	reload_rc=$?
+	if [ "$fw_init" = "/etc/init.d/firewall" ] && [ "$fw_action" = "start" ] && [ -x /sbin/fw4 ]; then
+		fw_err="$(/sbin/fw4 start 2>&1 >/dev/null)"
+		reload_rc=$?
+	else
+		fw_err="$("$fw_init" "$fw_action" 1000>&- 2>&1 >/dev/null)"
+		reload_rc=$?
+	fi
 	if [ "$reload_rc" -ne 0 ] && [ "$use_state_guard" -eq 1 ] && [ ! -f "$fw4_state" ] && [ "$fw_action" = "reload" ]; then
 		fw_action="start"
-		fw_err="$("$fw_init" start 2>&1 >/dev/null)"
-		reload_rc=$?
+		if [ "$fw_init" = "/etc/init.d/firewall" ] && [ -x /sbin/fw4 ]; then
+			fw_err="$(/sbin/fw4 start 2>&1 >/dev/null)"
+			reload_rc=$?
+		else
+			fw_err="$("$fw_init" start 1000>&- 2>&1 >/dev/null)"
+			reload_rc=$?
+		fi
 	fi
 	if [ "$reload_rc" -ne 0 ] && [ "$fw_retries" -gt 0 ] && { [ "$fw_init" = "/etc/init.d/firewall" ] || [ -n "${TURBOACC_FW_RELOAD_RETRIES:-}" ]; }; then
 		sleep "$fw_sleep" 2>/dev/null || sleep 1
 		if [ "$use_state_guard" -eq 1 ] && [ ! -f "$fw4_state" ]; then
 			fw_action="start"
 		fi
-		fw_err="$("$fw_init" "$fw_action" 2>&1 >/dev/null)"
-		reload_rc=$?
+		if [ "$fw_init" = "/etc/init.d/firewall" ] && [ "$fw_action" = "start" ] && [ -x /sbin/fw4 ]; then
+			fw_err="$(/sbin/fw4 start 2>&1 >/dev/null)"
+			reload_rc=$?
+		else
+			fw_err="$("$fw_init" "$fw_action" 1000>&- 2>&1 >/dev/null)"
+			reload_rc=$?
+		fi
 	fi
 
 	if [ "$reload_rc" -ne 0 ]; then
@@ -503,15 +1153,45 @@ stop_service() {
 	local fc_sysfs="${TURBOACC_FAST_CLASSIFIER_SYSFS:-/sys/fast_classifier}"
 	local nat_mode_file="${TURBOACC_NAT_MODE_FILE:-/proc/sys/net/netfilter/nf_conntrack_nat_mode}"
 	local fw4_error=""
+	local hnat_stop_error=""
+	local hnat_dis_rc=0
 	local fw4_policy_action="${TURBOACC_RESTART:-0}"
 
 	ensure_debugfs
 	hnat_path="$(resolve_hnat_path)"
 
-	# disable HNAT hook if still accessible
-	disable_hnat_runtime "$hnat_path"
-	if [ -z "${TURBOACC_HNAT_PATH:-}" ] && [ -x /usr/sbin/mtk-qos ]; then
-		/usr/sbin/mtk-qos sync >/dev/null 2>&1 || true
+	# disable HNAT hook if loaded
+	disable_hnat_runtime "$hnat_path" || hnat_dis_rc=$?
+	case "$hnat_dis_rc" in
+	129|130|143)
+		return "$hnat_dis_rc"
+		;;
+	esac
+	TURBOACC_RTL84_DISARM_RC="$hnat_dis_rc"
+	if [ "$hnat_dis_rc" -ne 0 ]; then
+		hnat_stop_error="$(_turboacc_hnat_disable_err_msg "$hnat_dis_rc")"
+		logger -t turboacc "ERROR: $hnat_stop_error"
+		case "$hnat_dis_rc" in
+		14) ;;
+		10|11|15|16|75)
+			TURBOACC_RTL84_DISARM_FAILED=1
+			;;
+		*)
+			_is_rtl84_default_board && TURBOACC_RTL84_DISARM_FAILED=1
+			;;
+		esac
+	fi
+	local skip_qos_sync=0
+	if [ "${TURBOACC_RESTART:-0}" = "1" ] || [ "${TURBOACC_SHUTDOWN:-0}" = "1" ] || \
+	   [ "$hnat_dis_rc" -eq 75 ] || [ "$hnat_dis_rc" -eq 15 ]; then
+		skip_qos_sync=1
+	elif _is_rtl84_default_board; then
+		case "$hnat_dis_rc" in
+		10|11|15|16) skip_qos_sync=1 ;;
+		esac
+	fi
+	if [ "$skip_qos_sync" -eq 0 ]; then
+		_turboacc_sync_mtk_qos || true
 	fi
 	if [ "$fw4_policy_action" != "1" ]; then
 		turboacc_fw4_stop_policy || fw4_error="$TURBOACC_START_ERROR"
@@ -537,8 +1217,14 @@ stop_service() {
 	sysctl -w net.ipv4.tcp_congestion_control=cubic >/dev/null 2>&1
 
 	logger -t turboacc "stopped"
-	if [ -n "$fw4_error" ]; then
+	if [ -n "$fw4_error" ] && [ -n "$hnat_stop_error" ]; then
+		write_service_status error "$fw4_error; $hnat_stop_error"
+		return 1
+	elif [ -n "$fw4_error" ]; then
 		write_service_status error "$fw4_error"
+		return 1
+	elif [ -n "$hnat_stop_error" ] && { [ "$fw4_policy_action" != "1" ] || [ "$hnat_dis_rc" -ne 14 ]; }; then
+		write_service_status error "$hnat_stop_error"
 		return 1
 	fi
 	write_service_status stopped ""
@@ -565,7 +1251,19 @@ _start_service_impl() {
 	local want_fw4_sw="0"
 	local fw4_rc=0
 	local fc_rc=0
+	local rtl84_rc=0
+	local hnat_lock_busy=0
+	local hnat_disarm_unconfirmed=0
+	local want_rtl84_autostart=0
 	inital_conf
+
+	case "${TURBOACC_RTL84_DISARM_RC:-0}" in
+	75) hnat_lock_busy=1 ;;
+	15) hnat_disarm_unconfirmed=1 ;;
+	10|11|16)
+		_is_rtl84_default_board && hnat_disarm_unconfirmed=1
+		;;
+	esac
 
 	# ---------- debugfs (required for HNAT knobs) ----------
 	ensure_debugfs
@@ -575,10 +1273,12 @@ _start_service_impl() {
 	case "$fastpath" in
 	"fast_classifier")
 		local fastpath_fc_br fastpath_fc_ipv6 fastpath_fc_pkts
+		local fc_was_loaded=0
 		config_get_bool fastpath_fc_br "config" "fastpath_fc_br" "0"
 		config_get_bool fastpath_fc_ipv6 "config" "fastpath_fc_ipv6" "0"
 		config_get fastpath_fc_pkts "config" "fastpath_fc_pkts" ""
 
+		module_loaded "fast_classifier" && fc_was_loaded=1
 		if ! ensure_kmod_loaded "fast_classifier" "fast-classifier"; then
 			turboacc_error "fast_classifier module is not available; keeping existing HNAT state"
 			return 1
@@ -588,34 +1288,61 @@ _start_service_impl() {
 			rmmod "shortcut_fe_cm" 2>/dev/null
 		fi
 
-		if hnat_module_loaded && [ -w "$hnat_path/hook_toggle" ]; then
-			disable_hnat_runtime "$hnat_path"
+		local hnat_dis_rc=0
+		if hnat_module_loaded; then
+			disable_hnat_runtime "$hnat_path" || hnat_dis_rc=$?
+			case "$hnat_dis_rc" in
+			129|130|143) return "$hnat_dis_rc" ;;
+			esac
+			if [ "$hnat_dis_rc" -ne 0 ]; then
+				turboacc_error "$(_turboacc_hnat_disable_err_msg "$hnat_dis_rc")"
+				rtl84_rc=1
+				case "$hnat_dis_rc" in
+				75) hnat_lock_busy=1 ;;
+				15) hnat_disarm_unconfirmed=1 ;;
+				10|11|16) _is_rtl84_default_board && hnat_disarm_unconfirmed=1 ;;
+				esac
+			else
+				hnat_lock_busy=0
+				hnat_disarm_unconfirmed=0
+			fi
 		fi
 
-		local fc_sysfs="${TURBOACC_FAST_CLASSIFIER_SYSFS:-/sys/fast_classifier}"
-		if [ -d "$fc_sysfs" ]; then
-			if [ -w "$fc_sysfs/skip_to_bridge_ingress" ]; then
-				echo "$fastpath_fc_br" >"$fc_sysfs/skip_to_bridge_ingress" 2>/dev/null || {
-					turboacc_error "failed to write $fc_sysfs/skip_to_bridge_ingress"
-					return 1
-				}
+		case "$hnat_dis_rc" in
+		0)
+			local fc_sysfs="${TURBOACC_FAST_CLASSIFIER_SYSFS:-/sys/fast_classifier}"
+			if [ -d "$fc_sysfs" ]; then
+				if [ -w "$fc_sysfs/skip_to_bridge_ingress" ]; then
+					echo "$fastpath_fc_br" >"$fc_sysfs/skip_to_bridge_ingress" 2>/dev/null || {
+						turboacc_error "failed to write $fc_sysfs/skip_to_bridge_ingress"
+						return 1
+					}
+				fi
+				if [ -n "$fastpath_fc_pkts" ] && [ -w "$fc_sysfs/offload_at_pkts" ]; then
+					echo "$fastpath_fc_pkts" >"$fc_sysfs/offload_at_pkts" 2>/dev/null || {
+						turboacc_error "failed to write $fc_sysfs/offload_at_pkts"
+						return 1
+					}
+				fi
 			fi
-			if [ -n "$fastpath_fc_pkts" ] && [ -w "$fc_sysfs/offload_at_pkts" ]; then
-				echo "$fastpath_fc_pkts" >"$fc_sysfs/offload_at_pkts" 2>/dev/null || {
-					turboacc_error "failed to write $fc_sysfs/offload_at_pkts"
-					return 1
-				}
-			fi
-		fi
 
-		if [ "$fastpath_fc_ipv6" -eq "1" ]; then
-			[ -e "/dev/sfe_ipv6" ] || mknod "/dev/sfe_ipv6" c "$(cat "/sys/sfe_ipv6/debug_dev" 2>/dev/null)" 0 2>/dev/null
-		else
-			[ ! -e "/dev/sfe_ipv6" ] || rm -f "/dev/sfe_ipv6"
-		fi
-		logger -t turboacc "engine=fast_classifier br=$fastpath_fc_br v6=$fastpath_fc_ipv6"
+			if [ "$fastpath_fc_ipv6" -eq "1" ]; then
+				[ -e "/dev/sfe_ipv6" ] || mknod "/dev/sfe_ipv6" c "$(cat "/sys/sfe_ipv6/debug_dev" 2>/dev/null)" 0 2>/dev/null
+			else
+				[ ! -e "/dev/sfe_ipv6" ] || rm -f "/dev/sfe_ipv6"
+			fi
+			logger -t turboacc "engine=fast_classifier br=$fastpath_fc_br v6=$fastpath_fc_ipv6"
+			;;
+		*)
+			if [ "$fc_was_loaded" = "0" ] && module_loaded "fast_classifier"; then
+				rmmod "fast_classifier" 2>/dev/null || true
+			fi
+			;;
+		esac
 		;;
 	"shortcut_fe_cm")
+		local sfe_was_loaded=0
+		module_loaded "shortcut_fe_cm" && sfe_was_loaded=1
 		if ! ensure_kmod_loaded "shortcut_fe_cm" "shortcut-fe-cm"; then
 			turboacc_error "shortcut_fe_cm module is not available; keeping existing HNAT state"
 			return 1
@@ -628,11 +1355,36 @@ _start_service_impl() {
 			rmmod "fast_classifier" 2>/dev/null
 		fi
 
-		if hnat_module_loaded && [ -w "$hnat_path/hook_toggle" ]; then
-			disable_hnat_runtime "$hnat_path"
+		local hnat_dis_rc=0
+		if hnat_module_loaded; then
+			disable_hnat_runtime "$hnat_path" || hnat_dis_rc=$?
+			case "$hnat_dis_rc" in
+			129|130|143) return "$hnat_dis_rc" ;;
+			esac
+			if [ "$hnat_dis_rc" -ne 0 ]; then
+				turboacc_error "$(_turboacc_hnat_disable_err_msg "$hnat_dis_rc")"
+				rtl84_rc=1
+				case "$hnat_dis_rc" in
+				75) hnat_lock_busy=1 ;;
+				15) hnat_disarm_unconfirmed=1 ;;
+				10|11|16) _is_rtl84_default_board && hnat_disarm_unconfirmed=1 ;;
+				esac
+			else
+				hnat_lock_busy=0
+				hnat_disarm_unconfirmed=0
+			fi
 		fi
 
-		logger -t turboacc "engine=shortcut_fe_cm"
+		case "$hnat_dis_rc" in
+		0)
+			logger -t turboacc "engine=shortcut_fe_cm"
+			;;
+		*)
+			if [ "$sfe_was_loaded" = "0" ] && module_loaded "shortcut_fe_cm"; then
+				rmmod "shortcut_fe_cm" 2>/dev/null || true
+			fi
+			;;
+		esac
 		;;
 	"mediatek_hnat")
 		local fc_sysfs="${TURBOACC_FAST_CLASSIFIER_SYSFS:-/sys/fast_classifier}"
@@ -645,55 +1397,107 @@ _start_service_impl() {
 			rmmod "shortcut_fe_cm" 2>/dev/null
 		fi
 
-		if ! hnat_module_loaded; then
-			if ! (try_modprobe "mtkhnat" || try_modprobe "mediatek_hnat"); then
-				turboacc_error "cannot load mtkhnat/mediatek_hnat module"
-				return 1
-			fi
-		fi
-
-		ensure_debugfs
-		wait_hnat_debugfs "$hnat_path" || \
-			logger -t turboacc "WARNING: $hnat_path not present after loading HNAT module"
-		hnat_path="$(resolve_hnat_path)"
-
-		local fastpath_mh_eth_hnat_v6="0" fastpath_mh_eth_hnat_bind_rate="5" fastpath_mh_sw_fallback="0"
-		if _uci_bool_enabled "$fastpath_mh_eth_hnat"; then
-			config_get_bool fastpath_mh_eth_hnat_v6 "config" "fastpath_mh_eth_hnat_v6" "1"
-			config_get fastpath_mh_eth_hnat_bind_rate "config" "fastpath_mh_eth_hnat_bind_rate" "5"
-			case "$fastpath_mh_eth_hnat_bind_rate" in
-			''|*[!0-9]*) fastpath_mh_eth_hnat_bind_rate="5" ;;
-			*)
-				if [ "$fastpath_mh_eth_hnat_bind_rate" -lt 1 ] || [ "$fastpath_mh_eth_hnat_bind_rate" -gt 30 ]; then
-					fastpath_mh_eth_hnat_bind_rate="5"
-				fi
-				;;
-			esac
-			config_get_bool fastpath_mh_sw_fallback "config" "fastpath_mh_sw_fallback" "1"
-			if _uci_bool_enabled "$fastpath_mh_sw_fallback"; then
-				want_fw4_sw="1"
-			fi
-		fi
-
-		local hnat_wr_rc=0
-		with_hnat_lock _enable_hnat_runtime_locked \
-			"$hnat_path" "$fastpath_mh_eth_hnat" \
-			"$fastpath_mh_eth_hnat_v6" "$fastpath_mh_eth_hnat_bind_rate" || hnat_wr_rc=$?
-		case "$hnat_wr_rc" in
-		0) ;;
-		10) turboacc_error "MediaTek HNAT debugfs hook_toggle is not available"; return 1 ;;
-		11) turboacc_error "failed to write MediaTek HNAT hook_toggle"; return 1 ;;
-		12) turboacc_error "failed to write HNAT IPv6 setting"; return 1 ;;
-		13) turboacc_error "failed to write HNAT bind-rate setting"; return 1 ;;
-		14) turboacc_error "failed to disable HNAT IPv6 setting"; return 1 ;;
-		*) turboacc_error "failed updating MediaTek HNAT runtime settings"; return 1 ;;
-		esac
-
-		if _uci_bool_enabled "$fastpath_mh_eth_hnat"; then
-			local bind_rate_log="$fastpath_mh_eth_hnat_bind_rate"
-			logger -t turboacc "engine=mediatek_hnat eth=$fastpath_mh_eth_hnat v6=$fastpath_mh_eth_hnat_v6 bind_rate=$bind_rate_log sw_fallback=$fastpath_mh_sw_fallback"
+		if ! hnat_module_loaded && ! (try_modprobe "mtkhnat" || try_modprobe "mediatek_hnat"); then
+			turboacc_error "cannot load mtkhnat/mediatek_hnat module"
+			rtl84_rc=1
 		else
-			logger -t turboacc "engine=mediatek_hnat eth=0 (Global HNAT/WHNAT hooks disabled by config)"
+			ensure_debugfs
+			wait_hnat_debugfs "$hnat_path" || \
+				logger -t turboacc "WARNING: $hnat_path not present after loading HNAT module"
+			hnat_path="$(resolve_hnat_path)"
+
+			local fastpath_mh_eth_hnat_v6="0" fastpath_mh_eth_hnat_bind_rate="5" fastpath_mh_sw_fallback="0" br_norm=""
+			if _uci_bool_enabled "$fastpath_mh_eth_hnat"; then
+				config_get_bool fastpath_mh_eth_hnat_v6 "config" "fastpath_mh_eth_hnat_v6" "1"
+				config_get fastpath_mh_eth_hnat_bind_rate "config" "fastpath_mh_eth_hnat_bind_rate" "5"
+				case "$fastpath_mh_eth_hnat_bind_rate" in
+				''|*[!0-9]*) fastpath_mh_eth_hnat_bind_rate="5" ;;
+				*)
+					br_norm="${fastpath_mh_eth_hnat_bind_rate#"${fastpath_mh_eth_hnat_bind_rate%%[!0]*}"}"
+					[ -n "$br_norm" ] || br_norm="0"
+					if [ "${#br_norm}" -gt 9 ] || [ "$br_norm" -lt 1 ] || [ "$br_norm" -gt 30 ]; then
+						fastpath_mh_eth_hnat_bind_rate="5"
+					else
+						fastpath_mh_eth_hnat_bind_rate="$br_norm"
+					fi
+					;;
+				esac
+				config_get_bool fastpath_mh_sw_fallback "config" "fastpath_mh_sw_fallback" "1"
+				if _uci_bool_enabled "$fastpath_mh_sw_fallback"; then
+					want_fw4_sw="1"
+				fi
+			fi
+
+			local hnat_wr_rc=0
+			local hnat_lock_mode="compat"
+			if _uci_bool_enabled "$fastpath_mh_eth_hnat" && [ "${TURBOACC_RTL84_DISARM_FAILED:-0}" = "1" ]; then
+				turboacc_error "skipping HNAT/RTL8_4 re-enable after failed HNAT disable during restart"
+				rtl84_rc=1
+			else
+				if _uci_bool_enabled "$fastpath_mh_eth_hnat" && _is_rtl84_default_board; then
+					hnat_lock_mode="strict_enable"
+				fi
+				_turboacc_with_hnat_lock_mode "$hnat_lock_mode" _enable_hnat_runtime_locked \
+					"$hnat_path" "$fastpath_mh_eth_hnat" \
+					"$fastpath_mh_eth_hnat_v6" "$fastpath_mh_eth_hnat_bind_rate" || hnat_wr_rc=$?
+				if _uci_bool_enabled "$fastpath_mh_eth_hnat"; then
+					case "$hnat_wr_rc" in
+					129|130|143) return "$hnat_wr_rc" ;;
+					0) ;;
+					10) turboacc_error "MediaTek HNAT debugfs hook_toggle is not available"; rtl84_rc=1 ;;
+					11) turboacc_error "failed to write MediaTek HNAT hook_toggle"; rtl84_rc=1 ;;
+					12) turboacc_error "failed to write HNAT IPv6 setting"; rtl84_rc=1 ;;
+					13) turboacc_error "failed to write HNAT bind-rate setting"; rtl84_rc=1 ;;
+					17) turboacc_error "$(_turboacc_hnat_disable_err_msg 17)"; rtl84_rc=1 ;;
+					75)
+						turboacc_error "$(_turboacc_hnat_disable_err_msg 75)"
+						rtl84_rc=1
+						hnat_lock_busy=1
+						;;
+					*) turboacc_error "failed updating MediaTek HNAT runtime settings"; rtl84_rc=1 ;;
+					esac
+				else
+					case "$hnat_wr_rc" in
+					129|130|143) return "$hnat_wr_rc" ;;
+					0)
+						hnat_lock_busy=0
+						hnat_disarm_unconfirmed=0
+						;;
+					10|11|14|15|16|75)
+						turboacc_error "$(_turboacc_hnat_disable_err_msg "$hnat_wr_rc")"
+						rtl84_rc=1
+						case "$hnat_wr_rc" in
+						75) hnat_lock_busy=1 ;;
+						15) hnat_disarm_unconfirmed=1 ;;
+						10|11|16) _is_rtl84_default_board && hnat_disarm_unconfirmed=1 ;;
+						esac
+						;;
+					*)
+						turboacc_error "failed disabling MediaTek HNAT runtime settings"
+						rtl84_rc=1
+						;;
+					esac
+				fi
+			fi
+
+			if _uci_bool_enabled "$fastpath_mh_eth_hnat"; then
+				if [ "${TURBOACC_RTL84_DISARM_FAILED:-0}" != "1" ] && [ "$hnat_wr_rc" -eq 0 ]; then
+					logger -t turboacc "engine=mediatek_hnat eth=$fastpath_mh_eth_hnat v6=$fastpath_mh_eth_hnat_v6 bind_rate=$fastpath_mh_eth_hnat_bind_rate sw_fallback=$fastpath_mh_sw_fallback"
+					want_rtl84_autostart=1
+				fi
+			else
+				case "$hnat_wr_rc" in
+				0)
+					logger -t turboacc "engine=mediatek_hnat eth=0 (Global HNAT/WHNAT hooks disabled by config)"
+					;;
+				14|15)
+					logger -t turboacc "engine=mediatek_hnat eth=0 (HNAT hook disabled; additional cleanup failed, rc=$hnat_wr_rc)"
+					;;
+				*)
+					logger -t turboacc "engine=mediatek_hnat eth=0 (HNAT disable requested; runtime state unconfirmed, rc=$hnat_wr_rc)"
+					;;
+				esac
+			fi
 		fi
 		;;
 	"none"|"disabled"|"")
@@ -706,13 +1510,42 @@ _start_service_impl() {
 		if module_loaded "shortcut_fe_cm"; then
 			rmmod "shortcut_fe_cm" 2>/dev/null
 		fi
-		if hnat_module_loaded && [ -w "$hnat_path/hook_toggle" ]; then
-			disable_hnat_runtime "$hnat_path"
+		local hnat_dis_rc=0
+		if hnat_module_loaded; then
+			disable_hnat_runtime "$hnat_path" || hnat_dis_rc=$?
+			case "$hnat_dis_rc" in
+			129|130|143) return "$hnat_dis_rc" ;;
+			esac
+			if [ "$hnat_dis_rc" -ne 0 ]; then
+				turboacc_error "$(_turboacc_hnat_disable_err_msg "$hnat_dis_rc")"
+				rtl84_rc=1
+				case "$hnat_dis_rc" in
+				75) hnat_lock_busy=1 ;;
+				15) hnat_disarm_unconfirmed=1 ;;
+				10|11|16) _is_rtl84_default_board && hnat_disarm_unconfirmed=1 ;;
+				esac
+			else
+				hnat_lock_busy=0
+				hnat_disarm_unconfirmed=0
+			fi
 		fi
-		logger -t turboacc "engine=none (no fastpath selected)"
+		case "$hnat_dis_rc" in
+		0)
+			logger -t turboacc "engine=none (no fastpath selected)"
+			;;
+		14|15)
+			logger -t turboacc "engine=none (HNAT hook disabled; additional cleanup failed, rc=$hnat_dis_rc)"
+			;;
+		*)
+			logger -t turboacc "engine=none (HNAT disable requested; runtime state unconfirmed, rc=$hnat_dis_rc)"
+			;;
+		esac
 		;;
 	*)
 		turboacc_error "unsupported fastpath; keeping existing HNAT state"
+		if [ "${TURBOACC_RESTART:-0}" = "1" ] && [ "$hnat_lock_busy" -eq 0 ] && [ "$hnat_disarm_unconfirmed" -eq 0 ]; then
+			_turboacc_sync_mtk_qos || true
+		fi
 		return 1
 		;;
 	esac
@@ -790,23 +1623,77 @@ _start_service_impl() {
 	esac
 
 	# ---------- TCP CCA ----------
-	local tcpcca
+	local tcpcca tcpcca_ok=0 tcpcca_avail=""
 	config_get tcpcca "config" "tcpcca" "cubic"
-	if [ -n "$tcpcca" ] && grep -qF "$tcpcca" /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null; then
+	if [ -n "$tcpcca" ]; then
+		case "$tcpcca" in
+		*[!A-Za-z0-9_-]*) ;;
+		*)
+			if [ -r /proc/sys/net/ipv4/tcp_available_congestion_control ]; then
+				tcpcca_avail="$(tr '\t\r\n' '   ' < /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null || true)"
+				case " $tcpcca_avail " in
+				*" $tcpcca "*) tcpcca_ok=1 ;;
+				esac
+			fi
+			;;
+		esac
+	fi
+	if [ "$tcpcca_ok" -eq 1 ]; then
 		sysctl -w "net.ipv4.tcp_congestion_control=$tcpcca" >/dev/null 2>&1 || \
 			logger -t turboacc "WARNING: failed to set tcp_congestion_control=$tcpcca"
 	else
 		logger -t turboacc "WARNING: tcpcca=$tcpcca not available, keeping current"
 	fi
 
-	[ "$fw4_rc" -eq 0 ] || return "$fw4_rc"
-	[ "$fc_rc" -eq 0 ] || return "$fc_rc"
-	if [ -z "${TURBOACC_HNAT_PATH:-}" ] && [ -x /usr/sbin/mtk-qos ]; then
-		/usr/sbin/mtk-qos sync >/dev/null 2>&1 || true
+	if [ "$fw4_rc" -ne 0 ] || [ "$fc_rc" -ne 0 ] || [ "$rtl84_rc" -ne 0 ]; then
+		if [ "$hnat_lock_busy" -eq 0 ] && [ "$hnat_disarm_unconfirmed" -eq 0 ]; then
+			_turboacc_sync_mtk_qos || true
+		fi
+		[ "$fw4_rc" -eq 0 ] || return "$fw4_rc"
+		[ "$fc_rc" -eq 0 ] || return "$fc_rc"
+		return "$rtl84_rc"
+	fi
+
+	# Deferred auto_start runs strictly after fullcone/fw4/tcpcca succeed (outside fd 9).
+	if [ "$want_rtl84_autostart" -eq 1 ] && _is_rtl84_default_board; then
+		local rtl84_init="${TURBOACC_RTL84_INIT:-/etc/init.d/mtk-npu-rtl84}"
+		local rtl84_err="" rtl84_auto_rc=0
+		if ! _has_hnat_lock_support; then
+			logger -t turboacc "WARNING: flock or HNAT/QDMA lock unavailable; refusing lockless RTL8_4 auto_start"
+		elif [ -x "$rtl84_init" ] && "$rtl84_init" enabled >/dev/null 2>&1; then
+			if [ -n "${TURBOACC_RTL84_WAIT_SECS:-}" ]; then
+				rtl84_err="$(RTL84_WAIT_SECS="$TURBOACC_RTL84_WAIT_SECS" "$rtl84_init" auto_start 2>&1 >/dev/null)" || rtl84_auto_rc=$?
+			else
+				rtl84_err="$("$rtl84_init" auto_start 2>&1 >/dev/null)" || rtl84_auto_rc=$?
+			fi
+			if [ "$rtl84_auto_rc" -ne 0 ]; then
+				rtl84_err="$(printf '%s' "$rtl84_err" | awk 'NF {print; exit}')"
+				if [ -n "$rtl84_err" ]; then
+					logger -t turboacc "WARNING: mtk-npu-rtl84 auto_start failed (rc=$rtl84_auto_rc: $rtl84_err)"
+				else
+					logger -t turboacc "WARNING: mtk-npu-rtl84 auto_start failed (rc=$rtl84_auto_rc)"
+				fi
+			fi
+		fi
+	fi
+
+	if [ "$hnat_lock_busy" -eq 0 ] && [ "$hnat_disarm_unconfirmed" -eq 0 ]; then
+		_turboacc_sync_mtk_qos || true
 	fi
 	if [ "$want_fw4_sw" = "1" ]; then
 		local vpn_hp="${TURBOACC_VPN_HOTPLUG:-/etc/hotplug.d/net/40-turboacc-vpn-flowtable}"
-		[ -x "$vpn_hp" ] && "$vpn_hp" sync >/dev/null 2>&1 || true
+		local vpn_err="" vpn_rc=0
+		if [ -x "$vpn_hp" ]; then
+			vpn_err="$("$vpn_hp" sync 2>&1 >/dev/null)" || vpn_rc=$?
+			if [ "$vpn_rc" -ne 0 ]; then
+				vpn_err="$(printf '%s' "$vpn_err" | awk 'NF {print; exit}')"
+				if [ -n "$vpn_err" ]; then
+					logger -t turboacc "WARNING: 40-turboacc-vpn-flowtable sync failed (rc=$vpn_rc: $vpn_err)"
+				else
+					logger -t turboacc "WARNING: 40-turboacc-vpn-flowtable sync failed (rc=$vpn_rc)"
+				fi
+			fi
+		fi
 	fi
 	logger -t turboacc "started (fastpath=$fastpath fullcone=$fullcone tcpcca=$tcpcca)"
 }
@@ -828,15 +1715,35 @@ start_service() {
 	return "$rc"
 }
 
+boot() {
+	TURBOACC_RTL84_WAIT_SECS=0 start "$@"
+}
+
+shutdown() {
+	TURBOACC_SHUTDOWN=1 stop "$@"
+}
+
 reload_service() {
 	start_service "$@"
 }
 
 restart() {
-	trap '' TERM
+	local snap="" ign_hup=0 ign_int=0 ign_term=0
 	local TURBOACC_RESTART=1
+	local TURBOACC_RTL84_DISARM_FAILED=0
+	local TURBOACC_RTL84_DISARM_RC=0
+
+	snap="$(trap 2>/dev/null || true)"
+	_turboacc_is_sig_ignored_in_snap "$snap" HUP && ign_hup=1
+	_turboacc_is_sig_ignored_in_snap "$snap" INT && ign_int=1
+	_turboacc_is_sig_ignored_in_snap "$snap" TERM && ign_term=1
+	trap '' TERM INT HUP
+	_TURBOACC_IN_RESTART_STOP=1
 	stop "$@"
-	trap - TERM
+	_TURBOACC_IN_RESTART_STOP=0
+	[ "$ign_hup" -eq 0 ] && trap - HUP
+	[ "$ign_int" -eq 0 ] && trap - INT
+	[ "$ign_term" -eq 0 ] && trap - TERM
 	start "$@"
 }
 

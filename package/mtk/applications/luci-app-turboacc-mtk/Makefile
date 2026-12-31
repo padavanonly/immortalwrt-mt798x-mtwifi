@@ -6,7 +6,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-turboacc-mtk
-PKG_RELEASE:=24
+PKG_RELEASE:=25
 PKG_LICENSE:=GPL-3.0-only
 
 LUCI_TITLE:=LuCI support for MTK HNAT
@@ -14,6 +14,7 @@ LUCI_DEPENDS:= \
 	@!TARGET_mediatek_filogic \
 	+luci-base \
 	+rpcd \
+	+flock \
 	+firewall4 \
 	+ip \
 	+kmod-mediatek_hnat \
@@ -50,8 +51,6 @@ if [ -z "$$IPKG_INSTROOT" ]; then
 	done
 	rm -rf /tmp/luci-modulecache/ /var/luci-modulecache/
 	rm -f /tmp/luci-indexcache /tmp/luci-indexcache.* /var/luci-indexcache.* 2>/dev/null
-	[ -x /etc/init.d/turboacc ] && /etc/init.d/turboacc enable >/dev/null 2>&1 || true
-	[ -x /etc/init.d/turboacc ] && /etc/init.d/turboacc restart >/dev/null 2>&1 || true
 	[ -x /etc/init.d/rpcd ] && /etc/init.d/rpcd reload >/dev/null 2>&1 || true
 fi
 exit 0

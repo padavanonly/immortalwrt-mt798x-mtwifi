@@ -14,6 +14,24 @@
 'require tools.firewall as fwtool';
 'require tools.widgets as widgets';
 
+function uciBoolEnabled(value, defVal) {
+	var v = value == null ? '' : String(value).replace(/^\s+|\s+$/g, '').toLowerCase();
+	if (v === '')
+		return !!defVal;
+	if (v === '1' || v === 'on' || v === 'true' || v === 'yes' || v === 'enabled')
+		return true;
+	if (v === '0' || v === 'off' || v === 'false' || v === 'no' || v === 'disabled')
+		return false;
+	return !!defVal;
+}
+
+function effectiveEthHnat(section_id) {
+	var legacy = uci.get('turboacc', section_id, 'fastpath_mh_hnat');
+	if (legacy != null && String(legacy).replace(/^\s+|\s+$/g, '') !== '')
+		return uciBoolEnabled(legacy, true);
+	return uciBoolEnabled(uci.get('turboacc', section_id, 'fastpath_mh_eth_hnat'), true);
+}
+
 return view.extend({
 	callConntrackHelpers: rpc.declare({
 		object: 'luci',
@@ -40,16 +58,16 @@ return view.extend({
 
 	buildTurboaccSummarySection: function() {
 		var fastpath = uci.get('turboacc', 'config', 'fastpath') || 'none';
-		var ethHnat = uci.get('turboacc', 'config', 'fastpath_mh_eth_hnat');
-		var swFallback = uci.get('turboacc', 'config', 'fastpath_mh_sw_fallback');
+		var ethHnatEnabled = effectiveEthHnat('config');
+		var swFallbackEnabled = uciBoolEnabled(uci.get('turboacc', 'config', 'fastpath_mh_sw_fallback'), true);
 		var fullcone = uci.get('turboacc', 'config', 'fullcone') || '0';
-		var fullcone6 = uci.get('turboacc', 'config', 'fullcone6') || '0';
+		var fullcone6Enabled = uciBoolEnabled(uci.get('turboacc', 'config', 'fullcone6'), false);
 
 		var offloadLabel;
 		if (fastpath === 'mediatek_hnat') {
-			offloadLabel = (ethHnat === '0')
+			offloadLabel = !ethHnatEnabled
 				? _('MediaTek HNAT (disabled)')
-				: ((swFallback === '0')
+				: (!swFallbackEnabled
 					? _('MediaTek HNAT (hardware only)')
 					: _('MediaTek HNAT + software flowtable fallback'));
 		} else if (fastpath === 'fast_classifier') {
@@ -64,7 +82,7 @@ return view.extend({
 
 		var fcLabel;
 		if (fullcone === '1') {
-			fcLabel = (fullcone6 === '1')
+			fcLabel = fullcone6Enabled
 				? _('NFT_FULLCONE_NAT (IPv4 + IPv6)')
 				: _('NFT_FULLCONE_NAT (IPv4 only)');
 		} else if (fullcone === '2') {
