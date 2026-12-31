@@ -28,9 +28,19 @@ STATE_FILE="${MTK_QOS_STATE_FILE:-$RUN_DIR/state}"
 LAST_APPLY_FILE="${MTK_QOS_LAST_APPLY_FILE:-$RUN_DIR/last_apply}"
 PENDING_APPLY_FILE="${MTK_QOS_PENDING_APPLY_FILE:-$RUN_DIR/pending_apply}"
 CAKE_PENDING_FILE="${MTK_QOS_CAKE_PENDING_FILE:-$RUN_DIR/cake_pending}"
+CLEANUP_PENDING_FILE="${MTK_QOS_CLEANUP_PENDING_FILE:-$RUN_DIR/cleanup_pending}"
+TURBOACC_INIT_BIN="${TURBOACC_INIT_BIN:-$INITD_DIR/turboacc}"
+TURBOACC_STATUS_FILE="${MTK_QOS_TURBOACC_STATUS:-/var/run/turboacc.status}"
 IFB_DEV="${MTK_QOS_IFB_DEV:-ifb4mtkqos}"
 CAKE_FILTER_PREF="${MTK_QOS_CAKE_FILTER_PREF:-49100}"
 CAKE_FILTER_HANDLE="${MTK_QOS_CAKE_FILTER_HANDLE:-0x4d54}"
+
+MTK_QOS_DEFERRED=0
+_MTK_QOS_SIG_DEPTH=0
+_MTK_QOS_DEFERRED_RC=0
+_MTK_QOS_IGN_HUP=0
+_MTK_QOS_IGN_INT=0
+_MTK_QOS_IGN_TERM=0
 
 log_msg() {
 	logger -t mtk-qos "$*" 2>/dev/null || true
@@ -52,10 +62,268 @@ is_uint() {
 	esac
 }
 
+normalize_uint() {
+	local val="${1:-}"
+	case "$val" in
+		''|*[!0-9]*) return 1 ;;
+	esac
+	val="${val#"${val%%[!0]*}"}"
+	[ -n "$val" ] || val="0"
+	[ "${#val}" -le 9 ] || return 1
+	printf '%s\n' "$val"
+}
+
 in_range() {
-	local val="$1" min="$2" max="$3"
-	is_uint "$val" || return 1
+	local val="" min="$2" max="$3"
+	val="$(normalize_uint "${1:-}")" || return 1
 	[ "$val" -ge "$min" ] && [ "$val" -le "$max" ]
+}
+
+_mtk_qos_is_sig_ignored_in_snap() {
+	local snap="$1" sig="$2" line="" rest=""
+	local nl="
+"
+	rest="${snap}${nl}"
+	while [ -n "$rest" ]; do
+		line="${rest%%"$nl"*}"
+		rest="${rest#*"$nl"}"
+		case "$line" in
+		"trap -- '' ${sig}"|"trap -- '' SIG${sig}"|"trap '' ${sig}"|"trap '' SIG${sig}")
+			return 0
+			;;
+		"trap -- '' "*|"trap '' "*)
+			case " ${line#*"'' "} " in
+			*" ${sig} "*|*" SIG${sig} "*) return 0 ;;
+			esac
+			;;
+		esac
+	done
+	return 1
+}
+
+_mtk_qos_enter_defer() {
+	local snap=""
+
+	if [ "$_MTK_QOS_SIG_DEPTH" -eq 0 ]; then
+		_MTK_QOS_DEFERRED_RC=0
+		_MTK_QOS_IGN_HUP=0
+		_MTK_QOS_IGN_INT=0
+		_MTK_QOS_IGN_TERM=0
+		snap="$(trap 2>/dev/null || true)"
+		_mtk_qos_is_sig_ignored_in_snap "$snap" HUP && _MTK_QOS_IGN_HUP=1
+		_mtk_qos_is_sig_ignored_in_snap "$snap" INT && _MTK_QOS_IGN_INT=1
+		_mtk_qos_is_sig_ignored_in_snap "$snap" TERM && _MTK_QOS_IGN_TERM=1
+		[ "$_MTK_QOS_IGN_HUP" -eq 0 ] && trap '[ "$_MTK_QOS_DEFERRED_RC" -ne 0 ] || _MTK_QOS_DEFERRED_RC=129' HUP
+		[ "$_MTK_QOS_IGN_INT" -eq 0 ] && trap '[ "$_MTK_QOS_DEFERRED_RC" -ne 0 ] || _MTK_QOS_DEFERRED_RC=130' INT
+		[ "$_MTK_QOS_IGN_TERM" -eq 0 ] && trap '[ "$_MTK_QOS_DEFERRED_RC" -ne 0 ] || _MTK_QOS_DEFERRED_RC=143' TERM
+	fi
+	_MTK_QOS_SIG_DEPTH=$((_MTK_QOS_SIG_DEPTH + 1))
+}
+
+_mtk_qos_restore_signals() {
+	[ "$_MTK_QOS_IGN_HUP" -eq 0 ] && trap - HUP
+	[ "$_MTK_QOS_IGN_INT" -eq 0 ] && trap - INT
+	[ "$_MTK_QOS_IGN_TERM" -eq 0 ] && trap - TERM
+}
+
+_mtk_qos_leave_defer() {
+	if [ "$_MTK_QOS_SIG_DEPTH" -gt 0 ]; then
+		_MTK_QOS_SIG_DEPTH=$((_MTK_QOS_SIG_DEPTH - 1))
+	fi
+	if [ "$_MTK_QOS_SIG_DEPTH" -eq 0 ]; then
+		_mtk_qos_restore_signals
+	fi
+}
+
+atomic_write_file() {
+	local target="$1" content="$2" dir="" tmp="" snap="" ign_hup=0 ign_int=0 ign_term=0
+	dir="$(dirname "$target")"
+	mkdir -p "$dir" 2>/dev/null || return 1
+	tmp="${target}.tmp.$$"
+	snap="$(trap 2>/dev/null || true)"
+	_mtk_qos_is_sig_ignored_in_snap "$snap" HUP && ign_hup=1
+	_mtk_qos_is_sig_ignored_in_snap "$snap" INT && ign_int=1
+	_mtk_qos_is_sig_ignored_in_snap "$snap" TERM && ign_term=1
+	[ "$ign_hup" -eq 0 ] && trap 'rm -f "$tmp" 2>/dev/null; trap - HUP; exit 129' HUP
+	[ "$ign_int" -eq 0 ] && trap 'rm -f "$tmp" 2>/dev/null; trap - INT; exit 130' INT
+	[ "$ign_term" -eq 0 ] && trap 'rm -f "$tmp" 2>/dev/null; trap - TERM; exit 143' TERM
+
+	if ! { printf '%s' "$content" > "$tmp"; } 2>/dev/null || ! mv -f "$tmp" "$target" 2>/dev/null; then
+		rm -f "$tmp" 2>/dev/null || true
+		[ "$ign_hup" -eq 0 ] && trap - HUP
+		[ "$ign_int" -eq 0 ] && trap - INT
+		[ "$ign_term" -eq 0 ] && trap - TERM
+		return 1
+	fi
+	[ "$ign_hup" -eq 0 ] && trap - HUP
+	[ "$ign_int" -eq 0 ] && trap - INT
+	[ "$ign_term" -eq 0 ] && trap - TERM
+	return 0
+}
+
+_is_rtl84_default_board() {
+	local board="${MTK_QOS_BOARD_NAME:-}"
+	if [ -z "$board" ]; then
+		if ! command -v board_name >/dev/null 2>&1 && [ -r /lib/functions.sh ]; then
+			. /lib/functions.sh
+		fi
+		if command -v board_name >/dev/null 2>&1; then
+			board="$(board_name 2>/dev/null)"
+		fi
+	fi
+	[ "$board" = "tplink,tl-7dr7299-v1-dsa" ]
+}
+
+_mtk_qos_parse_u32_hex_or_dec() {
+	local v="$1" h="" hi="" lo=""
+	case "$v" in
+	0x*|0X*)
+		h="${v#??}"
+		[ -n "$h" ] && [ "${#h}" -le 8 ] || return 1
+		case "$h" in *[!0-9a-fA-F]*) return 1 ;; esac
+		printf '%d' "$((0x$h))" 2>/dev/null || return 1
+		;;
+	''|*[!0-9]*) return 1 ;;
+	*)
+		v="${v#"${v%%[!0]*}"}"
+		[ -n "$v" ] || v="0"
+		[ "${#v}" -le 10 ] || return 1
+		if [ "${#v}" -eq 10 ]; then
+			hi="${v%?}"
+			lo="${v#?????????}"
+			if [ "$hi" -gt 429496729 ] || { [ "$hi" -eq 429496729 ] && [ "$lo" -gt 5 ]; }; then
+				return 1
+			fi
+		fi
+		printf '%s\n' "$v"
+		;;
+	esac
+}
+
+_mtk_qos_rtl84_confirmed_disabled() {
+	local status_file="$HNAT_DIR/rtl84_status"
+	local raw="" rc=0 rem="" line="" k="" rest="" v="" seen_keys=" " req_cnt=0 norm=""
+	local st_req="" st_eff="" st_state="" st_det="" st_att="" st_pend=""
+	local st_fw_known="" st_fw_sync="" st_tx="" st_rx="" st_fport="" st_cache=""
+	local nl="
+"
+	local cr=""
+	cr="$(printf '\r')"
+
+	[ -r "$status_file" ] || return 1
+	raw="$(cat "$status_file" 2>/dev/null; rc=$?; printf 'X'; exit "$rc")" || return 1
+	raw="${raw%X}"
+	[ -n "$raw" ] || return 1
+	case "$raw" in *"$nl") ;; *) return 1 ;; esac
+
+	rem="$raw"
+	while [ -n "$rem" ]; do
+		line="${rem%%"$nl"*}"
+		rem="${rem#*"$nl"}"
+		case "$line" in *"$cr"*) return 1 ;; esac
+		line="${line#"${line%%[! 	]*}"}"
+		line="${line%"${line##*[! 	]}"}"
+		[ -n "$line" ] || return 1
+		k="${line%%[ 	]*}"
+		rest="${line#"$k"}"
+		[ -n "$rest" ] || return 1
+		v="${rest#"${rest%%[! 	]*}"}"
+		[ -n "$k" ] && [ -n "$v" ] || return 1
+		case "$v" in *" "*|*"	"*) return 1 ;; esac
+		case "$k" in ''|*[!A-Za-z0-9_-]*) return 1 ;; esac
+		case "$seen_keys" in *" $k "*) return 1 ;; esac
+		seen_keys="${seen_keys}${k} "
+
+		case "$k" in
+		requested_mode)
+			norm="$(_mtk_qos_parse_u32_hex_or_dec "$v")" || return 1
+			st_req="$norm"; req_cnt=$((req_cnt + 1)) ;;
+		effective_mode)
+			norm="$(_mtk_qos_parse_u32_hex_or_dec "$v")" || return 1
+			st_eff="$norm"; req_cnt=$((req_cnt + 1)) ;;
+		state)
+			case "$v" in DISABLED|STARTING|ACTIVE|DRAINING|RECOVERING|FAULTED) ;; *) return 1 ;; esac
+			st_state="$v"; req_cnt=$((req_cnt + 1)) ;;
+		detaching)
+			case "$v" in 0|1) ;; *) return 1 ;; esac
+			st_det="$v"; req_cnt=$((req_cnt + 1)) ;;
+		attaching)
+			case "$v" in 0|1) ;; *) return 1 ;; esac
+			st_att="$v"; req_cnt=$((req_cnt + 1)) ;;
+		tx_fw_disable_pending)
+			case "$v" in 0|1) ;; *) return 1 ;; esac
+			st_pend="$v"; req_cnt=$((req_cnt + 1)) ;;
+		fw_flags_known)
+			case "$v" in 0|1) ;; *) return 1 ;; esac
+			st_fw_known="$v"; req_cnt=$((req_cnt + 1)) ;;
+		fw_sync_pending)
+			case "$v" in 0|1) ;; *) return 1 ;; esac
+			st_fw_sync="$v"; req_cnt=$((req_cnt + 1)) ;;
+		tx_armed)
+			case "$v" in 0|1) ;; *) return 1 ;; esac
+			st_tx="$v"; req_cnt=$((req_cnt + 1)) ;;
+		rx_armed)
+			case "$v" in 0|1) ;; *) return 1 ;; esac
+			st_rx="$v"; req_cnt=$((req_cnt + 1)) ;;
+		rx_fport)
+			case "$v" in TDMA|PDMA|DROP|PPE|PPE1|PPE2|N/A|OTHER) ;; *) return 1 ;; esac
+			st_fport="$v"; req_cnt=$((req_cnt + 1)) ;;
+		ppe_cache_pending)
+			case "$v" in 0|1) ;; *) return 1 ;; esac
+			st_cache="$v"; req_cnt=$((req_cnt + 1)) ;;
+		esac
+	done
+
+	[ "$req_cnt" -eq 12 ] || return 1
+	[ "$st_req" = "0" ] && [ "$st_eff" = "0" ] && \
+	[ "$st_state" = "DISABLED" ] && [ "$st_det" = "0" ] && \
+	[ "$st_att" = "0" ] && [ "$st_pend" = "0" ] && \
+	[ "$st_fw_known" = "1" ] && [ "$st_fw_sync" = "0" ] && \
+	[ "$st_tx" = "0" ] && [ "$st_rx" = "0" ] || return 1
+	case "$st_fport" in
+	PDMA|DROP|PPE|PPE1|PPE2) return 0 ;;
+	*) return 1 ;;
+	esac
+}
+
+_mtk_qos_rtl84_gate_ok() {
+	local hook_on="$1"
+	_is_rtl84_default_board || return 0
+	[ "$hook_on" = "1" ] && return 0
+	if [ -e "$HNAT_DIR/rtl84_status" ] || [ -d "$SYS_MOD/mtkhnat" ]; then
+		_mtk_qos_rtl84_confirmed_disabled || return 1
+	fi
+	return 0
+}
+
+_mtk_qos_should_defer_to_turboacc() {
+	local hook_on="$1" st="" fp="" hnat_en=""
+	[ "$hook_on" = "1" ] || return 1
+	[ -x "$TURBOACC_INIT_BIN" ] || return 1
+	"$TURBOACC_INIT_BIN" enabled >/dev/null 2>&1 || return 1
+	if [ -e "$TURBOACC_STATUS_FILE" ]; then
+		st="$(sed -n 's/^state=//p' "$TURBOACC_STATUS_FILE" 2>/dev/null | head -n 1 | tr -d ' \t\r\n')"
+		[ "$st" = "starting" ] || return 1
+	fi
+	fp="$(uci_get turboacc.config.fastpath)"
+	[ -n "$fp" ] || fp="none"
+	case "$fp" in
+	none|disabled)
+		return 0
+		;;
+	mediatek_hnat)
+		hnat_en="$(uci_get turboacc.config.fastpath_mh_hnat)"
+		[ -n "$hnat_en" ] || hnat_en="$(uci_get turboacc.config.fastpath_mh_eth_hnat)"
+		[ -n "$hnat_en" ] || hnat_en="1"
+		case "$hnat_en" in
+		1|on|true|yes|enabled) return 1 ;;
+		*) return 0 ;;
+		esac
+		;;
+	*)
+		return 0
+		;;
+	esac
 }
 
 debugfs_write() {
@@ -200,7 +468,7 @@ detect_wan_devs() {
 	local cfg_if="${1:-auto}" out="" dev lower d iface status
 
 	if [ -n "$cfg_if" ] && [ "$cfg_if" != "auto" ]; then
-		for d in $(printf '%s' "$cfg_if" | tr ',' ' '); do
+		for d in $(printf '%s' "$cfg_if" | tr -d '\r' | tr ',' ' '); do
 			out="$(append_unique_dev "$out" "$d")"
 			for lower in $(resolve_pppoe_lower_dev "$d"); do
 				out="$(append_unique_dev "$out" "$lower")"
@@ -212,13 +480,13 @@ detect_wan_devs() {
 	fi
 
 	if command -v "$IP_BIN" >/dev/null 2>&1; then
-		for d in $("$IP_BIN" -4 route show default 2>/dev/null | awk '{for (i=1;i<=NF;i++) if ($i=="dev") print $(i+1)}'); do
+		for d in $("$IP_BIN" -4 route show default 2>/dev/null | tr -d '\r' | awk '{for (i=1;i<=NF;i++) if ($i=="dev") print $(i+1)}'); do
 			out="$(append_unique_dev "$out" "$d")"
 			for lower in $(resolve_pppoe_lower_dev "$d"); do
 				out="$(append_unique_dev "$out" "$lower")"
 			done
 		done
-		for d in $("$IP_BIN" -6 route show default 2>/dev/null | awk '{for (i=1;i<=NF;i++) if ($i=="dev") print $(i+1)}'); do
+		for d in $("$IP_BIN" -6 route show default 2>/dev/null | tr -d '\r' | awk '{for (i=1;i<=NF;i++) if ($i=="dev") print $(i+1)}'); do
 			out="$(append_unique_dev "$out" "$d")"
 			for lower in $(resolve_pppoe_lower_dev "$d"); do
 				out="$(append_unique_dev "$out" "$lower")"
@@ -228,7 +496,7 @@ detect_wan_devs() {
 
 	if [ -z "$out" ] && command -v "$UBUS_BIN" >/dev/null 2>&1; then
 		for iface in wan wan6 USB USBv6 wan_5g wan6_5g wwan_5g wwan6_5g wwan_5g_0 wwan6_5g_0 wwan_5g_1 wwan6_5g_1 1_1 2_1 modem modem6; do
-			status="$("$UBUS_BIN" -t 2 call "network.interface.$iface" status 2>/dev/null)" || continue
+			status="$("$UBUS_BIN" -t 2 call "network.interface.$iface" status 2>/dev/null | tr -d '\r')" || continue
 			dev="$(printf '%s\n' "$status" | sed -n 's/.*"l3_device"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
 			[ -n "$dev" ] || dev="$(printf '%s\n' "$status" | sed -n 's/.*"device"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
 			out="$(append_unique_dev "$out" "$dev")"
@@ -312,21 +580,22 @@ calc_effective_bw() {
 }
 
 reset_all_qdma() {
-	local q=1
-	qdma_sch_write 2 "0 wrr 1000000"
-	qdma_sch_write 3 "0 wrr 1000000"
-	qdma_txq_write 0 "0 0 0 0 0 4 4"
+	local q=1 hw_rc=0
+	qdma_sch_write 2 "0 wrr 1000000" || hw_rc=1
+	qdma_sch_write 3 "0 wrr 1000000" || hw_rc=1
+	qdma_txq_write 0 "0 0 0 0 0 4 4" || hw_rc=1
 	while [ "$q" -le 31 ]; do
 		if [ "$q" -ne 14 ] && [ "$q" -ne 15 ]; then
-			qdma_txq_write "$q" "0 0 0 0 0 4 4"
+			qdma_txq_write "$q" "0 0 0 0 0 4 4" || hw_rc=1
 		fi
 		q=$((q + 1))
 	done
 	q=32
 	while [ "$q" -le 63 ]; do
-		qdma_txq_write "$q" "0 0 0 0 0 4 4"
+		qdma_txq_write "$q" "0 0 0 0 0 4 4" || hw_rc=1
 		q=$((q + 1))
 	done
+	return "$hw_rc"
 }
 
 MTK_QOS_SOC="unknown"
@@ -374,46 +643,54 @@ soc_supports_pce() {
 }
 
 clear_pce_cls() {
-	local idx=20
+	local idx=20 pce_rc=0
 	[ -w "$PCE_DIR/cls_entry" ] || return 0
 	while [ "$idx" -le 31 ]; do
-		debugfs_write "$PCE_DIR/cls_entry" "$idx"
+		debugfs_write "$PCE_DIR/cls_entry" "$idx" || pce_rc=1
 		idx=$((idx + 1))
 	done
+	return "$pce_rc"
 }
 
 program_pce_cls() {
-	local wan_kind="$1"
-	clear_pce_cls
-	[ "$CFG_PCE" = "1" ] || return 0
-	soc_supports_pce || return 0
+	local wan_kind="$1" pce_rc=0
+	clear_pce_cls || pce_rc=1
+	[ "$CFG_PCE" = "1" ] || return "$pce_rc"
+	soc_supports_pce || return "$pce_rc"
 	if [ ! -e "$PCE_DIR/cls_entry" ]; then
 		"$MODPROBE_BIN" pce 2>/dev/null || true
 	fi
-	[ -w "$PCE_DIR/cls_entry" ] || return 0
+	[ -w "$PCE_DIR/cls_entry" ] || return "$pce_rc"
 
 	# High CLS slots 20..31 avoid crypto-eip slots 1..19; explicit sport bitmaps never match lo/zt*
 	# GDM1 (LAN, sport=0x2) -> PPE0 (fport=3, tport=0)
-	debugfs_write "$PCE_DIR/cls_entry" "20 sport 2 2 tag 3 1 l4_protocol ff 11 l4_valid 4 4 l4_dport ffff 35 fport 3 tport 0"
-	debugfs_write "$PCE_DIR/cls_entry" "21 sport 2 2 tag 3 1 l4_protocol ff 11 l4_valid 4 4 l4_dport ffff 7b fport 3 tport 0"
-	debugfs_write "$PCE_DIR/cls_entry" "22 sport 2 2 tag 3 1 l4_protocol ff 11 l4_valid 4 4 l4_dport ffff 1bb fport 3 tport 0"
-	debugfs_write "$PCE_DIR/cls_entry" "23 sport 2 2 tag 3 2 udplite_l4_hdr_nez 1 1 l4_valid 3 3 l4_data ffffffff 13426974 fport 3 tport 0"
+	debugfs_write "$PCE_DIR/cls_entry" "20 sport 2 2 tag 3 1 l4_protocol ff 11 l4_valid 4 4 l4_dport ffff 35 fport 3 tport 0" || pce_rc=1
+	debugfs_write "$PCE_DIR/cls_entry" "21 sport 2 2 tag 3 1 l4_protocol ff 11 l4_valid 4 4 l4_dport ffff 7b fport 3 tport 0" || pce_rc=1
+	debugfs_write "$PCE_DIR/cls_entry" "22 sport 2 2 tag 3 1 l4_protocol ff 11 l4_valid 4 4 l4_dport ffff 1bb fport 3 tport 0" || pce_rc=1
+	debugfs_write "$PCE_DIR/cls_entry" "23 sport 2 2 tag 3 2 udplite_l4_hdr_nez 1 1 l4_valid 3 3 l4_data ffffffff 13426974 fport 3 tport 0" || pce_rc=1
 
 	# GDM2 (Wired WAN, sport=0x4) -> PPE1 (fport=4, tport=0)
 	if [ "$wan_kind" != "cellular_5g" ]; then
-		debugfs_write "$PCE_DIR/cls_entry" "24 sport 4 4 tag 3 1 l4_protocol ff 11 l4_valid 4 4 l4_dport ffff 35 fport 4 tport 0"
-		debugfs_write "$PCE_DIR/cls_entry" "25 sport 4 4 tag 3 1 l4_protocol ff 11 l4_valid 4 4 l4_dport ffff 1bb fport 4 tport 0"
-		debugfs_write "$PCE_DIR/cls_entry" "26 sport 4 4 tag 3 2 udplite_l4_hdr_nez 1 1 l4_valid 3 3 l4_data ffffffff 13426974 fport 4 tport 0"
-		debugfs_write "$PCE_DIR/cls_entry" "27 sport 4 4 tag 3 1 l4_protocol ff 11 l4_valid 4 4 l4_dport ffff d96 fport 4 tport 0"
+		debugfs_write "$PCE_DIR/cls_entry" "24 sport 4 4 tag 3 1 l4_protocol ff 11 l4_valid 4 4 l4_dport ffff 35 fport 4 tport 0" || pce_rc=1
+		debugfs_write "$PCE_DIR/cls_entry" "25 sport 4 4 tag 3 1 l4_protocol ff 11 l4_valid 4 4 l4_dport ffff 1bb fport 4 tport 0" || pce_rc=1
+		debugfs_write "$PCE_DIR/cls_entry" "26 sport 4 4 tag 3 2 udplite_l4_hdr_nez 1 1 l4_valid 3 3 l4_data ffffffff 13426974 fport 4 tport 0" || pce_rc=1
+		debugfs_write "$PCE_DIR/cls_entry" "27 sport 4 4 tag 3 1 l4_protocol ff 11 l4_valid 4 4 l4_dport ffff d96 fport 4 tport 0" || pce_rc=1
 	fi
 
 	# GDM3 (10G SFP+ / eth2, sport=0x8000) -> PPE2 (fport=0xc, tport=0)
 	if [ -d "$SYS_NET/eth2" ]; then
-		debugfs_write "$PCE_DIR/cls_entry" "28 sport 8000 8000 tag 3 1 l4_protocol ff 11 l4_valid 4 4 l4_dport ffff 35 fport c tport 0"
-		debugfs_write "$PCE_DIR/cls_entry" "29 sport 8000 8000 tag 3 1 l4_protocol ff 11 l4_valid 4 4 l4_dport ffff 1bb fport c tport 0"
-		debugfs_write "$PCE_DIR/cls_entry" "30 sport 8000 8000 tag 3 2 udplite_l4_hdr_nez 1 1 l4_valid 3 3 l4_data ffffffff 13426974 fport c tport 0"
-		debugfs_write "$PCE_DIR/cls_entry" "31 sport 8000 8000 tag 3 1 l4_protocol ff 11 l4_valid 4 4 l4_dport ffff d96 fport c tport 0"
+		debugfs_write "$PCE_DIR/cls_entry" "28 sport 8000 8000 tag 3 1 l4_protocol ff 11 l4_valid 4 4 l4_dport ffff 35 fport c tport 0" || pce_rc=1
+		debugfs_write "$PCE_DIR/cls_entry" "29 sport 8000 8000 tag 3 1 l4_protocol ff 11 l4_valid 4 4 l4_dport ffff 1bb fport c tport 0" || pce_rc=1
+		debugfs_write "$PCE_DIR/cls_entry" "30 sport 8000 8000 tag 3 2 udplite_l4_hdr_nez 1 1 l4_valid 3 3 l4_data ffffffff 13426974 fport c tport 0" || pce_rc=1
+		debugfs_write "$PCE_DIR/cls_entry" "31 sport 8000 8000 tag 3 1 l4_protocol ff 11 l4_valid 4 4 l4_dport ffff d96 fport c tport 0" || pce_rc=1
 	fi
+
+	if [ "$pce_rc" -ne 0 ]; then
+		clear_pce_cls || true
+		log_err "failed programming PCE CLS entries"
+		return 1
+	fi
+	return 0
 }
 
 tc_dev_has_ingress_qdisc() {
@@ -632,18 +909,11 @@ read_state_var() {
 }
 
 save_state() {
-	mkdir -p "$RUN_DIR" 2>/dev/null || true
-	cat > "$STATE_FILE" <<EOF
-active=$1
-mode=$2
-wan_kind=$3
-wan_devs=$4
-download_kbps=$5
-upload_kbps=$6
-scheduler=$7
-cake_dev=$8
-hw_sig=$9
-EOF
+	local body=""
+	body="$(printf 'active=%s\nmode=%s\nwan_kind=%s\nwan_devs=%s\ndownload_kbps=%s\nupload_kbps=%s\nscheduler=%s\ncake_dev=%s\nhw_sig=%s\n' \
+		"$1" "$2" "$3" "$4" "$5" "$6" "$7" "$8" "$9")"
+	atomic_write_file "$STATE_FILE" "${body}
+"
 }
 
 read_pending_apply() {
@@ -660,8 +930,8 @@ set_pending_apply() {
 	cur="$(read_pending_apply)"
 	# Preserve a pending full reconcile rather than downgrading to nft-only
 	[ "$cur" = "full" ] && [ "$kind" = "nft" ] && return 0
-	mkdir -p "$RUN_DIR" 2>/dev/null || return 1
-	printf '%s\n' "$kind" > "$PENDING_APPLY_FILE"
+	atomic_write_file "$PENDING_APPLY_FILE" "${kind}
+"
 }
 
 clear_pending_apply() {
@@ -669,8 +939,8 @@ clear_pending_apply() {
 }
 
 write_last_apply() {
-	mkdir -p "$RUN_DIR" 2>/dev/null || true
-	printf '%s\n' "$1" > "$LAST_APPLY_FILE" 2>/dev/null || true
+	atomic_write_file "$LAST_APPLY_FILE" "${1}
+" || true
 }
 
 publish_nft_caches() {
@@ -688,16 +958,72 @@ read_cake_pending_devs() {
 record_cake_pending_dev() {
 	local dev="$1" cur="" updated="" d
 	[ -n "$dev" ] || return 0
-	mkdir -p "$RUN_DIR" 2>/dev/null || return 1
 	cur="$(read_cake_pending_devs)"
 	for d in $cur "$dev"; do
 		updated="$(append_unique_dev_any "$updated" "$d")"
 	done
-	printf '%s\n' "$updated" > "$CAKE_PENDING_FILE"
+	atomic_write_file "$CAKE_PENDING_FILE" "${updated}
+"
 }
 
 clear_cake_pending() {
 	rm -f "$CAKE_PENDING_FILE"
+}
+
+read_cleanup_pending() {
+	local raw="" tok="" out=""
+	[ -r "$CLEANUP_PENDING_FILE" ] || return 0
+	raw="$(tr '\r\n\t' '   ' < "$CLEANUP_PENDING_FILE" 2>/dev/null)"
+	for tok in $raw; do
+		case "$tok" in
+		tc|nft|hw)
+			case " $out " in
+			*" $tok "*) ;;
+			*) out="${out:+$out }$tok" ;;
+			esac
+			;;
+		esac
+	done
+	printf '%s\n' "$out"
+}
+
+cleanup_pending_has() {
+	local layer="$1" cur=""
+	cur="$(read_cleanup_pending)"
+	case " $cur " in
+	*" $layer "*) return 0 ;;
+	*) return 1 ;;
+	esac
+}
+
+write_cleanup_pending() {
+	local raw="$1" tok="" out=""
+	for tok in $raw; do
+		case "$tok" in
+		tc|nft|hw)
+			case " $out " in
+			*" $tok "*) ;;
+			*) out="${out:+$out }$tok" ;;
+			esac
+			;;
+		esac
+	done
+	if [ -z "$out" ]; then
+		rm -f "$CLEANUP_PENDING_FILE"
+		return 0
+	fi
+	atomic_write_file "$CLEANUP_PENDING_FILE" "${out}
+"
+}
+
+add_cleanup_pending_layer() {
+	local layer="$1" cur=""
+	cur="$(read_cleanup_pending)"
+	write_cleanup_pending "${cur:+$cur }${layer}"
+}
+
+clear_cleanup_pending() {
+	rm -f "$CLEANUP_PENDING_FILE"
 }
 
 eqos_rates_sig_from_file() {
@@ -757,12 +1083,40 @@ compute_hw_sig() {
 		"$CFG_CAKE_DS" "$CFG_CAKE_ACK" "$min_slot" "${qos_cmd};${eqos_rates}"
 }
 
+_qdma_sch_enabled_matches() {
+	local path="$QDMA_DIR/qdma_sch$1" exp="$2" live=""
+	[ -r "$path" ] || return 0
+	live="$(awk 'NR==2 {print $1; exit}' "$path" 2>/dev/null)"
+	[ "$live" = "$exp" ]
+}
+
+live_cake_matches() {
+	local wan_dev="$1" dl_eff="$2" ul_eff="$3"
+	if [ "$ul_eff" -le 0 ] && [ "$dl_eff" -le 0 ]; then
+		return 0
+	fi
+	command -v "$TC_BIN" >/dev/null 2>&1 || return 1
+	[ -d "$SYS_NET/$wan_dev" ] || return 1
+	if [ "$ul_eff" -gt 0 ]; then
+		"$TC_BIN" qdisc show dev "$wan_dev" 2>/dev/null | grep -q '^qdisc cake ' || return 1
+	fi
+	if [ "$dl_eff" -gt 0 ]; then
+		[ -d "$SYS_NET/$IFB_DEV" ] || return 1
+		"$TC_BIN" qdisc show dev "$IFB_DEV" 2>/dev/null | grep -q '^qdisc cake ' || return 1
+		tc_inspect_ingress_filters "$wan_dev" | grep -q '^OWN ' || return 1
+	fi
+	return 0
+}
+
 live_hw_matches() {
 	local hook_on="$1" dl_eff="$2" ul_eff="$3" qos_cmd="$4"
 	local sqm_raw live_sqm live_qos live_ul live_dl
 	local exp_sqm=0 exp_qos=0 exp_ul=0 exp_dl=0
 
-	[ "$hook_on" = "1" ] || return 0
+	if [ "$hook_on" != "1" ]; then
+		_qdma_sch_enabled_matches 2 0 && _qdma_sch_enabled_matches 3 0
+		return $?
+	fi
 	[ -r "$HNAT_DIR/sqm_toggle" ] || return 1
 
 	if [ "$CFG_SQM" = "1" ] && { [ "$dl_eff" -gt 0 ] || [ "$ul_eff" -gt 0 ]; }; then
@@ -782,20 +1136,21 @@ live_hw_matches() {
 		live_ul="$(printf '%s\n' "$sqm_raw" | sed -n 's/.*ul=\([0-9]*\).*/\1/p' | head -n 1)"
 		live_dl="$(printf '%s\n' "$sqm_raw" | sed -n 's/.*dl=\([0-9]*\).*/\1/p' | head -n 1)"
 		[ "$live_sqm" = "$exp_sqm" ] && [ "$live_qos" = "$exp_qos" ] && \
-			[ "$live_ul" = "$exp_ul" ] && [ "$live_dl" = "$exp_dl" ]
-		return $?
+			[ "$live_ul" = "$exp_ul" ] && [ "$live_dl" = "$exp_dl" ] || return 1
+	else
+		live_sqm="$(printf '%s' "$sqm_raw" | tr -d ' \t\r\n')"
+		[ "$live_sqm" = "$exp_sqm" ] || return 1
+		if [ -r "$HNAT_DIR/qos_toggle" ]; then
+			live_qos="$(tr -d '\r\n' < "$HNAT_DIR/qos_toggle" 2>/dev/null)"
+			[ "$live_qos" = "$qos_cmd" ] || return 1
+		fi
 	fi
-
-	live_sqm="$(printf '%s' "$sqm_raw" | tr -d ' \t\r\n')"
-	[ "$live_sqm" = "$exp_sqm" ] || return 1
-	if [ -r "$HNAT_DIR/qos_toggle" ]; then
-		live_qos="$(tr -d '\r\n' < "$HNAT_DIR/qos_toggle" 2>/dev/null)"
-		[ "$live_qos" = "$qos_cmd" ] || return 1
-	fi
-	return 0
+	_qdma_sch_enabled_matches 2 "${MTK_QOS_UL_ACTIVE:-0}" && \
+		_qdma_sch_enabled_matches 3 "${MTK_QOS_DL_ACTIVE:-0}"
 }
 
 load_config() {
+	local norm=""
 	CFG_ENABLED="$(uci_get mtk_qos.global.enabled)"
 	CFG_SQM="$(uci_get mtk_qos.global.sqm_enabled)"
 	CFG_EQOS="$(uci_get mtk_qos.global.eqos_enabled)"
@@ -820,7 +1175,11 @@ load_config() {
 	: "${CFG_EQOS:=1}"
 	: "${CFG_DPI:=1}"
 	: "${CFG_PCE:=1}"
-	in_range "$CFG_FAST_BIND" 1 30 || CFG_FAST_BIND=5
+	if norm="$(normalize_uint "$CFG_FAST_BIND")" && in_range "$norm" 1 30; then
+		CFG_FAST_BIND="$norm"
+	else
+		CFG_FAST_BIND=5
+	fi
 	: "${CFG_WAN_MODE:=auto}"
 	: "${CFG_IFACE:=auto}"
 	: "${CFG_DL:=0}"
@@ -833,6 +1192,13 @@ load_config() {
 	: "${CFG_ACK_PRIO:=1}"
 	: "${CFG_CAKE_DS:=diffserv4}"
 	: "${CFG_CAKE_ACK:=1}"
+
+	if norm="$(normalize_uint "$CFG_DL")"; then CFG_DL="$norm"; fi
+	if norm="$(normalize_uint "$CFG_UL")"; then CFG_UL="$norm"; fi
+	if norm="$(normalize_uint "$CFG_OVERHEAD")"; then CFG_OVERHEAD="$norm"; fi
+	if norm="$(normalize_uint "$CFG_RT_PCT")"; then CFG_RT_PCT="$norm"; fi
+	if norm="$(normalize_uint "$CFG_VID_PCT")"; then CFG_VID_PCT="$norm"; fi
+	if norm="$(normalize_uint "$CFG_P2P_PCT")"; then CFG_P2P_PCT="$norm"; fi
 }
 
 validate_config() {
@@ -1005,6 +1371,7 @@ apply_nft_from_tmp() {
 	"$NFT_BIN" -f "$tmp_nft"
 	rc=$?
 	if [ "$rc" -ne 0 ]; then
+		case "$rc" in 124|125) rc=1 ;; esac
 		rm -f "$tmp_nft" "$tmp_slots"
 		write_last_apply "failed"
 		return "$rc"
@@ -1120,48 +1487,155 @@ apply_cake_fallback() {
 	fi
 }
 
+nft_delete_mtk_qos_tables() {
+	local fam="" err="" rc=0 list_err="" list_rc=0 nft_rc=0
+	if ! command -v "$NFT_BIN" >/dev/null 2>&1; then
+		log_err "nft command unavailable; cannot delete mtk_qos tables"
+		return 1
+	fi
+	for fam in inet bridge; do
+		rc=0
+		err="$("$NFT_BIN" delete table "$fam" mtk_qos 2>&1)" || rc=$?
+		if [ "$rc" -ne 0 ]; then
+			case "$err" in
+			*"No such file or directory"*) continue ;;
+			esac
+			list_rc=0
+			list_err="$("$NFT_BIN" list table "$fam" mtk_qos 2>&1)" || list_rc=$?
+			if [ "$list_rc" -ne 0 ]; then
+				case "$list_err" in
+				*"No such file or directory"*) continue ;;
+				esac
+			fi
+			log_err "failed deleting nft table $fam mtk_qos: ${err:-$list_err}"
+			nft_rc=1
+		fi
+	done
+	return "$nft_rc"
+}
+
+nft_has_orphaned_mtk_qos_tables() {
+	local fam="" list_err="" list_rc=0
+	if ! command -v "$NFT_BIN" >/dev/null 2>&1; then
+		return 0
+	fi
+	for fam in inet bridge; do
+		list_rc=0
+		list_err="$("$NFT_BIN" list table "$fam" mtk_qos 2>&1)" || list_rc=$?
+		if [ "$list_rc" -eq 0 ]; then
+			return 0
+		fi
+		case "$list_err" in
+		*"No such file or directory"*) ;;
+		*) return 0 ;;
+		esac
+	done
+	return 1
+}
+
+_rollback_post_nft() {
+	local did_hw="$1" rc="$2" tmp_nft="$3" tmp_slots="$4"
+	local rb_layers=""
+	rm -f "$tmp_nft" "$tmp_slots"
+	cleanup_pending_has "tc" && rb_layers="tc"
+	if ! nft_delete_mtk_qos_tables; then
+		rb_layers="${rb_layers:+$rb_layers }nft"
+	fi
+	if [ "$did_hw" = "1" ] || cleanup_pending_has "hw"; then
+		rb_layers="${rb_layers:+$rb_layers }hw"
+	fi
+	write_cleanup_pending "$rb_layers" || true
+	set_pending_apply "full" || true
+	return "$rc"
+}
+
 do_stop() {
-	local prev_devs cur_devs prev_cake pending_cake restore_bind tc_rc=0
+	local st_active old_cleanup prev_devs cur_devs prev_cake pending_cake restore_bind norm_bind hook_on
+	local nft_rc=0 hw_rc=0 tc_rc=0 persist_rc=0 rtl84_blocked=0 stop_rc=0 new_cleanup="" d
 	detect_soc_caps
 	load_config
+	st_active="$(read_state_var active)"
+	old_cleanup="$(read_cleanup_pending)"
 	prev_devs="$(read_state_var wan_devs)"
 	prev_cake="$(read_state_var cake_dev)"
 	pending_cake="$(read_cake_pending_devs)"
 	cur_devs="$(detect_wan_devs "$CFG_IFACE")"
 
-	if command -v "$NFT_BIN" >/dev/null 2>&1; then
-		"$NFT_BIN" delete table inet mtk_qos 2>/dev/null || true
-		"$NFT_BIN" delete table bridge mtk_qos 2>/dev/null || true
+	if ! nft_delete_mtk_qos_tables; then
+		nft_rc=1
+		new_cleanup="nft"
 	fi
 
-	clear_pce_cls
-
-	if ! conflict_qos_active; then
-		debugfs_write "$HNAT_DIR/sqm_toggle" "0"
-		debugfs_write "$HNAT_DIR/qos_ack_prio" "1"
-		debugfs_write "$HNAT_DIR/qos_toggle" "0"
-		restore_bind="$(uci_get turboacc.config.fastpath_mh_eth_hnat_bind_rate)"
-		in_range "$restore_bind" 1 30 || restore_bind=5
-		debugfs_write "$HNAT_DIR/hnat_setting" "11 $restore_bind"
-		reset_all_qdma
+	if [ "$st_active" = "1" ] || cleanup_pending_has "hw"; then
+		hook_on="$(read_hook_toggle)"
+		if ! _mtk_qos_rtl84_gate_ok "$hook_on"; then
+			log_err "RTL8_4 NPU offload not confirmed disabled; deferring HW/QDMA cleanup"
+			hw_rc=75
+			rtl84_blocked=1
+			new_cleanup="${new_cleanup:+$new_cleanup }hw"
+		else
+			debugfs_write "$HNAT_DIR/sqm_toggle" "0" || hw_rc=1
+			debugfs_write "$HNAT_DIR/qos_ack_prio" "1" || hw_rc=1
+			if conflict_qos_active; then
+				if [ "$hw_rc" -eq 0 ]; then
+					log_msg "active eqos/mtkhqos detected; transferred HW QoS ownership after resetting sqm_toggle/qos_ack_prio"
+				else
+					new_cleanup="${new_cleanup:+$new_cleanup }hw"
+				fi
+			else
+				clear_pce_cls || hw_rc=1
+				debugfs_write "$HNAT_DIR/qos_toggle" "0" || hw_rc=1
+				restore_bind="$(uci_get turboacc.config.fastpath_mh_eth_hnat_bind_rate)"
+				if norm_bind="$(normalize_uint "$restore_bind")" && in_range "$norm_bind" 1 30; then
+					restore_bind="$norm_bind"
+				else
+					restore_bind=5
+				fi
+				debugfs_write "$HNAT_DIR/hnat_setting" "11 $restore_bind" || hw_rc=1
+				reset_all_qdma || hw_rc=1
+				[ "$hw_rc" -ne 0 ] && new_cleanup="${new_cleanup:+$new_cleanup }hw"
+			fi
+		fi
 	fi
 
 	tc_cleanup_all "$prev_cake $pending_cake" "$prev_devs $cur_devs" || tc_rc=$?
-	rm -f "$STATE_FILE" "$PENDING_APPLY_FILE" "$RUN_DIR/mtk_qos.nft" "$RUN_DIR/eqos_slots.tsv" \
-		"$RUN_DIR/mtk_qos.nft.tmp" "$RUN_DIR/eqos_slots.tsv.tmp"
-	[ "$tc_rc" -eq 0 ] && clear_cake_pending
-	return 0
+	if [ "$tc_rc" -ne 0 ]; then
+		new_cleanup="${new_cleanup:+$new_cleanup }tc"
+		for d in $prev_cake; do
+			record_cake_pending_dev "$d" || persist_rc=1
+		done
+	fi
+
+	# Persist pending cleanup layers strictly before removing STATE_FILE / PENDING_APPLY_FILE.
+	if ! write_cleanup_pending "$new_cleanup"; then
+		persist_rc=1
+	fi
+
+	if [ "$persist_rc" -eq 0 ]; then
+		rm -f "$STATE_FILE" "$PENDING_APPLY_FILE" "$RUN_DIR/mtk_qos.nft" "$RUN_DIR/eqos_slots.tsv" \
+			"$RUN_DIR/mtk_qos.nft.tmp" "$RUN_DIR/eqos_slots.tsv.tmp"
+		[ "$tc_rc" -eq 0 ] && clear_cake_pending
+		[ -z "$new_cleanup" ] && clear_cleanup_pending
+	fi
+
+	if [ "$rtl84_blocked" -eq 1 ]; then
+		stop_rc=75
+	elif [ "$nft_rc" -ne 0 ] || [ "$hw_rc" -ne 0 ] || [ "$tc_rc" -ne 0 ] || [ "$persist_rc" -ne 0 ]; then
+		stop_rc=1
+	fi
+
+	if [ "$stop_rc" -eq 0 ]; then
+		write_last_apply "success"
+	else
+		write_last_apply "failed"
+	fi
+	return "$stop_rc"
 }
 
 do_start_impl() {
 	local wan_devs lan_devs wan_csv lan_csv wan_kind primary_wan prev_devs prev_cake pending_cake
-	local hook_on dl_eff ul_eff sch2_rate sch3_rate qos_cmd="0" eqos_rates hw_sig
+	local hook_on dl_eff ul_eff sch2_rate sch3_rate qos_cmd="0" eqos_rates hw_sig cake_owner="" hw_err=0 d
 	local tmp_nft="$RUN_DIR/mtk_qos.nft.tmp" tmp_slots="$RUN_DIR/eqos_slots.tsv.tmp"
-
-	if conflict_qos_active; then
-		log_err "conflict: eqos or mtkhqos is enabled; disable it before enabling mtk-qos"
-		return 1
-	fi
 
 	detect_soc_caps
 	load_config
@@ -1169,7 +1643,19 @@ do_start_impl() {
 		do_stop
 		return $?
 	fi
+	if conflict_qos_active; then
+		log_err "conflict: eqos or mtkhqos is enabled; disable it before enabling mtk-qos"
+		return 1
+	fi
 	validate_config || return 1
+
+	hook_on="$(read_hook_toggle)"
+	if _mtk_qos_should_defer_to_turboacc "$hook_on"; then
+		MTK_QOS_DEFERRED=1
+		log_msg "deferring mtk-qos start until turboacc finishes disabling HNAT"
+		return 0
+	fi
+
 	set_pending_apply "full" || {
 		log_err "failed recording pending apply state"
 		return 1
@@ -1191,7 +1677,11 @@ do_start_impl() {
 
 	dl_eff="$(calc_effective_bw "$CFG_DL" "$CFG_OVERHEAD")"
 	ul_eff="$(calc_effective_bw "$CFG_UL" "$CFG_OVERHEAD")"
-	hook_on="$(read_hook_toggle)"
+
+	if ! _mtk_qos_rtl84_gate_ok "$hook_on"; then
+		log_err "RTL8_4 NPU offload not confirmed disabled; deferring CAKE fallback apply"
+		return 75
+	fi
 
 	"$SYSCTL_BIN" -qw net.netfilter.nf_conntrack_tcp_be_liberal=1 2>/dev/null || true
 	MTK_QOS_EQOS_MIN_SLOT="$(detect_eqos_ul_floor)"
@@ -1208,16 +1698,26 @@ do_start_impl() {
 	}
 
 	if [ "$hook_on" = "1" ]; then
-		tc_cleanup_all "$prev_cake $pending_cake" "$prev_devs $wan_devs" || {
-			rm -f "$tmp_nft" "$tmp_slots"
+		if ! tc_cleanup_all "$prev_cake $pending_cake" "$prev_devs $wan_devs"; then
+			for d in $prev_cake; do
+				record_cake_pending_dev "$d" || true
+			done
+			add_cleanup_pending_layer "tc" || true
+			_rollback_post_nft 0 1 "$tmp_nft" "$tmp_slots"
 			log_err "failed cleaning CAKE state before hardware QoS apply"
 			return 1
-		}
+		fi
+
+		if ! add_cleanup_pending_layer "hw"; then
+			_rollback_post_nft 0 1 "$tmp_nft" "$tmp_slots"
+			log_err "failed persisting pending HW cleanup state"
+			return 1
+		fi
 
 		MTK_QOS_HAS_UL_EQOS=0
 		MTK_QOS_HAS_DL_EQOS=0
 		program_eqos_queues "$ul_eff" "$dl_eff" "$tmp_slots" || {
-			rm -f "$tmp_nft" "$tmp_slots"
+			_rollback_post_nft 1 1 "$tmp_nft" "$tmp_slots"
 			log_err "failed programming mandatory QDMA EQoS queues"
 			return 1
 		}
@@ -1227,68 +1727,99 @@ do_start_impl() {
 		if [ "$MTK_QOS_UL_ACTIVE" = "1" ]; then
 			sch2_rate="$ul_eff"
 			[ "$sch2_rate" -le 0 ] && sch2_rate=1000000
-			qdma_sch_write_required 2 "1 $CFG_SCH $sch2_rate" || { rm -f "$tmp_nft" "$tmp_slots"; log_err "failed writing qdma_sch2"; return 1; }
-			program_sqm_queues 2 16 "$ul_eff" || { rm -f "$tmp_nft" "$tmp_slots"; log_err "failed programming mandatory QDMA SQM queues for scheduler 2"; return 1; }
+			qdma_sch_write_required 2 "1 $CFG_SCH $sch2_rate" || { _rollback_post_nft 1 1 "$tmp_nft" "$tmp_slots"; log_err "failed writing qdma_sch2"; return 1; }
+			program_sqm_queues 2 16 "$ul_eff" || { _rollback_post_nft 1 1 "$tmp_nft" "$tmp_slots"; log_err "failed programming mandatory QDMA SQM queues for scheduler 2"; return 1; }
 		else
-			qdma_sch_write_required 2 "0 wrr 1000000" || { rm -f "$tmp_nft" "$tmp_slots"; log_err "failed disabling qdma_sch2"; return 1; }
-			program_sqm_queues 2 16 0 || { rm -f "$tmp_nft" "$tmp_slots"; log_err "failed clearing mandatory QDMA queues for scheduler 2"; return 1; }
+			qdma_sch_write_required 2 "0 wrr 1000000" || { _rollback_post_nft 1 1 "$tmp_nft" "$tmp_slots"; log_err "failed disabling qdma_sch2"; return 1; }
+			program_sqm_queues 2 16 0 || { _rollback_post_nft 1 1 "$tmp_nft" "$tmp_slots"; log_err "failed clearing mandatory QDMA queues for scheduler 2"; return 1; }
 		fi
 
 		if [ "$MTK_QOS_DL_ACTIVE" = "1" ]; then
 			sch3_rate="$dl_eff"
 			[ "$sch3_rate" -le 0 ] && sch3_rate=1000000
-			qdma_sch_write_required 3 "1 $CFG_SCH $sch3_rate" || { rm -f "$tmp_nft" "$tmp_slots"; log_err "failed writing qdma_sch3"; return 1; }
-			program_sqm_queues 3 48 "$dl_eff" || { rm -f "$tmp_nft" "$tmp_slots"; log_err "failed programming mandatory QDMA SQM queues for scheduler 3"; return 1; }
+			qdma_sch_write_required 3 "1 $CFG_SCH $sch3_rate" || { _rollback_post_nft 1 1 "$tmp_nft" "$tmp_slots"; log_err "failed writing qdma_sch3"; return 1; }
+			program_sqm_queues 3 48 "$dl_eff" || { _rollback_post_nft 1 1 "$tmp_nft" "$tmp_slots"; log_err "failed programming mandatory QDMA SQM queues for scheduler 3"; return 1; }
 		else
-			qdma_sch_write_required 3 "0 wrr 1000000" || { rm -f "$tmp_nft" "$tmp_slots"; log_err "failed disabling qdma_sch3"; return 1; }
-			program_sqm_queues 3 48 0 || { rm -f "$tmp_nft" "$tmp_slots"; log_err "failed clearing mandatory QDMA queues for scheduler 3"; return 1; }
+			qdma_sch_write_required 3 "0 wrr 1000000" || { _rollback_post_nft 1 1 "$tmp_nft" "$tmp_slots"; log_err "failed disabling qdma_sch3"; return 1; }
+			program_sqm_queues 3 48 0 || { _rollback_post_nft 1 1 "$tmp_nft" "$tmp_slots"; log_err "failed clearing mandatory QDMA queues for scheduler 3"; return 1; }
 		fi
 
-		debugfs_write_required "$HNAT_DIR/hnat_setting" "11 $CFG_FAST_BIND" || { rm -f "$tmp_nft" "$tmp_slots"; log_err "failed writing mandatory HNAT fast-bind setting"; return 1; }
-		debugfs_write_required "$HNAT_DIR/qos_toggle" "$qos_cmd" || { rm -f "$tmp_nft" "$tmp_slots"; log_err "failed writing mandatory HNAT QoS mode"; return 1; }
+		debugfs_write_required "$HNAT_DIR/hnat_setting" "11 $CFG_FAST_BIND" || { _rollback_post_nft 1 1 "$tmp_nft" "$tmp_slots"; log_err "failed writing mandatory HNAT fast-bind setting"; return 1; }
+		debugfs_write_required "$HNAT_DIR/qos_toggle" "$qos_cmd" || { _rollback_post_nft 1 1 "$tmp_nft" "$tmp_slots"; log_err "failed writing mandatory HNAT QoS mode"; return 1; }
 		if [ -e "$HNAT_DIR/qos_dpi" ]; then
-			debugfs_write_required "$HNAT_DIR/qos_dpi" "$CFG_DPI" || { rm -f "$tmp_nft" "$tmp_slots"; log_err "failed writing HNAT DPI setting"; return 1; }
+			debugfs_write_required "$HNAT_DIR/qos_dpi" "$CFG_DPI" || { _rollback_post_nft 1 1 "$tmp_nft" "$tmp_slots"; log_err "failed writing HNAT DPI setting"; return 1; }
 		fi
 		if [ -e "$HNAT_DIR/qos_ack_prio" ]; then
-			debugfs_write_required "$HNAT_DIR/qos_ack_prio" "$CFG_ACK_PRIO" || { rm -f "$tmp_nft" "$tmp_slots"; log_err "failed writing HNAT ACK priority setting"; return 1; }
+			debugfs_write_required "$HNAT_DIR/qos_ack_prio" "$CFG_ACK_PRIO" || { _rollback_post_nft 1 1 "$tmp_nft" "$tmp_slots"; log_err "failed writing HNAT ACK priority setting"; return 1; }
 		fi
 		if [ "$CFG_SQM" = "1" ] && { [ "$dl_eff" -gt 0 ] || [ "$ul_eff" -gt 0 ]; }; then
-			debugfs_write_required "$HNAT_DIR/sqm_toggle" "1" || { rm -f "$tmp_nft" "$tmp_slots"; log_err "failed enabling mandatory HNAT SQM"; return 1; }
+			debugfs_write_required "$HNAT_DIR/sqm_toggle" "1" || { _rollback_post_nft 1 1 "$tmp_nft" "$tmp_slots"; log_err "failed enabling mandatory HNAT SQM"; return 1; }
 		else
-			debugfs_write_required "$HNAT_DIR/sqm_toggle" "0" || { rm -f "$tmp_nft" "$tmp_slots"; log_err "failed disabling HNAT SQM"; return 1; }
+			debugfs_write_required "$HNAT_DIR/sqm_toggle" "0" || { _rollback_post_nft 1 1 "$tmp_nft" "$tmp_slots"; log_err "failed disabling HNAT SQM"; return 1; }
 		fi
-		program_pce_cls "$wan_kind"
+		program_pce_cls "$wan_kind" || {
+			_rollback_post_nft 1 1 "$tmp_nft" "$tmp_slots"
+			return 1
+		}
 
 		eqos_rates="$(eqos_rates_sig_from_file "$tmp_slots")"
 		hw_sig="$(compute_hw_sig "coprocessor_4x" "$wan_kind" "$wan_devs" "$lan_devs" "$primary_wan" "$qos_cmd" "$eqos_rates")"
 		publish_nft_caches "$tmp_nft" "$tmp_slots" || {
-			rm -f "$tmp_nft" "$tmp_slots"
+			_rollback_post_nft 1 1 "$tmp_nft" "$tmp_slots"
 			log_err "failed publishing nftables caches"
 			return 1
 		}
-		save_state "1" "coprocessor_4x" "$wan_kind" "$wan_devs" "$CFG_DL" "$CFG_UL" "$CFG_SCH" "" "$hw_sig"
-		clear_cake_pending
-		log_msg "applied mode=coprocessor_4x kind=$wan_kind devs='$wan_devs' dl=${dl_eff}k ul=${ul_eff}k sch=$CFG_SCH qos='$qos_cmd' dpi=$CFG_DPI pce=$CFG_PCE"
-	else
-		reset_all_qdma
-		clear_pce_cls
-		debugfs_write "$HNAT_DIR/sqm_toggle" "0"
-		debugfs_write "$HNAT_DIR/qos_ack_prio" "1"
-		debugfs_write "$HNAT_DIR/qos_toggle" "0"
-		apply_cake_fallback "$primary_wan" "$dl_eff" "$ul_eff" "$prev_cake" || {
-			rm -f "$tmp_nft" "$tmp_slots"
-			log_err "failed applying CAKE fallback on $primary_wan"
+		save_state "1" "coprocessor_4x" "$wan_kind" "$wan_devs" "$CFG_DL" "$CFG_UL" "$CFG_SCH" "" "$hw_sig" || {
+			_rollback_post_nft 1 1 "$tmp_nft" "$tmp_slots"
+			log_err "failed saving state"
 			return 1
 		}
+		clear_cake_pending
+		clear_cleanup_pending
+		log_msg "applied mode=coprocessor_4x kind=$wan_kind devs='$wan_devs' dl=${dl_eff}k ul=${ul_eff}k sch=$CFG_SCH qos='$qos_cmd' dpi=$CFG_DPI pce=$CFG_PCE"
+	else
+		if ! add_cleanup_pending_layer "hw"; then
+			_rollback_post_nft 0 1 "$tmp_nft" "$tmp_slots"
+			log_err "failed persisting pending HW cleanup state"
+			return 1
+		fi
+		hw_err=0
+		reset_all_qdma || hw_err=1
+		clear_pce_cls || hw_err=1
+		debugfs_write "$HNAT_DIR/sqm_toggle" "0" || hw_err=1
+		debugfs_write "$HNAT_DIR/qos_ack_prio" "1" || hw_err=1
+		debugfs_write "$HNAT_DIR/qos_toggle" "0" || hw_err=1
+		if [ "$hw_err" -ne 0 ]; then
+			_rollback_post_nft 1 1 "$tmp_nft" "$tmp_slots"
+			log_err "failed resetting HNAT/QDMA hardware before CAKE fallback"
+			return 1
+		fi
+		if ! apply_cake_fallback "$primary_wan" "$dl_eff" "$ul_eff" "$prev_cake"; then
+			for d in $prev_cake; do
+				record_cake_pending_dev "$d" || true
+			done
+			if [ -n "$prev_cake" ] || [ -n "$(read_cake_pending_devs)" ] || [ "$ul_eff" -gt 0 ] || [ "$dl_eff" -gt 0 ]; then
+				add_cleanup_pending_layer "tc" || true
+			fi
+			_rollback_post_nft 1 1 "$tmp_nft" "$tmp_slots"
+			log_err "failed applying CAKE fallback on $primary_wan"
+			return 1
+		fi
+		[ "$ul_eff" -gt 0 ] || [ "$dl_eff" -gt 0 ] && cake_owner="$primary_wan"
 		eqos_rates="$(eqos_rates_sig_from_file "$tmp_slots")"
 		hw_sig="$(compute_hw_sig "cake_fallback" "$wan_kind" "$wan_devs" "$lan_devs" "$primary_wan" "0" "$eqos_rates")"
 		publish_nft_caches "$tmp_nft" "$tmp_slots" || {
-			rm -f "$tmp_nft" "$tmp_slots"
+			_rollback_post_nft 1 1 "$tmp_nft" "$tmp_slots"
 			log_err "failed publishing nftables caches"
 			return 1
 		}
-		save_state "1" "cake_fallback" "$wan_kind" "$wan_devs" "$CFG_DL" "$CFG_UL" "$CFG_SCH" "$primary_wan" "$hw_sig"
+		save_state "1" "cake_fallback" "$wan_kind" "$wan_devs" "$CFG_DL" "$CFG_UL" "$CFG_SCH" "$cake_owner" "$hw_sig" || {
+			_rollback_post_nft 1 1 "$tmp_nft" "$tmp_slots"
+			log_err "failed saving state"
+			return 1
+		}
 		clear_cake_pending
+		clear_cleanup_pending
 		log_msg "applied mode=cake_fallback dev=$primary_wan dl=${dl_eff}k ul=${ul_eff}k"
 	fi
 	return 0
@@ -1296,8 +1827,12 @@ do_start_impl() {
 
 do_start() {
 	local rc
+	MTK_QOS_DEFERRED=0
 	do_start_impl
 	rc=$?
+	if [ "$MTK_QOS_DEFERRED" = "1" ]; then
+		return 0
+	fi
 	if [ "$rc" -eq 0 ]; then
 		write_last_apply "success"
 		clear_pending_apply
@@ -1312,19 +1847,30 @@ do_sync() {
 	local hook_on dl_eff ul_eff eqos_rates new_hw_sig old_hw_sig pending hw_ok=0
 	local tmp_nft="$RUN_DIR/mtk_qos.nft.tmp" tmp_slots="$RUN_DIR/eqos_slots.tsv.tmp" rc
 
-	if conflict_qos_active; then
-		log_err "conflict: eqos or mtkhqos is enabled; disable it before enabling mtk-qos"
-		return 1
-	fi
-
 	detect_soc_caps
 	load_config
 	st_active="$(read_state_var active)"
 	if [ "$CFG_ENABLED" != "1" ]; then
-		[ "$st_active" = "1" ] && { do_stop; return $?; }
+		if [ "$st_active" = "1" ] || \
+		   [ -n "$(read_cleanup_pending)" ] || \
+		   [ -n "$(read_cake_pending_devs)" ] || \
+		   nft_has_orphaned_mtk_qos_tables; then
+			do_stop
+			return $?
+		fi
 		return 0
 	fi
+	if conflict_qos_active; then
+		log_err "conflict: eqos or mtkhqos is enabled; disable it before enabling mtk-qos"
+		return 1
+	fi
 	validate_config || return 1
+
+	hook_on="$(read_hook_toggle)"
+	if _mtk_qos_should_defer_to_turboacc "$hook_on"; then
+		log_msg "deferring mtk-qos sync until turboacc finishes disabling HNAT"
+		return 0
+	fi
 
 	pending="$(read_pending_apply)"
 	st_mode="$(read_state_var mode)"
@@ -1351,7 +1897,6 @@ do_sync() {
 
 	dl_eff="$(calc_effective_bw "$CFG_DL" "$CFG_OVERHEAD")"
 	ul_eff="$(calc_effective_bw "$CFG_UL" "$CFG_OVERHEAD")"
-	hook_on="$(read_hook_toggle)"
 
 	if [ "$hook_on" = "1" ] && [ "$st_mode" != "coprocessor_4x" ]; then
 		do_start
@@ -1380,7 +1925,10 @@ do_sync() {
 	else
 		eqos_rates="$(eqos_rates_sig_from_file "$tmp_slots")"
 		new_hw_sig="$(compute_hw_sig "cake_fallback" "$wan_kind" "$wan_devs" "$lan_devs" "$primary_wan" "0" "$eqos_rates")"
-		if [ "$new_hw_sig" = "$old_hw_sig" ]; then
+		if [ "$new_hw_sig" = "$old_hw_sig" ] && \
+		   [ -z "$(read_cake_pending_devs)" ] && \
+		   live_cake_matches "$primary_wan" "$dl_eff" "$ul_eff" && \
+		   live_hw_matches "$hook_on" "$dl_eff" "$ul_eff" "0"; then
 			hw_ok=1
 		fi
 	fi
@@ -1460,12 +2008,12 @@ sum_all_qdma_queues() {
 }
 
 json_escape() {
-	printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g' | tr '\n' ' '
+	printf '%s' "$1" | LC_ALL=C tr '\000-\037\177' ' ' | sed 's/\\/\\\\/g; s/"/\\"/g'
 }
 
 do_json() {
 	local wan_devs wan_kind primary_wan st_active st_mode hook_on sqm_raw sqm_en qos_mode
-	local last_apply=unknown ppe_stats q_stats
+	local last_apply=unknown ppe_stats q_stats cfg_dl_j cfg_ul_j fast_bind_j
 	local dpi_raw dpi_on rt_pkts=0 fair_pkts=0 vid_pkts=0 p2p_pkts=0 eqos_flows=0
 	local ppe_bound=null ppe_total=0 pce_supported=0 pce_loaded=0 pce_active=0 wed_present=0 conflict_flag=0
 	local sch2 s2_en s2_alg s2_rate sch3 s3_en s3_alg s3_rate cake_line=""
@@ -1482,7 +2030,8 @@ do_json() {
 		wan_kind="$(classify_wan_kind "$wan_devs")"
 	fi
 
-	st_active="$(read_state_var active)"; : "${st_active:=0}"
+	st_active="$(read_state_var active)"
+	st_active="$(normalize_uint "$st_active")" || st_active=0
 	st_mode="$(read_state_var mode)"
 	last_apply="$(cat "$LAST_APPLY_FILE" 2>/dev/null)"
 	case "$last_apply" in success|failed) ;; *) last_apply=unknown ;; esac
@@ -1493,10 +2042,20 @@ do_json() {
 	sqm_en=0; qos_mode=0
 	if [ -r "$HNAT_DIR/sqm_toggle" ]; then
 		sqm_raw="$(cat "$HNAT_DIR/sqm_toggle" 2>/dev/null)"
-		sqm_en="$(printf '%s\n' "$sqm_raw" | sed -n 's/.*enabled=\([0-9]*\).*/\1/p' | head -n 1)"
-		qos_mode="$(printf '%s\n' "$sqm_raw" | sed -n 's/.*qos_toggle=\([0-9]*\).*/\1/p' | head -n 1)"
+		if printf '%s\n' "$sqm_raw" | grep -q 'qos_toggle='; then
+			sqm_en="$(printf '%s\n' "$sqm_raw" | sed -n 's/.*enabled=\([0-9]*\).*/\1/p' | head -n 1)"
+			qos_mode="$(printf '%s\n' "$sqm_raw" | sed -n 's/.*qos_toggle=\([0-9]*\).*/\1/p' | head -n 1)"
+		else
+			sqm_en="$(printf '%s' "$sqm_raw" | tr -d ' \t\r\n')"
+			if [ -r "$HNAT_DIR/qos_toggle" ]; then
+				qos_mode="$(head -n 1 "$HNAT_DIR/qos_toggle" 2>/dev/null | tr -d '\r')"
+				qos_mode="${qos_mode#"${qos_mode%%[! 	]*}"}"
+				qos_mode="${qos_mode%% *}"
+			fi
+		fi
 	fi
-	: "${sqm_en:=0}"; : "${qos_mode:=0}"
+	sqm_en="$(normalize_uint "$sqm_en")" || sqm_en=0
+	qos_mode="$(normalize_uint "$qos_mode")" || qos_mode=0
 
 	dpi_on="$CFG_DPI"
 	if [ -r "$HNAT_DIR/qos_dpi" ]; then
@@ -1508,7 +2067,15 @@ do_json() {
 		p2p_pkts="$(printf '%s\n' "$dpi_raw" | sed -n 's/.*p2p_pkts=\([0-9]*\).*/\1/p' | head -n 1)"
 		eqos_flows="$(printf '%s\n' "$dpi_raw" | sed -n 's/.*eqos_flows=\([0-9]*\).*/\1/p' | head -n 1)"
 	fi
-	: "${dpi_on:=0}"; : "${rt_pkts:=0}"; : "${fair_pkts:=0}"; : "${vid_pkts:=0}"; : "${p2p_pkts:=0}"; : "${eqos_flows:=0}"
+	dpi_on="$(normalize_uint "$dpi_on")" || dpi_on=0
+	rt_pkts="$(normalize_uint "$rt_pkts")" || rt_pkts=0
+	fair_pkts="$(normalize_uint "$fair_pkts")" || fair_pkts=0
+	vid_pkts="$(normalize_uint "$vid_pkts")" || vid_pkts=0
+	p2p_pkts="$(normalize_uint "$p2p_pkts")" || p2p_pkts=0
+	eqos_flows="$(normalize_uint "$eqos_flows")" || eqos_flows=0
+	cfg_dl_j="$(normalize_uint "$CFG_DL")" || cfg_dl_j=0
+	cfg_ul_j="$(normalize_uint "$CFG_UL")" || cfg_ul_j=0
+	fast_bind_j="$(normalize_uint "$CFG_FAST_BIND")" || fast_bind_j=5
 
 	if [ -r "$PPE_STATUS" ]; then
 		ppe_stats="$(awk '
@@ -1534,16 +2101,21 @@ do_json() {
 	if [ -r "$PCE_DIR/cls_entry" ]; then
 		pce_active="$(awk '/enabled: 1/ { count++ } END { print count + 0 }' "$PCE_DIR/cls_entry" 2>/dev/null)"
 	fi
+	pce_active="$(normalize_uint "$pce_active")" || pce_active=0
 	{ [ -d "$SYS_MOD/mtk_wed" ] || [ -d "$SYS_MOD/mtk_warp" ] || [ -d "$SYS_NET/ra0" ] || [ -d "$SYS_NET/rai0" ]; } && wed_present=1
 
 	sch2="$(read_sch_summary 2)"
 	IFS=' ' read -r s2_en s2_alg s2_rate <<EOF
 $sch2
 EOF
+	s2_en="$(normalize_uint "$s2_en")" || s2_en=0
+	s2_rate="$(normalize_uint "$s2_rate")" || s2_rate=0
 	sch3="$(read_sch_summary 3)"
 	IFS=' ' read -r s3_en s3_alg s3_rate <<EOF
 $sch3
 EOF
+	s3_en="$(normalize_uint "$s3_en")" || s3_en=0
+	s3_rate="$(normalize_uint "$s3_rate")" || s3_rate=0
 
 	q_stats="$(sum_all_qdma_queues)"
 	IFS=' ' read -r u_eqos u_rt u_fair u_vid u_p2p d_eqos d_rt d_fair d_vid d_p2p <<EOF
@@ -1552,28 +2124,36 @@ EOF
 	: "${u_eqos:=0,0}" "${u_rt:=0,0}" "${u_fair:=0,0}" "${u_vid:=0,0}" "${u_p2p:=0,0}"
 	: "${d_eqos:=0,0}" "${d_rt:=0,0}" "${d_fair:=0,0}" "${d_vid:=0,0}" "${d_p2p:=0,0}"
 
-	if command -v "$TC_BIN" >/dev/null 2>&1 && [ -d "$SYS_NET/$primary_wan" ]; then
-		cake_line="$("$TC_BIN" qdisc show dev "$primary_wan" 2>/dev/null | grep 'qdisc cake ' | head -n 1)"
+	if command -v "$TC_BIN" >/dev/null 2>&1; then
+		if [ -d "$SYS_NET/$primary_wan" ]; then
+			cake_line="$("$TC_BIN" qdisc show dev "$primary_wan" 2>/dev/null | grep 'qdisc cake ' | head -n 1)"
+		fi
+		if [ -z "$cake_line" ] && [ -d "$SYS_NET/$IFB_DEV" ]; then
+			cake_line="$("$TC_BIN" qdisc show dev "$IFB_DEV" 2>/dev/null | grep 'qdisc cake ' | head -n 1)"
+		fi
 	fi
 
 	if [ -r "$RUN_DIR/eqos_slots.tsv" ]; then
 		while IFS='|' read -r slot ul_r dl_r max_c ip mac cmt; do
-			is_uint "$slot" || continue
+			slot="$(normalize_uint "$slot")" || continue
+			ul_r="$(normalize_uint "$ul_r")" || ul_r=0
+			dl_r="$(normalize_uint "$dl_r")" || dl_r=0
+			max_c="$(normalize_uint "$max_c")" || max_c=0
 			[ -n "$slots_json" ] && slots_json="${slots_json},"
-			slots_json="${slots_json}{\"slot\":${slot},\"ul_kbps\":${ul_r:-0},\"dl_kbps\":${dl_r:-0},\"max_conn\":${max_c:-0},\"ip\":\"$(json_escape "$ip")\",\"mac\":\"$(json_escape "$mac")\",\"comment\":\"$(json_escape "$cmt")\"}"
+			slots_json="${slots_json}{\"slot\":${slot},\"ul_kbps\":${ul_r},\"dl_kbps\":${dl_r},\"max_conn\":${max_c},\"ip\":\"$(json_escape "$ip")\",\"mac\":\"$(json_escape "$mac")\",\"comment\":\"$(json_escape "$cmt")\"}"
 		done < "$RUN_DIR/eqos_slots.tsv"
 	fi
 
-	printf '{"soc":"%s","netsys_ver":%d,"max_rate_kbps":%d,"enabled":%d,"active":%d,"conflict":%d,"mode":"%s","last_apply":"%s","wan_kind":"%s","wan_dev":"%s","wan_devs":"%s","download_kbps":%d,"upload_kbps":%d,"hook_toggle":%d,"qos_toggle":%d,"sqm_toggle":%d,"dpi_enabled":%d,"fast_bind_pkt":%d,"ppe_bound":%s,"ppe_total":%d,"pce":{"supported":%d,"loaded":%d,"active_cls":%d},"wed_present":%d,"sch2":{"enabled":%d,"alg":"%s","rate":%d},"sch3":{"enabled":%d,"alg":"%s","rate":%d},"dpi_stats":{"realtime_pkts":%s,"fair_pkts":%s,"video_pkts":%s,"p2p_pkts":%s,"eqos_flows":%s},"queues":{"ul_eqos":[%s],"ul_rt":[%s],"ul_fair":[%s],"ul_video":[%s],"ul_p2p":[%s],"dl_eqos":[%s],"dl_rt":[%s],"dl_fair":[%s],"dl_video":[%s],"dl_p2p":[%s]},"eqos_slots":[%s],"cake":"%s"}\n' \
+	printf '{"soc":"%s","netsys_ver":%s,"max_rate_kbps":%s,"enabled":%s,"active":%s,"conflict":%s,"mode":"%s","last_apply":"%s","wan_kind":"%s","wan_dev":"%s","wan_devs":"%s","download_kbps":%s,"upload_kbps":%s,"hook_toggle":%s,"qos_toggle":%s,"sqm_toggle":%s,"dpi_enabled":%s,"fast_bind_pkt":%s,"ppe_bound":%s,"ppe_total":%s,"pce":{"supported":%s,"loaded":%s,"active_cls":%s},"wed_present":%s,"sch2":{"enabled":%s,"alg":"%s","rate":%s},"sch3":{"enabled":%s,"alg":"%s","rate":%s},"dpi_stats":{"realtime_pkts":%s,"fair_pkts":%s,"video_pkts":%s,"p2p_pkts":%s,"eqos_flows":%s},"queues":{"ul_eqos":[%s],"ul_rt":[%s],"ul_fair":[%s],"ul_video":[%s],"ul_p2p":[%s],"dl_eqos":[%s],"dl_rt":[%s],"dl_fair":[%s],"dl_video":[%s],"dl_p2p":[%s]},"eqos_slots":[%s],"cake":"%s"}\n' \
 		"$(json_escape "$MTK_QOS_SOC")" "$MTK_QOS_NETSYS_VER" "$MTK_QOS_MAX_RATE_KBPS" \
 		"$([ "$CFG_ENABLED" = "1" ] && echo 1 || echo 0)" \
 		"$st_active" "$conflict_flag" \
 		"$(json_escape "$st_mode")" "$(json_escape "$last_apply")" "$(json_escape "$wan_kind")" \
 		"$(json_escape "$primary_wan")" "$(json_escape "$wan_devs")" \
-		"$CFG_DL" "$CFG_UL" "$hook_on" "$qos_mode" "$sqm_en" "$dpi_on" "$CFG_FAST_BIND" \
+		"$cfg_dl_j" "$cfg_ul_j" "$hook_on" "$qos_mode" "$sqm_en" "$dpi_on" "$fast_bind_j" \
 		"$ppe_bound" "$ppe_total" "$pce_supported" "$pce_loaded" "$pce_active" "$wed_present" \
-		"${s2_en:-0}" "$(json_escape "$s2_alg")" "${s2_rate:-0}" \
-		"${s3_en:-0}" "$(json_escape "$s3_alg")" "${s3_rate:-0}" \
+		"$s2_en" "$(json_escape "$s2_alg")" "$s2_rate" \
+		"$s3_en" "$(json_escape "$s3_alg")" "$s3_rate" \
 		"$rt_pkts" "$fair_pkts" "$vid_pkts" "$p2p_pkts" "$eqos_flows" \
 		"$u_eqos" "$u_rt" "$u_fair" "$u_vid" "$u_p2p" \
 		"$d_eqos" "$d_rt" "$d_fair" "$d_vid" "$d_p2p" \
@@ -1589,19 +2169,157 @@ do_status() {
 	[ -r "$PCE_DIR/cls_entry" ] && printf -- '--- pce cls_entry (20..31) ---\n' && grep -A 3 -E '^CLS Entry(2[0-9]|3[01])' "$PCE_DIR/cls_entry"
 }
 
+_mtk_qos_parse_wait_secs() {
+	local raw="$1" val=""
+
+	case "$raw" in
+	''|*[!0-9]*) printf '5\n'; return 0 ;;
+	esac
+	val="${raw#"${raw%%[!0]*}"}"
+	[ -n "$val" ] || val="0"
+	if [ "${#val}" -gt 9 ] || [ "$val" -gt 60 ]; then
+		printf '60\n'
+		return 0
+	fi
+	printf '%s\n' "$val"
+}
+
+_mtk_qos_flock_supports_wait() {
+	local help=""
+
+	help="$(flock --help 2>&1 || true)"
+	case "$help" in
+	*-w*)
+		case "$help" in
+		*-E*) return 0 ;;
+		esac
+		;;
+	esac
+	return 1
+}
+
+# Post-flock SIG_IGN shield prevents orphaned lock holders across execve into
+# ubus/ucode/modprobe/nft/tc/ip; SIGKILL is required for external hard aborts.
 with_hnat_lock() {
 	local lock_file="${HNAT_QDMA_LOCK:-/var/lock/mtk-hnat-qdma.lock}"
-	local lock_dir
+	local lock_dir wait_s i=0 rc=0 frc=0 crc=0 def_rc=0
 	lock_dir="$(dirname "$lock_file")"
+	wait_s="$(_mtk_qos_parse_wait_secs "${MTK_QOS_LOCK_WAIT_SECS:-5}")"
 	if command -v flock >/dev/null 2>&1 && \
 	   mkdir -p "$lock_dir" 2>/dev/null && \
 	   touch "$lock_file" 2>/dev/null && \
 	   [ -w "$lock_file" ]; then
-		(
-			flock -x 9 || exit 1
-			"$@"
-		) 9>"$lock_file"
+		_mtk_qos_enter_defer
+		if _mtk_qos_flock_supports_wait; then
+			(
+				{ command exec 9>"$lock_file"; } 2>/dev/null || exit 125
+				frc=0
+				if [ "$wait_s" -eq 0 ]; then
+					flock -x -n 9 2>/dev/null || frc=$?
+					if [ "$frc" -eq 0 ]; then
+						trap '' TERM INT HUP
+						crc=0
+						"$@" || crc=$?
+						case "$crc" in 124|125) exit 1 ;; esac
+						exit "$crc"
+					fi
+					[ "$frc" -eq 1 ] && exit 124
+					exit 125
+				fi
+				flock -x -w "$wait_s" -E 124 9 2>/dev/null || frc=$?
+				if [ "$frc" -eq 0 ]; then
+					trap '' TERM INT HUP
+					crc=0
+					"$@" || crc=$?
+					case "$crc" in 124|125) exit 1 ;; esac
+					exit "$crc"
+				fi
+				[ "$frc" -eq 124 ] && exit 124
+				exit 125
+			) || rc=$?
+			if [ "$rc" -eq 125 ]; then
+				def_rc="$_MTK_QOS_DEFERRED_RC"
+				[ "$def_rc" -ne 0 ] || log_err "failed acquiring HNAT/QDMA shared lock"
+				_mtk_qos_leave_defer
+				[ "$def_rc" -ne 0 ] && return "$def_rc"
+				return 75
+			fi
+			if [ "$rc" -eq 124 ]; then
+				def_rc="$_MTK_QOS_DEFERRED_RC"
+				[ "$def_rc" -ne 0 ] || log_err "HNAT/QDMA shared lock busy after ${wait_s}s; deferring operation"
+				_mtk_qos_leave_defer
+				[ "$def_rc" -ne 0 ] && return "$def_rc"
+				return 75
+			fi
+			if [ "$_MTK_QOS_SIG_DEPTH" -eq 1 ] && [ "$_MTK_QOS_DEFERRED_RC" -ne 0 ] && [ "$rc" -eq 0 ]; then
+				def_rc="$_MTK_QOS_DEFERRED_RC"
+				_mtk_qos_leave_defer
+				return "$def_rc"
+			fi
+			_mtk_qos_leave_defer
+			return "$rc"
+		fi
+		while [ "$i" -le "$wait_s" ]; do
+			if [ "$_MTK_QOS_DEFERRED_RC" -ne 0 ]; then
+				def_rc="$_MTK_QOS_DEFERRED_RC"
+				_mtk_qos_restore_signals
+				[ "$_MTK_QOS_SIG_DEPTH" -gt 0 ] && _MTK_QOS_SIG_DEPTH=$((_MTK_QOS_SIG_DEPTH - 1))
+				return "$def_rc"
+			fi
+			rc=0
+			(
+				{ command exec 9>"$lock_file"; } 2>/dev/null || exit 125
+				frc=0
+				flock -x -n 9 2>/dev/null || frc=$?
+				if [ "$frc" -eq 0 ]; then
+					trap '' TERM INT HUP
+					crc=0
+					"$@" || crc=$?
+					case "$crc" in 124|125) exit 1 ;; esac
+					exit "$crc"
+				fi
+				[ "$frc" -eq 1 ] && exit 124
+				exit 125
+			) || rc=$?
+			if [ "$rc" -eq 125 ]; then
+				def_rc="$_MTK_QOS_DEFERRED_RC"
+				[ "$def_rc" -ne 0 ] || log_err "failed acquiring HNAT/QDMA shared lock"
+				_mtk_qos_leave_defer
+				[ "$def_rc" -ne 0 ] && return "$def_rc"
+				return 75
+			fi
+			if [ "$rc" -ne 124 ]; then
+				if [ "$_MTK_QOS_SIG_DEPTH" -eq 1 ] && [ "$_MTK_QOS_DEFERRED_RC" -ne 0 ] && [ "$rc" -eq 0 ]; then
+					def_rc="$_MTK_QOS_DEFERRED_RC"
+					_mtk_qos_leave_defer
+					return "$def_rc"
+				fi
+				_mtk_qos_leave_defer
+				return "$rc"
+			fi
+			if [ "$_MTK_QOS_DEFERRED_RC" -ne 0 ]; then
+				def_rc="$_MTK_QOS_DEFERRED_RC"
+				_mtk_qos_restore_signals
+				[ "$_MTK_QOS_SIG_DEPTH" -gt 0 ] && _MTK_QOS_SIG_DEPTH=$((_MTK_QOS_SIG_DEPTH - 1))
+				return "$def_rc"
+			fi
+			if [ "$i" -eq "$wait_s" ]; then
+				log_err "HNAT/QDMA shared lock busy after ${wait_s}s; deferring operation"
+				_mtk_qos_leave_defer
+				return 75
+			fi
+			sleep 1
+			i=$((i + 1))
+		done
+		_mtk_qos_leave_defer
+		return 75
 	else
+		if _is_rtl84_default_board; then
+			log_err "flock or HNAT/QDMA lock unavailable; refusing lockless mtk-qos execution"
+			return 75
+		fi
+		command -v logger >/dev/null 2>&1 && \
+			logger -t mtk-qos "WARNING: flock or HNAT/QDMA lock unavailable; running mtk-qos without lock"
 		"$@"
 	fi
 }

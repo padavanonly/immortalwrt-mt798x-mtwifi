@@ -9,14 +9,17 @@ import * as fs from 'fs';
 function run_capture(cmd) {
 	let pipe = fs.popen(cmd, 'r');
 	if (!pipe)
-		return '';
+		return { out: '', rc: -1 };
 	let out = pipe.read('all') || '';
-	pipe.close();
-	return out;
+	let rc = pipe.close();
+	return { out: out, rc: (rc == null ? -1 : rc) };
 }
 
 function read_status_json() {
-	let raw = trim(run_capture('/usr/sbin/mtk-qos json 2>/dev/null'));
+	let res = run_capture('/usr/sbin/mtk-qos json 2>/dev/null');
+	if (res.rc != 0)
+		return { error: 'status command failed', rc: res.rc };
+	let raw = trim(res.out);
 	if (raw == '')
 		return { error: 'empty status output' };
 	try {

@@ -9,6 +9,12 @@ esac
 UCI_BIN="${MTK_QOS_UCI_BIN:-uci}"
 UCI_DIR="${MTK_QOS_UCI_DIR:-/etc/config}"
 QOS_BIN="${MTK_QOS_BIN:-/usr/sbin/mtk-qos}"
+RUN_DIR="${MTK_QOS_RUN_DIR:-/var/run/mtk_qos}"
 
-[ "$("$UCI_BIN" -c "$UCI_DIR" -q get mtk_qos.global.enabled 2>/dev/null)" = "1" ] || exit 0
-"$QOS_BIN" sync >/dev/null 2>&1 || true
+if [ "$("$UCI_BIN" -c "$UCI_DIR" -q get mtk_qos.global.enabled 2>/dev/null)" = "1" ] || \
+   [ -e "$RUN_DIR/cleanup_pending" ] || \
+   [ -e "$RUN_DIR/cake_pending" ] || \
+   [ -e "$RUN_DIR/state" ] || \
+   [ -e "$RUN_DIR/pending_apply" ]; then
+	"$QOS_BIN" sync >/dev/null 2>&1 || true
+fi

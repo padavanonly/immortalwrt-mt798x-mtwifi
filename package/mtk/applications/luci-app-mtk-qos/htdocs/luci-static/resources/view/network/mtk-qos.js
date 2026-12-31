@@ -45,9 +45,6 @@ function fmtWanKind(kind) {
 }
 
 function updateStatusDOM(st) {
-	if (!st || st.error)
-		return;
-
 	var elState = document.getElementById('mtk-qos-state');
 	var elApply = document.getElementById('mtk-qos-last-apply');
 	var elWan = document.getElementById('mtk-qos-wan');
@@ -56,8 +53,26 @@ function updateStatusDOM(st) {
 	var elUl = document.getElementById('mtk-qos-ul');
 	var elDpi = document.getElementById('mtk-qos-dpi');
 
+	if (!st || st.error) {
+		if (elState)
+			elState.textContent = _('Status Unavailable');
+		if (elApply)
+			elApply.textContent = '--';
+		if (elWan)
+			elWan.textContent = '--';
+		if (elCoproc)
+			elCoproc.textContent = '--';
+		if (elDl)
+			elDl.textContent = '--';
+		if (elUl)
+			elUl.textContent = '--';
+		if (elDpi)
+			elDpi.textContent = '--';
+		return;
+	}
+
 	if (elState) {
-		if (st.conflict)
+		if (st.enabled && st.conflict)
 			elState.textContent = _('Blocked (Legacy EQoS / mtkhqos active)');
 		else if (st.active && st.mode === 'coprocessor_4x') {
 			if (st.netsys_ver === 2)
@@ -134,7 +149,9 @@ function pollStatus() {
 	if (!document.getElementById('mtk-qos-state'))
 		return Promise.resolve();
 
-	return callGetStatus().then(updateStatusDOM);
+	return callGetStatus().then(updateStatusDOM).catch(function() {
+		updateStatusDOM({ error: 'status rpc failed' });
+	});
 }
 
 return view.extend({
@@ -149,10 +166,13 @@ return view.extend({
 		var status = (data && data[0]) || {};
 		var hints = (data && data[1] && data[1].hosts) || [];
 		var isV2 = (status && status.netsys_ver === 2);
-		var maxRate = (status && status.max_rate_kbps > 0) ? status.max_rate_kbps : 10000000;
+		var rateUnknown = !status || !!status.error || !(status.max_rate_kbps > 0);
+		var maxRate = !rateUnknown ? status.max_rate_kbps : 2500000;
 		var mapDesc = isV2
 			? _('NETSYS v2 Hardware QoS (max 2.5 Gbit/s QDMA, PPE + QDMA + WED): hardware shaping applies to Wired LAN<->WAN and Wi-Fi->WAN Uplink; Wired WAN->Wi-Fi Downlink and 5G WWAN EXT bypass QDMA HQoS.')
 			: _('Simultaneous hardware EQoS per-host shaping, connection limiting, zero-copy L7 DPI classification, and 13-queue SQM via MT7987/MT7988 PCE + PPE + QDMA + WED across Wired WAN and 5G WWAN.');
+		if (rateUnknown)
+			mapDesc += ' ' + _('Warning: platform rate limit unavailable; using conservative 2.5 Gbit/s maximum.');
 
 		var m = new form.Map(
 			'mtk_qos',
@@ -293,8 +313,7 @@ return view.extend({
 		o.default = '1';
 		o.rmempty = false;
 
-		var eqosGlobal = m.section(form.NamedSection, 'global', 'global');
-		o = eqosGlobal.option(form.Flag, 'eqos_enabled', _('Enable Simultaneous Per-Host EQoS & Connection Limits'));
+		o = s.taboption('engine', form.Flag, 'eqos_enabled', _('Enable Simultaneous Per-Host EQoS & Connection Limits'));
 		o.default = '1';
 		o.rmempty = false;
 

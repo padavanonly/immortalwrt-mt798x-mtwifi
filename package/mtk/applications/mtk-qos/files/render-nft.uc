@@ -85,6 +85,15 @@ function is_ipv6(ip) {
 	return index(ip || '', ':') >= 0 && !!match(trim(ip || ''), /^[0-9a-fA-F:]+(\/\d{1,3})?$/);
 }
 
+function sanitize_comment(s) {
+	let out = '';
+	for (let i = 0; i < length(s); i++) {
+		let c = ord(s, i);
+		out += (c <= 0x1f || c == 0x7f || c == 0x7c) ? ' ' : substr(s, i, 1);
+	}
+	return out;
+}
+
 function to_uint(val) {
 	let n = int(trim('' + (val ?? '0')));
 	return n > 0 ? n : 0;
@@ -175,7 +184,7 @@ if (global_enabled && eqos_enabled) {
 		let ul = to_uint(s.upload_kbps);
 		let dl = to_uint(s.download_kbps);
 		let max_conn = to_uint(s.max_conn);
-		let comment = replace(trim(s.comment || ''), /[\t\r\n|]/g, ' ');
+		let comment = sanitize_comment(trim(s.comment || ''));
 
 		if ((ip == '' && mac == '') || (ul == 0 && dl == 0 && max_conn == 0))
 			return;

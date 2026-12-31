@@ -4,18 +4,18 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=mtk-qos
 PKG_VERSION:=2.0
-PKG_RELEASE:=15
+PKG_RELEASE:=17
 PKG_LICENSE:=GPL-2.0-only
-PKG_ARCH:=all
 
 include $(INCLUDE_DIR)/package.mk
 
 define Package/mtk-qos
   SECTION:=net
   CATEGORY:=Network
+  PKGARCH:=all
   TITLE:=MediaTek NETSYS v3 4-Coprocessor Unified QoS Controller
   PROVIDES:=mtk-npu-sqm
-  DEPENDS:=@!TARGET_mediatek_filogic +kmod-mediatek_hnat +kmod-sched-core +kmod-sched-cake +kmod-ifb +ip +kmod-nft-bridge +kmod-nft-connlimit +nftables-json +tc +ucode +ucode-mod-fs +ucode-mod-uci +ucode-mod-ubus
+  DEPENDS:=@!TARGET_mediatek_filogic +flock +kmod-mediatek_hnat +kmod-sched-core +kmod-sched-cake +kmod-ifb +ip +kmod-nft-bridge +kmod-nft-connlimit +nftables-json +tc +ucode +ucode-mod-fs +ucode-mod-uci +ucode-mod-ubus
 endef
 
 define Package/mtk-qos/description
