@@ -218,13 +218,21 @@ mediatek_setup_macs()
 		label_mac=$(get_mac_label)
 		[ -n "$label_mac" ] || [ ! -r /sys/class/net/eth0/address ] || read -r label_mac < /sys/class/net/eth0/address
 		[ -n "$label_mac" ] || label_mac=$(mtd_get_mac_binary "Factory" 0x1e001c)
-		local b0dat="$(l1dat if2dat ra0)"
-		local b1dat="$(l1dat if2dat rai0)"
+		label_mac=$(macaddr_canonicalize "$label_mac")
+		case "$label_mac" in
+		""|00:00:00:00:00:00|ff:ff:ff:ff:ff:ff)
+			label_mac=""
+			;;
+		esac
+		if [ -n "$label_mac" ]; then
+			local b0dat="$(l1dat if2dat ra0)"
+			local b1dat="$(l1dat if2dat rai0)"
 
-		local b0mac="$(macaddr_add $label_mac 0)"
-		set_mtwifi_default_mac "${b0dat}" "$b0mac"
-		local b1mac="$(macaddr_add $label_mac 2)"
-		set_mtwifi_default_mac "${b1dat}" "$b1mac"
+			local b0mac="$(macaddr_add $label_mac 0)"
+			set_mtwifi_default_mac "${b0dat}" "$b0mac"
+			local b1mac="$(macaddr_add $label_mac 2)"
+			set_mtwifi_default_mac "${b1dat}" "$b1mac"
+		fi
 		;;
 esac
 

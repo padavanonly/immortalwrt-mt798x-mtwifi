@@ -6,7 +6,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=mtkhqos_util
 PKG_VERSION:=1
-PKG_RELEASE:=5
+PKG_RELEASE:=6
 
 PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)
 PKG_CONFIG_DEPENDS:=
@@ -17,13 +17,17 @@ define Package/mtkhqos_util
   SECTION:=MTK Properties
   CATEGORY:=MTK Properties
   TITLE:=mtk hqos utility
-  DEPENDS:=@!TARGET_mediatek_filogic
+  DEPENDS:=@!TARGET_mediatek_filogic +flock +kmod-mediatek_hnat
   VERSION:=$(PKG_RELEASE)-$(REVISION)
   SUBMENU:=Applications
 endef
 
 define Package/mtkhqos_util/description
   mtk hqos util
+endef
+
+define Package/mtkhqos_util/conffiles
+/etc/config/mtkhqos
 endef
 
 define Build/Prepare

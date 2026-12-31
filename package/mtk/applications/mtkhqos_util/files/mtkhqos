@@ -11,11 +11,266 @@ HQOS_DT_DIR="${HQOS_DT_DIR:-/proc/device-tree}"
 HQOS_SYSCTL_DIR="${HQOS_SYSCTL_DIR:-/proc/sys}"
 HQOS_INITD_DIR="${HQOS_INITD_DIR:-/etc/init.d}"
 HQOS_MEMINFO="${HQOS_MEMINFO:-${MTKHQOS_MEMINFO:-/proc/meminfo}}"
+HQOS_SYS_MOD="${HQOS_SYS_MOD:-/sys/module}"
+TURBOACC_INIT_BIN="${TURBOACC_INIT_BIN:-$HQOS_INITD_DIR/turboacc}"
 hqos_path="$HQOS_HNAT_DIR"
 
+_HQOS_SIG_DEPTH=0
+_HQOS_DEFERRED_RC=0
+_HQOS_IGN_HUP=0
+_HQOS_IGN_INT=0
+_HQOS_IGN_TERM=0
+
 dbg() {
-	logger -t "mtkhqos_util" "$1"
+	logger -t "mtkhqos_util" "$1" 2>/dev/null || true
 	echo "$1"
+}
+
+_hqos_is_sig_ignored_in_snap() {
+	local snap="$1" sig="$2" line="" rest=""
+	local nl="
+"
+	rest="${snap}${nl}"
+	while [ -n "$rest" ]; do
+		line="${rest%%"$nl"*}"
+		rest="${rest#*"$nl"}"
+		case "$line" in
+		"trap -- '' ${sig}"|"trap -- '' SIG${sig}"|"trap '' ${sig}"|"trap '' SIG${sig}")
+			return 0
+			;;
+		"trap -- '' "*|"trap '' "*)
+			case " ${line#*"'' "} " in
+			*" ${sig} "*|*" SIG${sig} "*) return 0 ;;
+			esac
+			;;
+		esac
+	done
+	return 1
+}
+
+_hqos_enter_defer() {
+	local snap=""
+
+	if [ "$_HQOS_SIG_DEPTH" -eq 0 ]; then
+		_HQOS_DEFERRED_RC=0
+		_HQOS_IGN_HUP=0
+		_HQOS_IGN_INT=0
+		_HQOS_IGN_TERM=0
+		snap="$(trap 2>/dev/null || true)"
+		_hqos_is_sig_ignored_in_snap "$snap" HUP && _HQOS_IGN_HUP=1
+		_hqos_is_sig_ignored_in_snap "$snap" INT && _HQOS_IGN_INT=1
+		_hqos_is_sig_ignored_in_snap "$snap" TERM && _HQOS_IGN_TERM=1
+		[ "$_HQOS_IGN_HUP" -eq 0 ] && trap '[ "$_HQOS_DEFERRED_RC" -ne 0 ] || _HQOS_DEFERRED_RC=129' HUP
+		[ "$_HQOS_IGN_INT" -eq 0 ] && trap '[ "$_HQOS_DEFERRED_RC" -ne 0 ] || _HQOS_DEFERRED_RC=130' INT
+		[ "$_HQOS_IGN_TERM" -eq 0 ] && trap '[ "$_HQOS_DEFERRED_RC" -ne 0 ] || _HQOS_DEFERRED_RC=143' TERM
+	fi
+	_HQOS_SIG_DEPTH=$((_HQOS_SIG_DEPTH + 1))
+}
+
+_hqos_restore_signals() {
+	[ "$_HQOS_IGN_HUP" -eq 0 ] && trap - HUP
+	[ "$_HQOS_IGN_INT" -eq 0 ] && trap - INT
+	[ "$_HQOS_IGN_TERM" -eq 0 ] && trap - TERM
+}
+
+_hqos_leave_defer() {
+	if [ "$_HQOS_SIG_DEPTH" -gt 0 ]; then
+		_HQOS_SIG_DEPTH=$((_HQOS_SIG_DEPTH - 1))
+	fi
+	if [ "$_HQOS_SIG_DEPTH" -eq 0 ]; then
+		_hqos_restore_signals
+	fi
+}
+
+_hqos_is_rtl84_default_board() {
+	local board="${HQOS_BOARD_NAME:-}"
+
+	if [ -z "$board" ]; then
+		if command -v board_name >/dev/null 2>&1; then
+			board="$(board_name 2>/dev/null)"
+		fi
+	fi
+	[ "$board" = "tplink,tl-7dr7299-v1-dsa" ]
+}
+
+_hqos_parse_u32_hex_or_dec() {
+	local v="$1" h="" hi="" lo=""
+
+	case "$v" in
+	0x*|0X*)
+		h="${v#??}"
+		[ -n "$h" ] && [ "${#h}" -le 8 ] || return 1
+		case "$h" in *[!0-9a-fA-F]*) return 1 ;; esac
+		printf '%d' "$((0x$h))" 2>/dev/null || return 1
+		;;
+	''|*[!0-9]*) return 1 ;;
+	*)
+		v="${v#"${v%%[!0]*}"}"
+		[ -n "$v" ] || v="0"
+		[ "${#v}" -le 10 ] || return 1
+		if [ "${#v}" -eq 10 ]; then
+			hi="${v%?}"
+			lo="${v#?????????}"
+			if [ "$hi" -gt 429496729 ] || { [ "$hi" -eq 429496729 ] && [ "$lo" -gt 5 ]; }; then
+				return 1
+			fi
+		fi
+		printf '%s\n' "$v"
+		;;
+	esac
+}
+
+_hqos_rtl84_confirmed_disabled() {
+	local status_file="$hqos_path/rtl84_status"
+	local raw="" rc=0 rem="" line="" k="" rest="" v="" seen_keys=" " req_cnt=0 norm=""
+	local st_req="" st_eff="" st_state="" st_det="" st_att="" st_pend=""
+	local st_fw_known="" st_fw_sync="" st_tx="" st_rx="" st_fport="" st_cache=""
+	local nl="
+"
+	local cr=""
+	cr="$(printf '\r')"
+
+	[ -r "$status_file" ] || return 1
+	raw="$(cat "$status_file" 2>/dev/null; rc=$?; printf 'X'; exit "$rc")" || return 1
+	raw="${raw%X}"
+	[ -n "$raw" ] || return 1
+	case "$raw" in *"$nl") ;; *) return 1 ;; esac
+
+	rem="$raw"
+	while [ -n "$rem" ]; do
+		line="${rem%%"$nl"*}"
+		rem="${rem#*"$nl"}"
+		case "$line" in *"$cr"*) return 1 ;; esac
+		line="${line#"${line%%[! 	]*}"}"
+		line="${line%"${line##*[! 	]}"}"
+		[ -n "$line" ] || return 1
+		k="${line%%[ 	]*}"
+		rest="${line#"$k"}"
+		[ -n "$rest" ] || return 1
+		v="${rest#"${rest%%[! 	]*}"}"
+		[ -n "$k" ] && [ -n "$v" ] || return 1
+		case "$v" in *" "*|*"	"*) return 1 ;; esac
+		case "$k" in ''|*[!A-Za-z0-9_-]*) return 1 ;; esac
+		case "$seen_keys" in *" $k "*) return 1 ;; esac
+		seen_keys="${seen_keys}${k} "
+
+		case "$k" in
+		requested_mode)
+			norm="$(_hqos_parse_u32_hex_or_dec "$v")" || return 1
+			st_req="$norm"; req_cnt=$((req_cnt + 1)) ;;
+		effective_mode)
+			norm="$(_hqos_parse_u32_hex_or_dec "$v")" || return 1
+			st_eff="$norm"; req_cnt=$((req_cnt + 1)) ;;
+		state)
+			case "$v" in DISABLED|STARTING|ACTIVE|DRAINING|RECOVERING|FAULTED) ;; *) return 1 ;; esac
+			st_state="$v"; req_cnt=$((req_cnt + 1)) ;;
+		detaching)
+			case "$v" in 0|1) ;; *) return 1 ;; esac
+			st_det="$v"; req_cnt=$((req_cnt + 1)) ;;
+		attaching)
+			case "$v" in 0|1) ;; *) return 1 ;; esac
+			st_att="$v"; req_cnt=$((req_cnt + 1)) ;;
+		tx_fw_disable_pending)
+			case "$v" in 0|1) ;; *) return 1 ;; esac
+			st_pend="$v"; req_cnt=$((req_cnt + 1)) ;;
+		fw_flags_known)
+			case "$v" in 0|1) ;; *) return 1 ;; esac
+			st_fw_known="$v"; req_cnt=$((req_cnt + 1)) ;;
+		fw_sync_pending)
+			case "$v" in 0|1) ;; *) return 1 ;; esac
+			st_fw_sync="$v"; req_cnt=$((req_cnt + 1)) ;;
+		tx_armed)
+			case "$v" in 0|1) ;; *) return 1 ;; esac
+			st_tx="$v"; req_cnt=$((req_cnt + 1)) ;;
+		rx_armed)
+			case "$v" in 0|1) ;; *) return 1 ;; esac
+			st_rx="$v"; req_cnt=$((req_cnt + 1)) ;;
+		rx_fport)
+			case "$v" in TDMA|PDMA|DROP|PPE|PPE1|PPE2|N/A|OTHER) ;; *) return 1 ;; esac
+			st_fport="$v"; req_cnt=$((req_cnt + 1)) ;;
+		ppe_cache_pending)
+			case "$v" in 0|1) ;; *) return 1 ;; esac
+			st_cache="$v"; req_cnt=$((req_cnt + 1)) ;;
+		esac
+	done
+
+	[ "$req_cnt" -eq 12 ] || return 1
+	[ "$st_req" = "0" ] && [ "$st_eff" = "0" ] && \
+	[ "$st_state" = "DISABLED" ] && [ "$st_det" = "0" ] && \
+	[ "$st_att" = "0" ] && [ "$st_pend" = "0" ] && \
+	[ "$st_fw_known" = "1" ] && [ "$st_fw_sync" = "0" ] && \
+	[ "$st_tx" = "0" ] && [ "$st_rx" = "0" ] || return 1
+	case "$st_fport" in
+	PDMA|DROP|PPE|PPE1|PPE2) return 0 ;;
+	*) return 1 ;;
+	esac
+}
+
+_hqos_hook_confirmed_disabled() {
+	local hook_file="$hqos_path/hook_toggle"
+	local val=""
+
+	[ -r "$hook_file" ] || return 1
+	val="$(tr -d ' \t\r\n' < "$hook_file" 2>/dev/null)" || return 1
+	case "$val" in
+	0|disabled|disable|off) return 0 ;;
+	*) return 1 ;;
+	esac
+}
+
+_hqos_turboacc_hnat_disabled() {
+	local fp="" hnat_en=""
+
+	[ -x "$TURBOACC_INIT_BIN" ] || return 1
+	"$TURBOACC_INIT_BIN" enabled >/dev/null 2>&1 || return 1
+	fp="$(uci -q get turboacc.config.fastpath 2>/dev/null)"
+	[ -n "$fp" ] || fp="none"
+	case "$fp" in
+	none|disabled)
+		return 0
+		;;
+	mediatek_hnat)
+		hnat_en="$(uci -q get turboacc.config.fastpath_mh_hnat 2>/dev/null)"
+		[ -n "$hnat_en" ] || hnat_en="$(uci -q get turboacc.config.fastpath_mh_eth_hnat 2>/dev/null)"
+		[ -n "$hnat_en" ] || hnat_en="1"
+		case "$hnat_en" in
+		1|on|true|yes|enabled) return 1 ;;
+		*) return 0 ;;
+		esac
+		;;
+	*)
+		return 0
+		;;
+	esac
+}
+
+_hqos_parse_wait_secs() {
+	local raw="$1" val=""
+
+	case "$raw" in
+	''|*[!0-9]*) printf '5\n'; return 0 ;;
+	esac
+	val="${raw#"${raw%%[!0]*}"}"
+	[ -n "$val" ] || val="0"
+	if [ "${#val}" -gt 9 ] || [ "$val" -gt 60 ]; then
+		printf '60\n'
+		return 0
+	fi
+	printf '%s\n' "$val"
+}
+
+_hqos_flock_supports_wait() {
+	local help=""
+
+	help="$(flock --help 2>&1 || true)"
+	case "$help" in
+	*-w*)
+		case "$help" in
+		*-E*) return 0 ;;
+		esac
+		;;
+	esac
+	return 1
 }
 
 sysctl_write_if_writable() {
@@ -97,19 +352,125 @@ apply_ram_tiered_net_sysctls() {
 
 with_hnat_lock() {
 	local lock_file="${HNAT_QDMA_LOCK:-/var/lock/mtk-hnat-qdma.lock}"
-	local lock_dir
+	local lock_dir wait_s i=0 rc=0 frc=0 crc=0 def_rc=0
+
 	lock_dir="$(dirname "$lock_file")"
+	wait_s="$(_hqos_parse_wait_secs "${MTKHQOS_LOCK_WAIT_SECS:-5}")"
 	if command -v flock >/dev/null 2>&1 && \
 	   mkdir -p "$lock_dir" 2>/dev/null && \
 	   touch "$lock_file" 2>/dev/null && \
 	   [ -w "$lock_file" ]; then
-		(
-			flock -x 9 || exit 1
-			"$@"
-		) 9>"$lock_file"
-	else
-		"$@"
+		_hqos_enter_defer
+		if _hqos_flock_supports_wait; then
+			(
+				{ command exec 9>"$lock_file"; } 2>/dev/null || exit 125
+				frc=0
+				if [ "$wait_s" -eq 0 ]; then
+					flock -x -n 9 2>/dev/null || frc=$?
+					if [ "$frc" -eq 0 ]; then
+						trap '' TERM INT HUP
+						crc=0
+						"$@" || crc=$?
+						case "$crc" in 124|125) exit 1 ;; esac
+						exit "$crc"
+					fi
+					[ "$frc" -eq 1 ] && exit 124
+					exit 125
+				fi
+				flock -x -w "$wait_s" -E 124 9 2>/dev/null || frc=$?
+				if [ "$frc" -eq 0 ]; then
+					trap '' TERM INT HUP
+					crc=0
+					"$@" || crc=$?
+					case "$crc" in 124|125) exit 1 ;; esac
+					exit "$crc"
+				fi
+				[ "$frc" -eq 124 ] && exit 124
+				exit 125
+			) || rc=$?
+			if [ "$rc" -eq 125 ]; then
+				def_rc="$_HQOS_DEFERRED_RC"
+				[ "$def_rc" -ne 0 ] || dbg "ERROR: failed acquiring HNAT/QDMA shared lock"
+				_hqos_leave_defer
+				[ "$def_rc" -ne 0 ] && return "$def_rc"
+				return 75
+			fi
+			if [ "$rc" -eq 124 ]; then
+				def_rc="$_HQOS_DEFERRED_RC"
+				[ "$def_rc" -ne 0 ] || dbg "ERROR: HNAT/QDMA shared lock busy after ${wait_s}s; deferring operation"
+				_hqos_leave_defer
+				[ "$def_rc" -ne 0 ] && return "$def_rc"
+				return 75
+			fi
+			if [ "$_HQOS_SIG_DEPTH" -eq 1 ] && [ "$_HQOS_DEFERRED_RC" -ne 0 ] && [ "$rc" -eq 0 ]; then
+				def_rc="$_HQOS_DEFERRED_RC"
+				_hqos_leave_defer
+				return "$def_rc"
+			fi
+			_hqos_leave_defer
+			return "$rc"
+		fi
+		while [ "$i" -le "$wait_s" ]; do
+			if [ "$_HQOS_DEFERRED_RC" -ne 0 ]; then
+				def_rc="$_HQOS_DEFERRED_RC"
+				_hqos_restore_signals
+				[ "$_HQOS_SIG_DEPTH" -gt 0 ] && _HQOS_SIG_DEPTH=$((_HQOS_SIG_DEPTH - 1))
+				return "$def_rc"
+			fi
+			rc=0
+			(
+				{ command exec 9>"$lock_file"; } 2>/dev/null || exit 125
+				frc=0
+				flock -x -n 9 2>/dev/null || frc=$?
+				if [ "$frc" -eq 0 ]; then
+					trap '' TERM INT HUP
+					crc=0
+					"$@" || crc=$?
+					case "$crc" in 124|125) exit 1 ;; esac
+					exit "$crc"
+				fi
+				[ "$frc" -eq 1 ] && exit 124
+				exit 125
+			) || rc=$?
+			if [ "$rc" -eq 125 ]; then
+				def_rc="$_HQOS_DEFERRED_RC"
+				[ "$def_rc" -ne 0 ] || dbg "ERROR: failed acquiring HNAT/QDMA shared lock"
+				_hqos_leave_defer
+				[ "$def_rc" -ne 0 ] && return "$def_rc"
+				return 75
+			fi
+			if [ "$rc" -ne 124 ]; then
+				if [ "$_HQOS_SIG_DEPTH" -eq 1 ] && [ "$_HQOS_DEFERRED_RC" -ne 0 ] && [ "$rc" -eq 0 ]; then
+					def_rc="$_HQOS_DEFERRED_RC"
+					_hqos_leave_defer
+					return "$def_rc"
+				fi
+				_hqos_leave_defer
+				return "$rc"
+			fi
+			if [ "$_HQOS_DEFERRED_RC" -ne 0 ]; then
+				def_rc="$_HQOS_DEFERRED_RC"
+				_hqos_restore_signals
+				[ "$_HQOS_SIG_DEPTH" -gt 0 ] && _HQOS_SIG_DEPTH=$((_HQOS_SIG_DEPTH - 1))
+				return "$def_rc"
+			fi
+			if [ "$i" -eq "$wait_s" ]; then
+				dbg "ERROR: HNAT/QDMA shared lock busy after ${wait_s}s; deferring operation"
+				_hqos_leave_defer
+				return 75
+			fi
+			sleep 1
+			i=$((i + 1))
+		done
+		_hqos_leave_defer
+		return 75
 	fi
+	if _hqos_is_rtl84_default_board; then
+		dbg "ERROR: flock or HNAT/QDMA lock unavailable; refusing lockless mtkhqos execution"
+		return 75
+	fi
+	dbg "WARNING: flock or HNAT/QDMA lock unavailable; running mtkhqos without lock"
+	"$@"
 }
 
 mtkhqos_main() {
@@ -154,6 +515,11 @@ config_get sch1_enable global sch1_enable 0
 config_get sch1_mode global sch1_mode 0
 config_get sch1_bw global sch1_bw 1000000
 
+if _hqos_turboacc_hnat_disabled; then
+	dbg "skipping mtkhqos HNAT/QDMA programming: turboacc disables HNAT"
+	return 0
+fi
+
 sch_mode2str() {
 	if [ "$1" = "0" ]; then
 		echo "wrr"
@@ -179,8 +545,27 @@ if [ ! -d "$hqos_path" ]; then
 fi
 
 if [ "$hnat" -eq "0" ]; then
-	# disable hnat & hqos
+	# disable hnat & hqos; on RTL8_4 board require disarm via mtk-npu-rtl84 stop first
+	if _hqos_is_rtl84_default_board && { [ -e "$hqos_path/rtl84_status" ] || [ -d "$HQOS_SYS_MOD/mtkhnat" ]; }; then
+		if ! _hqos_rtl84_confirmed_disabled; then
+			dbg "ERROR: RTL8_4 NPU offload not confirmed disabled; run /etc/init.d/mtk-npu-rtl84 stop first"
+			return 75
+		fi
+	fi
 	dbg "disable hnat & hqos"
+	if [ ! -e "$hqos_path/hook_toggle" ] || [ ! -w "$hqos_path/hook_toggle" ]; then
+		dbg "ERROR: HNAT debugfs hook_toggle is not available"
+		return 10
+	fi
+	if ! echo 0 > "$hqos_path/hook_toggle" 2>/dev/null; then
+		dbg "ERROR: failed to write HNAT hook_toggle=0"
+		return 11
+	fi
+	if ! _hqos_hook_confirmed_disabled; then
+		dbg "ERROR: failed to confirm HNAT hook_toggle disabled"
+		return 16
+	fi
+
 	echo 0 $(sch_mode2str "$sch0_mode") "${sch0_bw}" > "$hqos_path/qdma_sch0"
 	echo 0 $(sch_mode2str "$sch1_mode") "${sch1_bw}" > "$hqos_path/qdma_sch1"
 
@@ -191,8 +576,6 @@ if [ "$hnat" -eq "0" ]; then
 	done
 
 	echo 0 > "$hqos_path/qos_toggle"
-	echo 0 > "$hqos_path/hook_toggle"
-
 	return 0
 fi
 
@@ -215,7 +598,13 @@ if [ "$hqos" -eq 0 ]; then
 	done
 
 	echo 1 > "$hqos_path/hook_toggle"
-	echo 0 > "$hqos_path/qos_toggle"
+	cur_qos=""
+	[ -r "$hqos_path/qos_toggle" ] && cur_qos="$(awk '{print $1; exit}' "$hqos_path/qos_toggle" 2>/dev/null)"
+	if [ "$cur_qos" = "2" ] && [ -x "$HQOS_INITD_DIR/pppq-ebl.init" ]; then
+		dbg "preserving qos_toggle=2 for active pppq-ebl"
+	else
+		echo 0 > "$hqos_path/qos_toggle"
+	fi
 
 	return 0
 fi
