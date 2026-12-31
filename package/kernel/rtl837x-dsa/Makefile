@@ -6,7 +6,7 @@ include $(INCLUDE_DIR)/kernel.mk
 PKG_NAME:=rtl837x-dsa
 # src/ is verbatim airjinkela/rtl837x-dsa-driver f81d265c79bc718688e5fe502ed30bbc921ebdc2
 PKG_VERSION:=0.3.0
-PKG_RELEASE:=10
+PKG_RELEASE:=11
 
 PKG_LICENSE:=GPL-2.0-only
 PKG_MAINTAINER:=StarField Xu <air_jinkela@163.com>
