@@ -299,7 +299,7 @@ diff --git a/drivers/net/ppp/pptp.c b/drivers/net/ppp/pptp.c
 diff --git a/drivers/net/tun.c b/drivers/net/tun.c
 --- a/drivers/net/tun.c
 +++ b/drivers/net/tun.c
-@@ -1605,7 +1605,8 @@ static void tun_rx_batched(struct tun_struct *tun, struct tun_file *tfile,
+@@ -1612,7 +1612,8 @@ static void tun_rx_batched(struct tun_struct *tun, struct tun_file *tfile,
  static bool tun_can_build_skb(struct tun_struct *tun, struct tun_file *tfile,
  			      int len, int noblock, bool zerocopy)
  {
@@ -309,7 +309,7 @@ diff --git a/drivers/net/tun.c b/drivers/net/tun.c
  		return false;
  
  	if (tfile->socket.sk->sk_sndbuf != INT_MAX)
-@@ -1717,7 +1718,8 @@ static struct sk_buff *tun_build_skb(struct tun_struct *tun,
+@@ -1724,7 +1725,8 @@ static struct sk_buff *tun_build_skb(struct tun_struct *tun,
  	 * of xdp_prog above, this should be rare and for simplicity
  	 * we do XDP on skb in case the headroom is not enough.
  	 */
@@ -408,7 +408,7 @@ diff --git a/net/ipv4/ip_gre.c b/net/ipv4/ip_gre.c
  #include <net/netns/generic.h>
  #include <net/rtnetlink.h>
  #include <net/gre.h>
-@@ -942,6 +943,24 @@ static int ipgre_close(struct net_device *dev)
+@@ -943,6 +944,24 @@ static int ipgre_close(struct net_device *dev)
  }
  #endif
  
@@ -433,7 +433,7 @@ diff --git a/net/ipv4/ip_gre.c b/net/ipv4/ip_gre.c
  static const struct net_device_ops ipgre_netdev_ops = {
  	.ndo_init		= ipgre_tunnel_init,
  	.ndo_uninit		= ip_tunnel_uninit,
-@@ -1307,6 +1326,9 @@ static const struct net_device_ops gre_tap_netdev_ops = {
+@@ -1308,6 +1327,9 @@ static const struct net_device_ops gre_tap_netdev_ops = {
  	.ndo_get_stats64	= dev_get_tstats64,
  	.ndo_get_iflink		= ip_tunnel_get_iflink,
  	.ndo_fill_metadata_dst	= gre_fill_metadata_dst,
@@ -454,7 +454,7 @@ diff --git a/net/ipv6/ip6_gre.c b/net/ipv6/ip6_gre.c
  
  
  static bool log_ecn_error = true;
-@@ -1852,6 +1853,33 @@ static int ip6gre_tap_init(struct net_device *dev)
+@@ -1854,6 +1855,33 @@ static int ip6gre_tap_init(struct net_device *dev)
  	return 0;
  }
  
@@ -488,7 +488,7 @@ diff --git a/net/ipv6/ip6_gre.c b/net/ipv6/ip6_gre.c
  static const struct net_device_ops ip6gre_tap_netdev_ops = {
  	.ndo_init = ip6gre_tap_init,
  	.ndo_uninit = ip6gre_tunnel_uninit,
-@@ -1861,6 +1889,9 @@ static const struct net_device_ops ip6gre_tap_netdev_ops = {
+@@ -1863,6 +1891,9 @@ static const struct net_device_ops ip6gre_tap_netdev_ops = {
  	.ndo_change_mtu = ip6_tnl_change_mtu,
  	.ndo_get_stats64 = dev_get_tstats64,
  	.ndo_get_iflink = ip6_tnl_get_iflink,
@@ -531,7 +531,7 @@ diff --git a/net/ipv6/ip6_tunnel.c b/net/ipv6/ip6_tunnel.c
  
  	if (dev == ip6n->fb_tnl_dev)
  		RCU_INIT_POINTER(ip6n->tnls_wc[0], NULL);
-@@ -842,19 +848,24 @@ static void ip4ip6_fmr_calc(struct in6_addr *dest,
+@@ -846,19 +852,24 @@ static void ip4ip6_fmr_calc(struct in6_addr *dest,
  	bool use_dest_addr;
  	const struct iphdr *dsth = iph;
  
@@ -560,7 +560,7 @@ diff --git a/net/ipv6/ip6_tunnel.c b/net/ipv6/ip6_tunnel.c
  	}
  
  	/* in xmit-path use dest port by default and source port only if
-@@ -862,22 +873,23 @@ static void ip4ip6_fmr_calc(struct in6_addr *dest,
+@@ -866,22 +877,23 @@ static void ip4ip6_fmr_calc(struct in6_addr *dest,
  	use_dest_addr = (xmit && dsth == iph) || (!xmit && dsth != iph);
  
  	/* get dst port */
@@ -589,7 +589,7 @@ diff --git a/net/ipv6/ip6_tunnel.c b/net/ipv6/ip6_tunnel.c
  		    (use_dest_addr && (
  		    ih->type == ICMP_ECHOREPLY ||
  			ih->type == ICMP_TIMESTAMPREPLY ||
-@@ -889,7 +901,7 @@ static void ip4ip6_fmr_calc(struct in6_addr *dest,
+@@ -893,7 +905,7 @@ static void ip4ip6_fmr_calc(struct in6_addr *dest,
  			ih->type == ICMP_INFO_REQUEST ||
  			ih->type == ICMP_ADDRESS)
  			)))
@@ -598,7 +598,7 @@ diff --git a/net/ipv6/ip6_tunnel.c b/net/ipv6/ip6_tunnel.c
  	}
  
  	if ((portp && &portp[2] <= end) || psidlen == 0) {
-@@ -897,7 +909,8 @@ static void ip4ip6_fmr_calc(struct in6_addr *dest,
+@@ -901,7 +913,8 @@ static void ip4ip6_fmr_calc(struct in6_addr *dest,
  		int fromrem = fmr->ip6_prefix_len % 8;
  		int bytes = sizeof(struct in6_addr) - frombyte;
  		const u32 *addr = (use_dest_addr) ? &iph->daddr : &iph->saddr;
@@ -608,7 +608,7 @@ diff --git a/net/ipv6/ip6_tunnel.c b/net/ipv6/ip6_tunnel.c
  		u64 t = 0;
  
  		/* extract PSID from port and add it to eabits */
-@@ -912,17 +925,19 @@ static void ip4ip6_fmr_calc(struct in6_addr *dest,
+@@ -916,17 +929,19 @@ static void ip4ip6_fmr_calc(struct in6_addr *dest,
  		/* rewrite destination address */
  		*dest = fmr->ip6_prefix;
  		memcpy(&dest->s6_addr[10], addr, sizeof(*addr));
@@ -634,7 +634,7 @@ diff --git a/net/ipv6/ip6_tunnel.c b/net/ipv6/ip6_tunnel.c
  	}
  }
  
-@@ -1543,8 +1558,9 @@ ipxip6_tnl_xmit(struct sk_buff *skb, struct net_device *dev,
+@@ -1547,8 +1562,9 @@ ipxip6_tnl_xmit(struct sk_buff *skb, struct net_device *dev,
  
  	/* try to find matching FMR */
  	for (fmr = t->parms.fmrs; fmr; fmr = fmr->next) {
@@ -646,7 +646,7 @@ diff --git a/net/ipv6/ip6_tunnel.c b/net/ipv6/ip6_tunnel.c
  				ntohl(ip_hdr(skb)->daddr) >> mshift)
  			break;
  	}
-@@ -1710,11 +1726,7 @@ ip6_tnl_change(struct ip6_tnl *t, const struct __ip6_tnl_parm *p)
+@@ -1714,11 +1730,7 @@ ip6_tnl_change(struct ip6_tnl *t, const struct __ip6_tnl_parm *p)
  	t->parms.proto = p->proto;
  	t->parms.fwmark = p->fwmark;
  
@@ -659,7 +659,7 @@ diff --git a/net/ipv6/ip6_tunnel.c b/net/ipv6/ip6_tunnel.c
  	t->parms.fmrs = p->fmrs;
  
  	dst_cache_reset(&t->dst_cache);
-@@ -2168,13 +2180,15 @@ static const struct nla_policy ip6_tnl_fmr_policy[IFLA_IPTUN_FMR_MAX + 1] = {
+@@ -2172,13 +2184,15 @@ static const struct nla_policy ip6_tnl_fmr_policy[IFLA_IPTUN_FMR_MAX + 1] = {
  	[IFLA_IPTUN_FMR_OFFSET] = { .type = NLA_U8 }
  };
  
@@ -678,7 +678,7 @@ diff --git a/net/ipv6/ip6_tunnel.c b/net/ipv6/ip6_tunnel.c
  
  	if (data[IFLA_IPTUN_LINK])
  		parms->link = nla_get_u32(data[IFLA_IPTUN_LINK]);
-@@ -2207,17 +2221,24 @@ static void ip6_tnl_netlink_parms(struct nlattr *data[],
+@@ -2211,17 +2225,24 @@ static void ip6_tnl_netlink_parms(struct nlattr *data[],
  		parms->fwmark = nla_get_u32(data[IFLA_IPTUN_FWMARK]);
  
  	if (data[IFLA_IPTUN_FMRS]) {
@@ -708,7 +708,7 @@ diff --git a/net/ipv6/ip6_tunnel.c b/net/ipv6/ip6_tunnel.c
  
  			nfmr->offset = 6;
  
-@@ -2241,10 +2262,28 @@ static void ip6_tnl_netlink_parms(struct nlattr *data[],
+@@ -2245,10 +2266,28 @@ static void ip6_tnl_netlink_parms(struct nlattr *data[],
  			if ((c = fmrd[IFLA_IPTUN_FMR_OFFSET]))
  				nfmr->offset = nla_get_u8(c);
  
@@ -737,7 +737,7 @@ diff --git a/net/ipv6/ip6_tunnel.c b/net/ipv6/ip6_tunnel.c
  }
  
  static int ip6_tnl_newlink(struct net *src_net, struct net_device *dev,
-@@ -2265,21 +2304,34 @@ static int ip6_tnl_newlink(struct net *src_net, struct net_device *dev,
+@@ -2269,21 +2308,34 @@ static int ip6_tnl_newlink(struct net *src_net, struct net_device *dev,
  			return err;
  	}
  
@@ -778,7 +778,7 @@ diff --git a/net/ipv6/ip6_tunnel.c b/net/ipv6/ip6_tunnel.c
  	return err;
  }
  
-@@ -2305,14 +2357,24 @@ static int ip6_tnl_changelink(struct net_device *dev, struct nlattr *tb[],
+@@ -2309,14 +2361,24 @@ static int ip6_tnl_changelink(struct net_device *dev, struct nlattr *tb[],
  		if (err < 0)
  			return err;
  	}

@@ -15,7 +15,7 @@ Signed-off-by: chak-kei.lam <chak-kei.lam@mediatek.com>
 
 --- a/drivers/net/macvlan.c
 +++ b/drivers/net/macvlan.c
-@@ -1177,6 +1177,16 @@ static int macvlan_dev_get_iflink(const
+@@ -1187,6 +1187,16 @@ static int macvlan_dev_get_iflink(const
  	return vlan->lowerdev->ifindex;
  }
  
@@ -32,7 +32,7 @@ Signed-off-by: chak-kei.lam <chak-kei.lam@mediatek.com>
  #if IS_ENABLED(CONFIG_NF_FLOW_TABLE)
  static int macvlan_dev_flow_offload_check(struct flow_offload_hw_path *path)
  {
-@@ -1225,6 +1235,7 @@ static const struct net_device_ops macvl
+@@ -1235,6 +1245,7 @@ static const struct net_device_ops macvl
  	.ndo_features_check	= passthru_features_check,
  	.ndo_hwtstamp_get	= macvlan_hwtstamp_get,
  	.ndo_hwtstamp_set	= macvlan_hwtstamp_set,
@@ -42,7 +42,7 @@ Signed-off-by: chak-kei.lam <chak-kei.lam@mediatek.com>
  #endif
 --- a/include/linux/netdevice.h
 +++ b/include/linux/netdevice.h
-@@ -909,6 +909,7 @@ enum net_device_path_type {
+@@ -913,6 +913,7 @@ enum net_device_path_type {
  	DEV_PATH_BRIDGE,
  	DEV_PATH_PPPOE,
  	DEV_PATH_DSA,
