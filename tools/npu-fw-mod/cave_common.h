@@ -21,7 +21,7 @@
 
 #define NPU_MOD_MAGIC		0x4d4f4431u /* "MOD1" */
 #define NPU_MOD_STATE_MAGIC	0x4d535431u /* "MST1" */
-#define NPU_MOD_ABI_VERSION	0x00020000u
+#define NPU_MOD_ABI_VERSION	0x00030000u
 
 #define NPU_MOD_CMD_PING	0x80u
 #define NPU_MOD_CMD_READ32	0x81u
@@ -36,6 +36,14 @@
 #define NPU_MOD_FLAG_ACK_PRIO		(1u << 0)
 #define NPU_MOD_FLAG_ANTIFLOOD		(1u << 1)
 #define NPU_MOD_FLAG_RING5_ACTIVE	(1u << 2)
+#define NPU_MOD_FLAG_RTL84_PROBE	(1u << 3)
+#define NPU_MOD_FLAG_RTL84_TX		(1u << 4)
+#define NPU_MOD_FLAG_RTL84_RX		(1u << 5)
+#define NPU_MOD_POLICY_FLAGS_MASK	(NPU_MOD_FLAG_ACK_PRIO | \
+					 NPU_MOD_FLAG_ANTIFLOOD | \
+					 NPU_MOD_FLAG_RTL84_PROBE | \
+					 NPU_MOD_FLAG_RTL84_TX | \
+					 NPU_MOD_FLAG_RTL84_RX)
 
 #define NPU_MOD_DEFAULT_ACK_QID		13u
 #define NPU_MOD_MAX_QID			63u
@@ -58,7 +66,17 @@ struct npu_mod_core_counters {
 	uint32_t flood_win_start;
 	uint32_t flood_win_cnt;
 	uint32_t last_err;
+	uint32_t rtl84_tx_ok;
+	uint32_t rtl84_rx_strip;
+	uint32_t rtl84_rx_pass;
+	uint32_t rtl84_err;
+	uint32_t rtl84_err_disabled;
+	uint32_t rtl84_err_bad_buf;
+	uint32_t rtl84_err_headroom;
+	uint32_t rtl84_err_length;
 };
+_Static_assert(sizeof(struct npu_mod_core_counters) == 64u,
+	       "npu_mod_core_counters must remain 64B");
 
 /*
  * Shared mutable state strictly placed in hardware-uncached physical L2SRAM alias
@@ -91,7 +109,13 @@ struct npu_mod_state {
 	uint32_t ring5_rdr_own_en;
 	uint32_t ring5_last_stat;
 	uint32_t ring5_last_cycles;
-	uint32_t reserved[7];
+	uint32_t rtl84_probe_valid;
+	uint32_t rtl84_probe_buf0;
+	uint32_t rtl84_probe_buf4;
+	uint32_t rtl84_probe_meta;
+	uint32_t rtl84_probe_w68;
+	uint32_t rtl84_probe_hdr0;
+	uint32_t rtl84_probe_hdr1;
 	struct npu_mod_core_counters per_core[4];
 } __attribute__((aligned(128)));
 
@@ -130,6 +154,8 @@ __attribute__((noinline, section(".text.mod_helper_init")))
 static void npu_mod_ensure_state_init(volatile struct npu_mod_state *st)
 {
 	if (st->magic != NPU_MOD_STATE_MAGIC) {
+		if (npu_mod_core_slot() != 0u)
+			return;
 		st->ack_prio_qid = NPU_MOD_DEFAULT_ACK_QID;
 		st->antiflood_pps_limit = NPU_MOD_DEFAULT_FLOOD_PPS;
 		__asm__ volatile("memw" ::: "memory");
@@ -162,11 +188,26 @@ static uint32_t npu_mod_handle_config(volatile struct npu_mod_state *st,
 	uint32_t old_flags;
 
 	npu_mod_ensure_state_init(st);
+	if (st->magic != NPU_MOD_STATE_MAGIC) {
+		if (sub == 3u) {
+			msg->msg1 = NPU_MOD_MAGIC;
+			msg->msg2 = 0u;
+			msg->msg3 = NPU_MOD_DEFAULT_ACK_QID;
+			msg->msg4 = NPU_MOD_DEFAULT_FLOOD_PPS;
+			return 4u;
+		}
+		msg->msg1 = 0xdead0084u;
+		msg->msg2 = sub;
+		msg->msg3 = 0u;
+		msg->msg4 = 0u;
+		return 4u;
+	}
 	old_flags = st->feature_flags;
 
 	if (sub == 0u) {
-		/* Set policy flags (bits 0..1); keep BIT(2) owned by Ring5 cmds */
-		uint32_t new_flags = (val & 0x3u) | (old_flags & NPU_MOD_FLAG_RING5_ACTIVE);
+		/* Set policy flags; keep BIT(2) owned by Ring5 cmds */
+		uint32_t new_flags = (val & NPU_MOD_POLICY_FLAGS_MASK) |
+				     (old_flags & NPU_MOD_FLAG_RING5_ACTIVE);
 
 		st->feature_flags = new_flags;
 		__asm__ volatile("memw" ::: "memory");
@@ -213,7 +254,7 @@ static uint32_t npu_mod_handle_config(volatile struct npu_mod_state *st,
 	}
 
 	if (sub == 0x10u || sub == 0x11u) {
-		uint32_t bit = val & 0x3u;
+		uint32_t bit = val & NPU_MOD_POLICY_FLAGS_MASK;
 		uint32_t new_flags = (sub == 0x10u) ? (old_flags | bit) : (old_flags & ~bit);
 
 		st->feature_flags = new_flags;
@@ -284,7 +325,70 @@ static uint32_t npu_mod_handle_stats(volatile struct npu_mod_state *st,
 		return 4u;
 	}
 
+	if (sub == 4u) {
+		msg->msg1 = NPU_MOD_MAGIC;
+		msg->msg2 = npu_mod_sum_field(st, 0u,
+					      npu_offsetof(struct npu_mod_core_counters, rtl84_tx_ok));
+		msg->msg3 = npu_mod_sum_field(st, 0u,
+					      npu_offsetof(struct npu_mod_core_counters, rtl84_rx_strip));
+		msg->msg4 = npu_mod_sum_field(st, 0u,
+					      npu_offsetof(struct npu_mod_core_counters, rtl84_rx_pass));
+		return 4u;
+	}
+
+	if (sub == 5u) {
+		msg->msg1 = NPU_MOD_MAGIC;
+		msg->msg2 = npu_mod_sum_field(st, 0u,
+					      npu_offsetof(struct npu_mod_core_counters, rtl84_err));
+		msg->msg3 = st->rtl84_probe_buf0;
+		msg->msg4 = st->rtl84_probe_buf4;
+		return 4u;
+	}
+
+	if (sub == 6u) {
+		msg->msg1 = NPU_MOD_MAGIC;
+		msg->msg2 = st->rtl84_probe_meta;
+		msg->msg3 = st->rtl84_probe_w68;
+		msg->msg4 = st->rtl84_probe_hdr0;
+		return 4u;
+	}
+
+	if (sub == 7u) {
+		msg->msg1 = NPU_MOD_MAGIC;
+		msg->msg2 = st->rtl84_probe_valid;
+		msg->msg3 = st->rtl84_probe_hdr1;
+		msg->msg4 = st->feature_flags;
+		return 4u;
+	}
+
+	if (sub == 8u) {
+		msg->msg1 = NPU_MOD_MAGIC;
+		msg->msg2 = npu_mod_sum_field(st, 0u,
+					      npu_offsetof(struct npu_mod_core_counters, rtl84_err_bad_buf));
+		msg->msg3 = npu_mod_sum_field(st, 0u,
+					      npu_offsetof(struct npu_mod_core_counters, rtl84_err_headroom));
+		msg->msg4 = npu_mod_sum_field(st, 0u,
+					      npu_offsetof(struct npu_mod_core_counters, rtl84_err_length));
+		return 4u;
+	}
+
+	if (sub == 9u) {
+		msg->msg1 = NPU_MOD_MAGIC;
+		msg->msg2 = npu_mod_sum_field(st, 0u,
+					      npu_offsetof(struct npu_mod_core_counters, rtl84_err_disabled));
+		msg->msg3 = NPU_MOD_ABI_VERSION;
+		msg->msg4 = (st->magic == NPU_MOD_STATE_MAGIC) ? st->feature_flags : 0u;
+		return 4u;
+	}
+
 	if (sub == 0xffu) {
+		if (st->magic != NPU_MOD_STATE_MAGIC) {
+			msg->msg1 = 0xdead0085u;
+			msg->msg2 = sub;
+			msg->msg3 = 0u;
+			msg->msg4 = 0u;
+			return 4u;
+		}
 		st->ack_hit = 0u;
 		st->ack_pass = 0u;
 		st->flood_pass = 0u;
@@ -293,15 +397,23 @@ static uint32_t npu_mod_handle_stats(volatile struct npu_mod_state *st,
 		st->ring5_err = 0u;
 		st->rx_hook_pass = 0u;
 		st->last_err = 0u;
+		st->rtl84_probe_valid = 0u;
+		st->rtl84_probe_buf0 = 0u;
+		st->rtl84_probe_buf4 = 0u;
+		st->rtl84_probe_meta = 0u;
+		st->rtl84_probe_w68 = 0u;
+		st->rtl84_probe_hdr0 = 0u;
+		st->rtl84_probe_hdr1 = 0u;
 		for (i = 0u; i < 4u; i++) {
 			st->per_core[i].ack_hit = 0u;
 			st->per_core[i].ack_pass = 0u;
 			st->per_core[i].flood_pass = 0u;
 			st->per_core[i].flood_drop = 0u;
 			st->per_core[i].rx_hook_pass = 0u;
-			st->per_core[i].flood_win_start = 0u;
-			st->per_core[i].flood_win_cnt = 0u;
 			st->per_core[i].last_err = 0u;
+			st->per_core[i].rtl84_tx_ok = 0u;
+			st->per_core[i].rtl84_rx_strip = 0u;
+			st->per_core[i].rtl84_rx_pass = 0u;
 		}
 		__asm__ volatile("memw" ::: "memory");
 		msg->msg1 = NPU_MOD_MAGIC;

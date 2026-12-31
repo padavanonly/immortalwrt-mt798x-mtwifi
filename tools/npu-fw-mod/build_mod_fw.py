@@ -216,6 +216,7 @@ def compile_and_relocate_cave(
             clang_cmd.extend(["-Xclang", "-target-feature", "-Xclang", feat])
         clang_cmd.extend([
             "-Wall",
+            "-Wextra",
             "-Werror",
             "-I", str(src_path.parent),
             "-S",
@@ -326,9 +327,9 @@ def compile_and_relocate_cave(
 
             for idx, sec in lit_secs:
                 append_cave_sec(idx, sec)
-            entry_va = spec.cave_va + align_up(len(cave_buf), 4)
             for idx, sec in text_secs:
                 append_cave_sec(idx, sec)
+            entry_va = sec_va_map[txt_entry_idx]
             for idx, sec in rodata_secs:
                 append_cave_sec(idx, sec)
 
@@ -419,7 +420,17 @@ def compile_and_relocate_cave(
                         if roff + 4 > len(target_buf):
                             raise BuildModError("R_XTENSA_32 out of bounds")
                         existing = struct.unpack_from("<I", target_buf, roff)[0]
-                        struct.pack_into("<I", target_buf, roff, (existing + sym_target_va) & 0xFFFFFFFF)
+                        final_val = (existing + sym_target_va) & 0xFFFFFFFF
+                        if sym_sec == state_idx:
+                            if not (spec.state_pa <= final_val < spec.state_max_end_pa):
+                                raise BuildModError(
+                                    f"R_XTENSA_32 .mod_state ref outside uncached window: 0x{final_val:08x}"
+                                )
+                            if (final_val & 0xFF000000) == 0x4E000000:
+                                raise BuildModError(
+                                    f"FORBIDDEN cached 0x4E10xxxx R_XTENSA_32 ref to .mod_state: 0x{final_val:08x}"
+                                )
+                        struct.pack_into("<I", target_buf, roff, final_val)
                     else:
                         raise BuildModError(f"Disallowed Xtensa relocation type {rtype} at {target_sec_name}+0x{roff:x}")
 
@@ -580,6 +591,10 @@ def build_modded_fw(
         )
     total_l2_need = state_off + state_size if state_size > 0 else cave_end_off
     new_l2 = bytearray(align_up(total_l2_need, PAYLOAD_ALIGNMENT))
+    if len(new_l2) > 0x40000:
+        raise BuildModError(
+            f"L2SRAM payload exceeds 0x40000 limit: 0x{len(new_l2):x}"
+        )
     new_l2[: len(l2_orig)] = l2_orig
     new_l2[cave_off : cave_off + len(cave_blob)] = cave_blob
     # Bytes [state_off : state_off + state_size] remain 0x00 so firmware loader zeroes .mod_state at boot.
