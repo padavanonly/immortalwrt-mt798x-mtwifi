@@ -1,0 +1,639 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH 6/8] rtl837x-dsa: serdes mdio and mib
+
+Serialize CPU SerDes reset and PCS configuration. Stop callbacks before
+removal and defer hardware reset until managed users are released.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+diff --git a/src/rtl8372n.c b/src/rtl8372n.c
+--- a/src/rtl8372n.c
++++ b/src/rtl8372n.c
+@@ -430,7 +430,8 @@
+ };
+ 
+ /* get_stats64 runs in atomic context, so the MIB counters are polled */
+-#define RTL8372N_STATS_INTERVAL_JIFFIES	(3 * HZ)
++#define RTL8372N_STATS_INTERVAL_JIFFIES		(3 * HZ)
++#define RTL8372N_SFP_STATS_INTERVAL_JIFFIES	msecs_to_jiffies(500)
+ 
+ struct rtl8372n_port {
+ 	spinlock_t stats_lock;		/* protects stats */
+@@ -443,6 +444,8 @@
+ 	bool have_pcs;
+ 	int index;
+ 	unsigned int neg_mode;
++	bool link_up;
++	bool stats_init;
+ };
+ 
+ struct rtl837x_bridge_l2_entry {
+@@ -832,8 +835,10 @@
+ 		ret = rtl837x_reg_read(priv, RTL837X_MIB_COUNTER_HI_REG, &val);
+ 	else
+ 		ret = rtl837x_reg_read(priv, RTL837X_MIB_COUNTER_LO_REG, &val);
++	if (ret)
++		return ret;
+ 	*mibvalue = val;
+-	return ret;
++	return 0;
+ }
+ 
+ static enum dsa_tag_protocol rtl8372n_get_tag_protocol(struct dsa_switch *ds,
+@@ -924,6 +929,7 @@
+ 	int port = port_priv->index;
+ 	int ret;
+ 
++	guard(mutex)(&priv->sds_lock);
+ 	sds_idx = PORT_TO_SERDES_IDX(port);
+ 
+ 	dev_dbg(priv->dev, "[%s]PCS config serdes(%d) mode(%s) neg_mode(0x%x)\n", __func__,
+@@ -947,6 +953,11 @@
+ 	ret = rtl837x_serdes_mac_patch(priv, sds_idx);
+ 	if (ret)
+ 		return ret;
++	if (interface == PHY_INTERFACE_MODE_USXGMII) {
++		ret = rtl837x_serdes_usxgmii_std(priv, sds_idx);
++		if (ret)
++			return ret;
++	}
+ 	msleep(250);
+ 
+ 	ret = rtl837x_serdes_set_autoneg(priv, sds_idx,
+@@ -1044,7 +1055,11 @@
+ 	if (!port_priv->have_pcs)
+ 		return;
+ 
+-	switch (port_priv->interface) {
++	guard(mutex)(&priv->sds_lock);
++	if (READ_ONCE(priv->stopping))
++		return;
++
++	switch (READ_ONCE(port_priv->interface)) {
+ 	case PHY_INTERFACE_MODE_USXGMII:
+ 	case PHY_INTERFACE_MODE_10GBASER:
+ 		ret = rtl837x_serdes_reset_10G(priv,
+@@ -1117,7 +1132,7 @@
+ 
+ 	priv = dp->ds->priv;
+ 	chip_data = priv->chip_data;
+-	chip_data->ports[dp->index].interface = state->interface;
++	WRITE_ONCE(chip_data->ports[dp->index].interface, state->interface);
+ 
+ 	if (!rtl8372n_is_serdes_port(dp->index))
+ 		return;
+@@ -1135,9 +1150,12 @@
+ 					   phy_interface_t interface)
+ {
+ 	struct realtek_priv *priv;
++	struct rtl8372n *chip_data;
+ 	struct dsa_port *dp = dsa_phylink_to_port(config);
+ 
+ 	priv = dp->ds->priv;
++	chip_data = priv->chip_data;
++	WRITE_ONCE(chip_data->ports[dp->index].link_up, false);
+ 
+ 	if (!rtl8372n_is_serdes_port(dp->index))
+ 		return;
+@@ -1152,9 +1170,12 @@
+ 			bool tx_pause, bool rx_pause)
+ {
+ 	struct realtek_priv *priv;
++	struct rtl8372n *chip_data;
+ 	struct dsa_port *dp = dsa_phylink_to_port(config);
+ 
+ 	priv = dp->ds->priv;
++	chip_data = priv->chip_data;
++	WRITE_ONCE(chip_data->ports[dp->index].link_up, true);
+ 
+ 	if (!rtl8372n_is_serdes_port(dp->index))
+ 		return;
+@@ -1798,7 +1819,7 @@
+ 		[RTL837X_MIB_TxGoodCnt] = 1,
+ 		[RTL837X_MIB_RxGoodCnt] = 1,
+ 	};
+-	int ret;
++	int ret = 0;
+ 	int i;
+ 
+ 	mutex_lock(&priv->mib_lock);
+@@ -1814,6 +1835,9 @@
+ 			break;
+ 	}
+ 	mutex_unlock(&priv->mib_lock);
++
++	if (ret)
++		return;
+ 
+ 	mac_stats->FramesTransmittedOK = cnt[RTL837X_MIB_TxGoodCnt];
+ 	mac_stats->SingleCollisionFrames =
+@@ -1823,16 +1847,18 @@
+ 	mac_stats->FramesReceivedOK = cnt[RTL837X_MIB_RxGoodCnt];
+ 	mac_stats->FrameCheckSequenceErrors =
+ 		cnt[RTL837X_MIB_framingErrors];
+-	mac_stats->OctetsTransmittedOK = cnt[RTL837X_MIB_ifOutOctets] -
+-					 18 * mac_stats->FramesTransmittedOK;
++	mac_stats->OctetsTransmittedOK =
++		cnt[RTL837X_MIB_ifOutOctets] >= 18 * mac_stats->FramesTransmittedOK ?
++		cnt[RTL837X_MIB_ifOutOctets] - 18 * mac_stats->FramesTransmittedOK : 0;
+ 	mac_stats->FramesWithDeferredXmissions =
+ 		cnt[RTL837X_MIB_dot3StatsDeferredTransmissions];
+ 	mac_stats->LateCollisions = cnt[RTL837X_MIB_dot3StatsLateCollisions];
+ 	mac_stats->FramesAbortedDueToXSColls =
+ 		cnt[RTL837X_MIB_dot3StatsExcessiveCollisions];
+ 	mac_stats->CarrierSenseErrors = cnt[RTL837X_MIB_falseCarrieimes];
+-	mac_stats->OctetsReceivedOK = cnt[RTL837X_MIB_ifInOctets] -
+-				      18 * mac_stats->FramesReceivedOK;
++	mac_stats->OctetsReceivedOK =
++		cnt[RTL837X_MIB_ifInOctets] >= 18 * mac_stats->FramesReceivedOK ?
++		cnt[RTL837X_MIB_ifInOctets] - 18 * mac_stats->FramesReceivedOK : 0;
+ 	mac_stats->MulticastFramesXmittedOK =
+ 		cnt[RTL837X_MIB_ifOutMulticastPkts];
+ 	mac_stats->BroadcastFramesXmittedOK =
+@@ -3531,7 +3557,7 @@
+ 	if (ret)
+ 		return;
+ 
+-	spin_lock(&p->stats_lock);
++	spin_lock_bh(&p->stats_lock);
+ 
+ 	stats->rx_packets = cnt[RTL837X_MIB_ifInUcastPkts] +
+ 			    cnt[RTL837X_MIB_ifInMulticastPkts] +
+@@ -3541,8 +3567,10 @@
+ 			    cnt[RTL837X_MIB_ifOutBroadcastPkts];
+ 
+ 	/* if{In,Out}Octets include the FCS */
+-	stats->rx_bytes = cnt[RTL837X_MIB_ifInOctets] - 4 * stats->rx_packets;
+-	stats->tx_bytes = cnt[RTL837X_MIB_ifOutOctets] - 4 * stats->tx_packets;
++	stats->rx_bytes = cnt[RTL837X_MIB_ifInOctets] >= 4 * stats->rx_packets ?
++			  cnt[RTL837X_MIB_ifInOctets] - 4 * stats->rx_packets : 0;
++	stats->tx_bytes = cnt[RTL837X_MIB_ifOutOctets] >= 4 * stats->tx_packets ?
++			  cnt[RTL837X_MIB_ifOutOctets] - 4 * stats->tx_packets : 0;
+ 
+ 	stats->rx_dropped = cnt[RTL837X_MIB_etherStatsDropEvents];
+ 	stats->tx_dropped = cnt[RTL837X_MIB_ifOutDiscards];
+@@ -3558,16 +3586,26 @@
+ 	stats->tx_window_errors = cnt[RTL837X_MIB_dot3StatsLateCollisions];
+ 	stats->tx_errors = stats->tx_aborted_errors + stats->tx_window_errors;
+ 
+-	spin_unlock(&p->stats_lock);
++	spin_unlock_bh(&p->stats_lock);
+ }
+ 
+ static void rtl8372n_stats_poll(struct work_struct *work)
+ {
+ 	struct rtl8372n_port *p = container_of(to_delayed_work(work),
+ 					       struct rtl8372n_port, mib_work);
+-
+-	rtl8372n_stats_update(p->priv, p->index);
+-	schedule_delayed_work(&p->mib_work, RTL8372N_STATS_INTERVAL_JIFFIES);
++	unsigned long interval = RTL8372N_STATS_INTERVAL_JIFFIES;
++
++	if (READ_ONCE(p->priv->stopping))
++		return;
++
++	if (READ_ONCE(p->link_up)) {
++		rtl8372n_stats_update(p->priv, p->index);
++		if (p->have_pcs && !dsa_is_cpu_port(p->priv->ds, p->index))
++			interval = RTL8372N_SFP_STATS_INTERVAL_JIFFIES;
++	}
++
++	if (!READ_ONCE(p->priv->stopping))
++		schedule_delayed_work(&p->mib_work, interval);
+ }
+ 
+ static void rtl8372n_get_stats64(struct dsa_switch *ds, int port,
+@@ -3580,9 +3618,9 @@
+ 	chip_data = priv->chip_data;
+ 	p = &chip_data->ports[port];
+ 
+-	spin_lock(&p->stats_lock);
++	spin_lock_bh(&p->stats_lock);
+ 	memcpy(s, &p->stats, sizeof(*s));
+-	spin_unlock(&p->stats_lock);
++	spin_unlock_bh(&p->stats_lock);
+ }
+ 
+ static void rtl8372n_stats_start(struct dsa_switch *ds)
+@@ -3599,20 +3637,45 @@
+ 
+ 		spin_lock_init(&p->stats_lock);
+ 		INIT_DELAYED_WORK(&p->mib_work, rtl8372n_stats_poll);
++		p->stats_init = true;
+ 		schedule_delayed_work(&p->mib_work, 0);
+ 	}
+ }
+ 
++void rtl8372n_stats_stop(struct dsa_switch *ds)
++{
++	struct realtek_priv *priv;
++	struct rtl8372n *chip_data;
++	int i;
++
++	if (!ds || !ds->priv)
++		return;
++
++	priv = ds->priv;
++	chip_data = priv->chip_data;
++	if (!chip_data)
++		return;
++
++	for (i = 0; i < RTL837X_NUM_PORTS; i++) {
++		if (chip_data->ports[i].stats_init)
++			cancel_delayed_work_sync(&chip_data->ports[i].mib_work);
++	}
++}
++
+ static void rtl8372n_teardown(struct dsa_switch *ds)
+ {
+-	struct rtl8372n *chip_data;
+-	struct realtek_priv *priv = ds->priv;
+-	struct dsa_port *dp;
+-
+-	chip_data = priv->chip_data;
+-
+-	dsa_switch_for_each_available_port(dp, ds)
+-		cancel_delayed_work_sync(&chip_data->ports[dp->index].mib_work);
++	struct realtek_priv *priv = ds->priv;
++	struct rtl8372n *chip_data = priv->chip_data;
++
++	rtl8372n_stats_stop(ds);
++	rtl8372n_bridge_l2_free_all(priv);
++
++	rtnl_lock();
++	if (chip_data->tx_features_saved && rtl8372n_update_tag_rtl_features(ds, false))
++		dev_warn(priv->dev, "failed to restore master TX features\n");
++	if (ds->tag_8021q_ctx)
++		dsa_tag_8021q_unregister(ds);
++	rtnl_unlock();
+ }
+ 
+ // TODO: init chip based on rtl837x_chip_info
+diff --git a/src/rtl837x.h b/src/rtl837x.h
+--- a/src/rtl837x.h
++++ b/src/rtl837x.h
+@@ -62,6 +62,7 @@
+ 	const struct rtl837x_mib_counter *mib_counters;
+ 	unsigned int num_mib_counters;
+ 	struct mutex lut_lock;		/* Serializes LUT/MDB/FDB RMW (outer to map_lock) */
++	struct mutex sds_lock; /* PCS configuration and CPU SerDes reset */
+ 	struct mutex vlan_lock; /* Serialize port VLAN updates, outside map_lock */
+ 	bool stopping;
+ 	struct mutex mib_lock;		/* Protects MIB counter reads */
+@@ -154,6 +155,8 @@
+ int rtl837x_sds_reg_bits_read(struct realtek_priv *priv, u8 sds_idx,
+ 			      u16 sds_page, u16 sds_reg, u16 mask, u16 *pdata);
+ 
++void rtl8372n_stats_stop(struct dsa_switch *ds);
++
+ extern const struct rtl837x_variant rtl8372n_variant;
+ 
+ #endif
+diff --git a/src/rtl837x_gpio.c b/src/rtl837x_gpio.c
+--- a/src/rtl837x_gpio.c
++++ b/src/rtl837x_gpio.c
+@@ -142,6 +142,9 @@
+ 	struct realtek_priv *priv = gpio->priv;
+ 	int ret = 0;
+ 
++	if (READ_ONCE(priv->stopping))
++		return -ESHUTDOWN;
++
+ 	switch (offset) {
+ 	case 0 ... 29:
+ 		ret = rtl837x_gpio_led_mode_set(priv, offset, true);
+@@ -239,6 +242,14 @@
+ 	struct realtek_priv *priv = gpio->priv;
+ 	int ret;
+ 
++	if (READ_ONCE(priv->stopping)) {
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
++		return -ESHUTDOWN;
++#else
++		return;
++#endif
++	}
++
+ 	ret = rtl837x_gpio_value_set(priv, offset, value);
+ 	if (ret) {
+ 		dev_err(priv->dev, "gpio(%d): failed to write gpio val %x", offset, ret);
+@@ -258,6 +269,9 @@
+ 	u32 value;
+ 	int ret;
+ 
++	if (READ_ONCE(priv->stopping))
++		return -ESHUTDOWN;
++
+ 	ret = rtl837x_gpio_value_get(priv, offset, &value);
+ 	if (ret) {
+ 		dev_err(priv->dev, "gpio(%d): failed to read gpio val %x", offset, ret);
+@@ -272,6 +286,9 @@
+ 	struct rtl837x_gpio *gpio = gpiochip_get_data(gc);
+ 	struct realtek_priv *priv = gpio->priv;
+ 	int ret;
++
++	if (READ_ONCE(priv->stopping))
++		return -ESHUTDOWN;
+ 
+ 	ret = rtl837x_gpio_direction_set(priv, offset, true);
+ 	if (ret) {
+@@ -287,6 +304,9 @@
+ 	struct rtl837x_gpio *gpio = gpiochip_get_data(gc);
+ 	struct realtek_priv *priv = gpio->priv;
+ 	int ret;
++
++	if (READ_ONCE(priv->stopping))
++		return -ESHUTDOWN;
+ 
+ 	ret = rtl837x_gpio_direction_set(priv, offset, false);
+ 	if (ret) {
+@@ -312,6 +332,9 @@
+ 	struct realtek_priv *priv = gpio->priv;
+ 	bool is_input;
+ 	int ret;
++
++	if (READ_ONCE(priv->stopping))
++		return -ESHUTDOWN;
+ 
+ 	ret = rtl837x_gpio_direction_get(priv, offset, &is_input);
+ 	if (ret)
+diff --git a/src/rtl837x_led.c b/src/rtl837x_led.c
+--- a/src/rtl837x_led.c
++++ b/src/rtl837x_led.c
+@@ -390,6 +390,9 @@
+ {
+ 	struct rtl837x_led *port_led = container_of(ldev, struct rtl837x_led, cdev);
+ 
++	if (READ_ONCE(port_led->priv->stopping))
++		return -ESHUTDOWN;
++
+ 	return rtl837x_led_set_brightness(port_led, brightness);
+ }
+ 
+@@ -400,6 +403,9 @@
+ 	struct realtek_priv *priv = port_led->priv;
+ 	u32 offload_trigger = 0;
+ 	int ret;
++
++	if (READ_ONCE(priv->stopping))
++		return -ESHUTDOWN;
+ 
+ 	ret = rtl837x_parse_netdev(rules, &offload_trigger);
+ 	if (ret)
+@@ -423,6 +429,9 @@
+ 	u32 offload_trigger = 0;
+ 	u32 tmp;
+ 	int ret;
++
++	if (READ_ONCE(priv->stopping))
++		return -ESHUTDOWN;
+ 
+ 	if (!port_led->is_hw_offload || !port_led->led_set)
+ 		return -EINVAL;
+@@ -479,6 +488,9 @@
+ 	struct realtek_priv *priv = port_led->priv;
+ 	struct dsa_port *dp;
+ 
++	if (READ_ONCE(priv->stopping))
++		return NULL;
++
+ 	dp = dsa_to_port(priv->ds, port_led->port_num);
+ 	if (!dp)
+ 		return NULL;
+diff --git a/src/rtl837x_mdio.c b/src/rtl837x_mdio.c
+--- a/src/rtl837x_mdio.c
++++ b/src/rtl837x_mdio.c
+@@ -6,6 +6,8 @@
+ #include <linux/module.h>
+ #include <linux/device.h>
+ #include <linux/of.h>
++#include <linux/delay.h>
++#include <linux/mdio.h>
+ #include <linux/mutex.h>
+ #include <linux/gpio/consumer.h>
+ 
+@@ -18,6 +20,23 @@
+ #define REALTEK_RTL837X_MDIO_DATA_HIGH          24
+ #define REALTEK_RTL837X_MDIO_READ_CMD           0x1B
+ #define REALTEK_RTL837X_MDIO_WRITE_CMD          0x19
++#define REALTEK_RTL837X_MDIO_BUSY_BIT           BIT(2)
++
++static int rtl837x_mdio_wait_busy(struct mii_bus *bus, int mdio_addr)
++{
++	int val, tries;
++
++	for (tries = 0; tries < 200; tries++) {
++		val = bus->read(bus, mdio_addr, REALTEK_RTL837X_MDIO_CTRL_REG);
++		if (val < 0)
++			return val;
++		if (!(val & REALTEK_RTL837X_MDIO_BUSY_BIT))
++			return 0;
++		udelay(2);
++	}
++
++	return -ETIMEDOUT;
++}
+ 
+ static int rtl837x_mdio_write(void *ctx, u32 reg, u32 val)
+ {
+@@ -25,7 +44,11 @@
+ 	struct mii_bus *bus = priv->bus;
+ 	int ret;
+ 
+-	mutex_lock(&bus->mdio_lock);
++	mutex_lock_nested(&bus->mdio_lock, MDIO_MUTEX_NESTED);
++
++	ret = rtl837x_mdio_wait_busy(bus, priv->mdio_addr);
++	if (ret)
++		goto out_unlock;
+ 
+ 	ret = bus->write(bus, priv->mdio_addr,
+ 			 REALTEK_RTL837X_MDIO_ADDRESS_REG, reg);
+@@ -47,7 +70,7 @@
+ 	if (ret)
+ 		goto out_unlock;
+ 
+-	ret = 0;
++	ret = rtl837x_mdio_wait_busy(bus, priv->mdio_addr);
+ out_unlock:
+ 	mutex_unlock(&bus->mdio_lock);
+ 	return ret;
+@@ -61,7 +84,11 @@
+ 
+ 	bus = priv->bus;
+ 
+-	mutex_lock(&bus->mdio_lock);
++	mutex_lock_nested(&bus->mdio_lock, MDIO_MUTEX_NESTED);
++
++	ret = rtl837x_mdio_wait_busy(bus, priv->mdio_addr);
++	if (ret)
++		goto out_unlock;
+ 
+ 	ret = bus->write(bus, priv->mdio_addr,
+ 			 REALTEK_RTL837X_MDIO_ADDRESS_REG, reg);
+@@ -70,6 +97,10 @@
+ 
+ 	ret = bus->write(bus, priv->mdio_addr, REALTEK_RTL837X_MDIO_CTRL_REG,
+ 			 REALTEK_RTL837X_MDIO_READ_CMD);
++	if (ret)
++		goto out_unlock;
++
++	ret = rtl837x_mdio_wait_busy(bus, priv->mdio_addr);
+ 	if (ret)
+ 		goto out_unlock;
+ 
+@@ -106,6 +137,11 @@
+ 	struct realtek_priv *priv = ctx;
+ 
+ 	mutex_unlock(&priv->map_lock);
++}
++
++static void rtl837x_assert_reset(void *data)
++{
++	gpiod_set_value_cansleep(data, 1);
+ }
+ 
+ static int rtl837x_mdio_probe(struct mdio_device *mdiodev)
+@@ -169,6 +205,10 @@
+ 	if (ret)
+ 		return ret;
+ 
++	ret = devm_mutex_init(dev, &priv->sds_lock);
++	if (ret)
++		return ret;
++
+ 	ret = devm_mutex_init(dev, &priv->map_lock);
+ 	if (ret)
+ 		return ret;
+@@ -212,6 +252,11 @@
+ 	}
+ 
+ 	if (priv->reset) {
++		/* Assert reset after later devres users (LEDs, GPIOs, PHYs) are gone. */
++		ret = devm_add_action_or_reset(dev, rtl837x_assert_reset, priv->reset);
++		if (ret)
++			return ret;
++
+ 		/* This chip takes a long time to fully reset */
+ 		usleep_range(50000, 51100);
+ 		gpiod_set_value_cansleep(priv->reset, 0);
+@@ -270,18 +315,7 @@
+ 
+ 	WRITE_ONCE(priv->stopping, true);
+ 	rtl837x_debug_proc_deinit(priv);
+-
+-	if (priv->ds->tag_8021q_ctx) {
+-		rtnl_lock();
+-		dsa_tag_8021q_unregister(priv->ds);
+-		rtnl_unlock();
+-	}
+-
+ 	dsa_unregister_switch(priv->ds);
+-
+-	/* leave the device reset asserted */
+-	if (priv->reset)
+-		gpiod_set_value(priv->reset, 1);
+ }
+ 
+ static void rtl837x_mdio_shutdown(struct mdio_device *mdiodev)
+@@ -292,6 +326,8 @@
+ 		return;
+ 
+ 	WRITE_ONCE(priv->stopping, true);
++	rtl837x_debug_proc_deinit(priv);
++	rtl8372n_stats_stop(priv->ds);
+ 	dsa_switch_shutdown(priv->ds);
+ 
+ 	dev_set_drvdata(&mdiodev->dev, NULL);
+diff --git a/src/rtl837x_reg.c b/src/rtl837x_reg.c
+--- a/src/rtl837x_reg.c
++++ b/src/rtl837x_reg.c
+@@ -62,6 +62,11 @@
+ 	int ret;
+ 	u32 tmp;
+ 
++	if (!mask) {
++		*pval = 0;
++		return 0;
++	}
++
+ 	ret = rtl837x_reg_read(priv, reg, &tmp);
+ 	if (ret)
+ 		return ret;
+@@ -72,6 +77,9 @@
+ 
+ int rtl837x_reg_bits_write(struct realtek_priv *priv, u32 reg, u32 mask, u32 val)
+ {
++	if (!mask)
++		return 0;
++
+ 	return regmap_update_bits(priv->map, reg, mask, (val << __ffs(mask)) & mask);
+ }
+ 
+@@ -396,6 +404,11 @@
+ 	int ret;
+ 	u16 val;
+ 
++	if (!mask) {
++		*pdata = 0;
++		return 0;
++	}
++
+ 	ret = rtl837x_sds_reg_read(priv, sds_idx, sds_page, sds_reg, &val);
+ 	if (ret)
+ 		return ret;
+@@ -409,6 +422,9 @@
+ {
+ 	int ret;
+ 	u16 val;
++
++	if (!mask)
++		return 0;
+ 
+ 	mutex_lock(&priv->map_lock);
+ 	ret = __rtl837x_sds_reg_read(priv, sds_idx, sds_page, sds_reg, &val);
+diff --git a/src/rtl837x_serdes.c b/src/rtl837x_serdes.c
+--- a/src/rtl837x_serdes.c
++++ b/src/rtl837x_serdes.c
+@@ -612,7 +612,7 @@
+  * Same values as the RTL930x PCS driver in OpenWrt; pages 6 and 7 are
+  * TGR_PRO_0 and TGR_PRO_1.
+  */
+-static int rtl837x_serdes_usxgmii_std(struct realtek_priv *priv, u8 sds_idx)
++int rtl837x_serdes_usxgmii_std(struct realtek_priv *priv, u8 sds_idx)
+ {
+ 	static const u16 cfg[][3] = {
+ 		{ PAGE_TGR_PRO_0, 0x0d, 0x0f00 },
+@@ -716,12 +716,6 @@
+ 			return ret;
+ 	}
+ 
+-	if (interface == PHY_INTERFACE_MODE_USXGMII) {
+-		ret = rtl837x_serdes_usxgmii_std(priv, sds_idx);
+-		if (ret)
+-			return ret;
+-	}
+-
+ 	return 0;
+ }
+ 
+@@ -959,7 +953,7 @@
+ 		ret = rtl837x_sds_reg_bits_write(priv, sds_idx,
+ 						 PAGE_WDIG, WDIG_REG05,
+ 						 WDIG_REG05_FRC_REG04_CFG_MASK,
+-						 0x2);
++						 0x1);
+ 		if (ret)
+ 			return ret;
+ 
+diff --git a/src/rtl837x_serdes.h b/src/rtl837x_serdes.h
+--- a/src/rtl837x_serdes.h
++++ b/src/rtl837x_serdes.h
+@@ -21,6 +21,7 @@
+ int rtl837x_serdes_off(struct realtek_priv *priv, u8 sds_idx);
+ int rtl837x_serdes_ana_patch(struct realtek_priv *priv, u8 sds_idx, phy_interface_t interface);
+ int rtl837x_serdes_mac_patch(struct realtek_priv *priv, u8 sds_idx);
++int rtl837x_serdes_usxgmii_std(struct realtek_priv *priv, u8 sds_idx);
+ 
+ int rtl837x_serdes_set_autoneg(struct realtek_priv *priv, u8 sds_idx,
+ 			       phy_interface_t interface,

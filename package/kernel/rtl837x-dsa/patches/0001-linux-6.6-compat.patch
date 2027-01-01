@@ -1,0 +1,260 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH 1/8] rtl837x-dsa: linux 6.6 compat
+
+Use master notifications on 6.6. Cache PCS negotiation mode and keep
+the C37 decoder, EEE, GPIO and LED callbacks compatible.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+diff --git a/src/rtl8372n.c b/src/rtl8372n.c
+--- a/src/rtl8372n.c
++++ b/src/rtl8372n.c
+@@ -2,6 +2,7 @@
+ /*
+  * Copyright (C) 2025 StarField Xu <air_jinkela@163.com>
+  */
++#include <linux/version.h>
+ #include <linux/regmap.h>
+ #include <linux/if_bridge.h>
+ #include <linux/if_vlan.h>
+@@ -434,6 +435,7 @@
+ 	struct phylink_pcs pcs;
+ 	bool have_pcs;
+ 	int index;
++	unsigned int neg_mode;
+ };
+ 
+ struct rtl8372n {
+@@ -866,24 +868,36 @@
+ 	}
+ }
+ 
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0)
+ static void rtl8372n_sds_pcs_get_state(struct phylink_pcs *pcs, unsigned int neg_mode,
+ 				       struct phylink_link_state *state)
++#else
++static void rtl8372n_sds_pcs_get_state(struct phylink_pcs *pcs,
++				       struct phylink_link_state *state)
++#endif
+ {
+ 	struct rtl8372n_port *port_priv = container_of(pcs, struct rtl8372n_port, pcs);
+ 	struct realtek_priv *priv = port_priv->priv;
+ 	int port = port_priv->index;
++	int ret;
++#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 13, 0)
++	unsigned int neg_mode = READ_ONCE(port_priv->neg_mode);
++#endif
+ 
+ 	switch (state->interface) {
+ 	case PHY_INTERFACE_MODE_SGMII:
+ 	case PHY_INTERFACE_MODE_1000BASEX:
+ 	case PHY_INTERFACE_MODE_2500BASEX:
+-		rtl837x_serdes_get_status_c37(priv, PORT_TO_SERDES_IDX(port),
+-					      neg_mode, state);
++		ret = rtl837x_serdes_get_status_c37(priv, PORT_TO_SERDES_IDX(port),
++						    neg_mode, state);
+ 		break;
+ 	default:
+-		rtl837x_serdes_get_status_mac(priv, port, state);
++		ret = rtl837x_serdes_get_status_mac(priv, port, state);
+ 		break;
+ 	}
++
++	if (ret < 0)
++		state->link = false;
+ }
+ 
+ /*
+@@ -909,6 +923,8 @@
+ 	dev_dbg(priv->dev, "[%s]PCS config serdes(%d) mode(%s) neg_mode(0x%x)\n", __func__,
+ 		sds_idx,
+ 			  phy_modes(interface), neg_mode);
++
++	WRITE_ONCE(port_priv->neg_mode, neg_mode);
+ 
+ 	ret = rtl837x_serdes_off(priv, sds_idx);
+ 	if (ret)
+@@ -2075,6 +2091,26 @@
+ 				);
+ 	return 0;
+ }
++
++#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 12, 0)
++static int rtl8372n_get_mac_eee(struct dsa_switch *ds, int port,
++				struct ethtool_keee *eee)
++{
++	struct realtek_priv *priv = ds->priv;
++	u32 val = 0;
++	int ret;
++
++	ret = rtl837x_reg_bits_read(priv, RTL837X_EEE_CTRL_REG(port),
++				    RTL837X_EEE_CTRL_TX_EN_MASK |
++				    RTL837X_EEE_CTRL_RX_EN_MASK, &val);
++	if (ret)
++		return ret;
++
++	eee->eee_enabled = !!val;
++	eee->tx_lpi_enabled = !!val;
++	return 0;
++}
++#endif
+ 
+ static int
+ rtl8372n_port_fdb_static_add(struct realtek_priv *priv, int port,
+@@ -2838,6 +2874,9 @@
+ 		} else if (port_type == RTL837X_SMI_MAC_TYPE_SERDES) {
+ 			port_priv->have_pcs = true;
+ 			port_priv->pcs.ops = &rtl8372n_sds_pcs_ops;
++#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 18, 0)
++			port_priv->pcs.neg_mode = true;
++#endif
+ 			port_priv->pcs.poll = true;
+ 		}
+ 
+@@ -3245,9 +3284,16 @@
+ 	.tag_8021q_vlan_add = rtl8372n_tag_8021q_vlan_add,
+ 	.tag_8021q_vlan_del = rtl8372n_tag_8021q_vlan_del,
+ 
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 7, 0)
+ 	.conduit_state_change = rtl8372n_conduit_state_change,
+-
++#else
++	.master_state_change = rtl8372n_conduit_state_change,
++#endif
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
+ 	.support_eee		= dsa_supports_eee,
++#else
++	.get_mac_eee		= rtl8372n_get_mac_eee,
++#endif
+ 	.set_mac_eee		= rtl8372n_set_mac_eee,
+ };
+ 
+diff --git a/src/rtl837x_gpio.c b/src/rtl837x_gpio.c
+--- a/src/rtl837x_gpio.c
++++ b/src/rtl837x_gpio.c
+@@ -2,6 +2,7 @@
+ /*
+  * Copyright (C) 2025 StarField Xu <air_jinkela@163.com>
+  */
++#include <linux/version.h>
+ #include <linux/gpio/driver.h>
+ 
+ #include "rtl837x.h"
+@@ -228,7 +229,11 @@
+ 	return 0;
+ }
+ 
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
+ static int rtl837x_gpiochip_set(struct gpio_chip *gc, unsigned int offset, int value)
++#else
++static void rtl837x_gpiochip_set(struct gpio_chip *gc, unsigned int offset, int value)
++#endif
+ {
+ 	struct rtl837x_gpio *gpio = gpiochip_get_data(gc);
+ 	struct realtek_priv *priv = gpio->priv;
+@@ -237,9 +242,13 @@
+ 	ret = rtl837x_gpio_value_set(priv, offset, value);
+ 	if (ret) {
+ 		dev_err(priv->dev, "gpio(%d): failed to write gpio val %x", offset, ret);
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
+ 		return -EIO;
+-	}
+-	return 0;
++#endif
++	}
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
++	return 0;
++#endif
+ }
+ 
+ static int rtl837x_gpiochip_get(struct gpio_chip *gc, unsigned int offset)
+diff --git a/src/rtl837x_led.c b/src/rtl837x_led.c
+--- a/src/rtl837x_led.c
++++ b/src/rtl837x_led.c
+@@ -2,8 +2,18 @@
+ /*
+  * Copyright (C) 2025 StarField Xu <air_jinkela@163.com>
+  */
++#include <linux/property.h>
++#include <linux/version.h>
++
+ #include "rtl837x.h"
+ #include "rtl837x_gpio.h"
++
++#ifndef fwnode_for_each_child_node_scoped
++#define fwnode_for_each_child_node_scoped(fwnode, child)		\
++	for (struct fwnode_handle *child __free(fwnode_handle) =	\
++		fwnode_get_next_child_node(fwnode, NULL);		\
++	     child; child = fwnode_get_next_child_node(fwnode, child))
++#endif
+ 
+ /* Global LED pad enable */
+ #define RTL837X_LED_GLB_IO_EN_REG    0x65DC
+@@ -473,8 +483,13 @@
+ 	if (!dp)
+ 		return NULL;
+ 
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
+ 	if (dp->user)
+ 		return &dp->user->dev;
++#else
++	if (dp->slave)
++		return &dp->slave->dev;
++#endif
+ 
+ 	return NULL;
+ }
+diff --git a/src/rtl837x_serdes.c b/src/rtl837x_serdes.c
+--- a/src/rtl837x_serdes.c
++++ b/src/rtl837x_serdes.c
+@@ -2,6 +2,8 @@
+ /*
+  * Copyright (C) 2025 StarField Xu <air_jinkela@163.com>
+  */
++#include <linux/version.h>
++
+ #include "rtl837x.h"
+ #include "rtl837x_serdes.h"
+ 
+@@ -661,7 +663,9 @@
+ 	}
+ 
+ 	switch (interface) {
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 44)
+ 	case PHY_INTERFACE_MODE_10G_QXGMII:
++#endif
+ 	case PHY_INTERFACE_MODE_USXGMII:
+ 	case PHY_INTERFACE_MODE_10GBASER:
+ 		if (chip_ver == 0) {
+@@ -1068,7 +1072,31 @@
+ 	if (ret)
+ 		return ret;
+ 
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 7, 0)
+ 	phylink_mii_c22_pcs_decode_state(state, neg_mode, bmsr, lpa);
++#else
++	if (neg_mode == PHYLINK_PCS_NEG_INBAND_ENABLED) {
++		phylink_mii_c22_pcs_decode_state(state, bmsr, lpa);
++	} else {
++		state->link = !!(bmsr & BMSR_LSTATUS);
++		state->an_complete = !!(bmsr & BMSR_ANEGCOMPLETE);
++		if (state->link) {
++			switch (state->interface) {
++			case PHY_INTERFACE_MODE_1000BASEX:
++				state->speed = SPEED_1000;
++				state->duplex = DUPLEX_FULL;
++				break;
++			case PHY_INTERFACE_MODE_2500BASEX:
++				state->speed = SPEED_2500;
++				state->duplex = DUPLEX_FULL;
++				break;
++			default:
++				break;
++			}
++		}
++		state->pause &= ~(MLO_PAUSE_TX | MLO_PAUSE_RX);
++	}
++#endif
+ 	return ret;
+ }
+ 

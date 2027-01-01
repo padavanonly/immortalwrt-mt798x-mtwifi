@@ -1,0 +1,46 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 13:55:38 +0800
+Subject: [PATCH] mt_wifi7: remove sensitive key material hex dumps
+
+Remove INFO-level hex dumps of MLO_GTK_KDE, PTK, GTK, and PMK material
+from bss_mngr_sec.c and cmm_sec.c so enabling verbose driver logs does
+not expose session or master keys in dmesg.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/mt_wifi/common/bss_mngr/bss_mngr_sec.c
++++ b/mt_wifi/common/bss_mngr/bss_mngr_sec.c
+@@ -245,7 +245,6 @@
+ 		MTWF_DBG(entry_ptr->pAd, DBG_CAT_SEC, CATSEC_MLO, DBG_LVL_INFO,
+ 			""MACSTR"linkid: %d, key_id: %d, gtk_len: %u.\n",
+ 			MAC2STR(entry_ptr->Addr), link_id, key_id, gtk_len);
+-		hex_dump("MLO_GTK_KDE", (UCHAR *)kde_ptr, kde_ptr->Len+2);
+ 	}
+ 	return 0;
+ }
+@@ -325,7 +324,6 @@
+ 		pInfo->Wcid = entry_ptr->wcid;
+ 		pInfo->BssIndex = entry_ptr->func_tb_idx;
+ 		os_move_mem(pInfo->PeerAddr, entry_ptr->Addr, MAC_ADDR_LEN);
+-		hex_dump("PTK:", pInfo->Key.Key, 32);
+ 		MTWF_DBG(entry_ptr->pAd, DBG_CAT_SEC, CATSEC_MLO, DBG_LVL_INFO,
+ 					"install key for wcid = %d\n",
+ 					entry_ptr->wcid);
+@@ -463,7 +461,6 @@
+ 		}
+ #endif
+ 
+-		hex_dump("GTK", entry_ptr->SecConfig.GTK, LEN_MAX_GTK);
+ 		/* Prevent the GTK reinstall key attack */
+ 		if ((entry_ptr->SecConfig.LastGroupKeyId != entry_ptr->SecConfig.GroupKeyId) ||
+ 			!NdisEqualMemory(entry_ptr->SecConfig.LastGTK, entry_ptr->SecConfig.GTK, LEN_MAX_GTK)) {
+--- a/mt_wifi/common/security/cmm_sec.c
++++ b/mt_wifi/common/security/cmm_sec.c
+@@ -1262,7 +1262,6 @@
+ 				/* Store per-STA PMK on pEntry so concurrent 802.1X handshakes never collide. */
+ 				NdisMoveMemory(pEntry->SecConfig.PMK, pKey->KeyMaterial + k_offset, key_len);
+ 				NdisMoveMemory(pSecConfig->PMK, pKey->KeyMaterial + k_offset, key_len);
+-				hex_dump("PMK", pEntry->SecConfig.PMK, key_len);
+ 			}
+ 		}
+ 	} else {	/* Old WEP stuff */

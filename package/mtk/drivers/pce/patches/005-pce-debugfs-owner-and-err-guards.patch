@@ -1,0 +1,57 @@
+--- a/debugfs.c	2026-12-31 16:42:44.618248253 +0800
++++ b/debugfs.c	2026-12-31 16:42:32.637332682 +0800
+@@ -7,6 +7,7 @@
+ 
+ #include <linux/debugfs.h>
+ #include <linux/inet.h>
++#include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/uaccess.h>
+ 
+@@ -736,6 +737,7 @@
+ }
+ 
+ static const struct file_operations cdrt_debug_ops = {
++	.owner = THIS_MODULE,
+ 	.open = cdrt_debug_open,
+ 	.read = seq_read,
+ 	.llseek = seq_lseek,
+@@ -744,6 +746,7 @@
+ };
+ 
+ static const struct file_operations cls_entry_debug_ops = {
++	.owner = THIS_MODULE,
+ 	.open = cls_entry_debug_open,
+ 	.read = seq_read,
+ 	.llseek = seq_lseek,
+@@ -752,6 +755,7 @@
+ };
+ 
+ static const struct file_operations dipfilter_debug_ops = {
++	.owner = THIS_MODULE,
+ 	.open = dipfilter_debug_open,
+ 	.read = seq_read,
+ 	.llseek = seq_lseek,
+@@ -760,6 +764,7 @@
+ };
+ 
+ static const struct file_operations tport_map_debug_ops = {
++	.owner = THIS_MODULE,
+ 	.open = tport_map_debug_open,
+ 	.read = seq_read,
+ 	.llseek = seq_lseek,
+@@ -770,9 +775,11 @@
+ int mtk_pce_debugfs_init(struct platform_device *pdev)
+ {
+ 	debug_root = debugfs_create_dir("pce", NULL);
+-	if (!debug_root) {
+-		PCE_ERR("create debugfs root directory failed\n");
+-		return -ENOMEM;
++	if (IS_ERR_OR_NULL(debug_root)) {
++		PCE_ERR("create debugfs root directory failed: %ld\n",
++			PTR_ERR(debug_root));
++		debug_root = NULL;
++		return 0;
+ 	}
+ 
+ 	debugfs_create_file("cls_entry", 0644, debug_root, NULL,

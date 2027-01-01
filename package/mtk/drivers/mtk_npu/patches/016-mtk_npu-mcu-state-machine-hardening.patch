@@ -1,0 +1,3916 @@
+--- a/inc/npu/internal.h
++++ b/inc/npu/internal.h
+@@ -15,6 +15,8 @@
+ struct npu {
+ 	struct device *dev;
+ 	void __iomem *base;
++	phys_addr_t base_phys;
++	resource_size_t base_size;
+ };
+ 
+ extern struct npu npu;
+--- a/inc/npu/mcu.h
++++ b/inc/npu/mcu.h
+@@ -156,6 +156,7 @@
+ const struct mcu_state *mtk_npu_mcu_state_get_by_idx(enum mcu_state_type state);
+ 
+ bool mtk_npu_mcu_alive(void);
++bool mtk_npu_mcu_freerun_ready(void);
+ bool mtk_npu_mcu_bring_up_done(void);
+ bool mtk_npu_mcu_netsys_fe_rst(void);
+ int mtk_npu_mcu_stall(struct mcu_ctrl_cmd *mcmd,
+--- a/inc/npu/net-core.h
++++ b/inc/npu/net-core.h
+@@ -70,7 +70,7 @@
+ int mtk_npu_net_dev_resume(void);
+ int mtk_npu_net_dev_reset(void);
+ void mtk_npu_net_dev_save_last_state(void);
+-void mtk_npu_net_dev_dsa_mode_enable(void);
++int mtk_npu_net_dev_dsa_mode_enable(void);
+ int mtk_npu_net_dev_register(struct npu_net_dev *ndev);
+ void mtk_npu_net_dev_unregister(struct npu_net_dev *ndev);
+ 
+--- a/inc/npu/procfs.h
++++ b/inc/npu/procfs.h
+@@ -14,9 +14,19 @@
+ #if defined(CONFIG_PROC_FS)
+ extern struct proc_dir_entry *npu_proc_root;
+ 
++void mtk_npu_procfs_root_init(void);
++void mtk_npu_procfs_root_deinit(void);
+ int mtk_npu_procfs_init(struct platform_device *pdev);
+ void mtk_npu_procfs_deinit(struct platform_device *pdev);
+ #else /* !defined(CONFIG_PROC_FS) */
++static inline void mtk_npu_procfs_root_init(void)
++{
++}
++
++static inline void mtk_npu_procfs_root_deinit(void)
++{
++}
++
+ static inline int mtk_npu_procfs_init(struct platform_device *pdev)
+ {
+ 	return 0;
+--- a/inc/npu/tunnel.h
++++ b/inc/npu/tunnel.h
+@@ -33,6 +33,7 @@
+ #define TNL_STA_DIP_UPDATE		(BIT(TNL_STATUS_DIP_UPDATE))
+ #define TNL_STA_DELETING		(BIT(TNL_STATUS_DELETING))
+ #define TNL_STA_DELETING_SKIP_PCE	(BIT(TNL_STATUS_DELETING_SKIP_PCE))
++#define TNL_STA_RETIRING		(BIT(TNL_STATUS_RETIRING))
+ 
+ /* tunnel Name */
+ #define TYPE_NAME_GRE		"gretap"
+@@ -93,6 +94,7 @@
+ 	TNL_STATUS_DIP_UPDATE,
+ 	TNL_STATUS_DELETING,
+ 	TNL_STATUS_DELETING_SKIP_PCE,
++	TNL_STATUS_RETIRING,
+ 
+ 	__TNL_STATUS_MAX,
+ };
+@@ -124,6 +126,7 @@
+ 	struct npu_tnl_info_ops *ops;
+ 	spinlock_t lock;
+ 	u32 tnl_idx;
++	u32 slot_gen;
+ 	u32 status;
+ 	u32 flag; /* bit: enum npu_tnl_info_flag */
+ } __aligned(16);
+--- a/mcu.c
++++ b/mcu.c
+@@ -54,6 +54,8 @@
+ #define MCU_STATE_DATA(_name, id)						\
+ 	[id] = {								\
+ 		.name = __stringify(_name),					\
++		.notifiers = LIST_HEAD_INIT(mcu_states[id].notifiers),		\
++		.notifier_lock = __MUTEX_INITIALIZER(mcu_states[id].notifier_lock), \
+ 		.state = id,							\
+ 		.state_trans = mtk_npu_mcu_state_ ## _name ## _trans,		\
+ 		.enter = mtk_npu_mcu_state_ ## _name ## _enter,			\
+@@ -100,6 +102,7 @@
+ 	bool mcu_bring_up_done;
+ 	bool state_trans_fail;
+ 	u32 pending_act;
++	u32 freerun_seq;
+ 
+ 	spinlock_t ctrl_done_lock;
+ 	wait_queue_head_t mcu_ctrl_wait_done;
+@@ -112,6 +115,7 @@
+ 	bool in_recover;
+ 	bool netsys_fe_ser;
+ 	bool shuting_down;
++	bool powered_on;
+ 	bool mem_verified;
+ 
+ 	struct mailbox_msg ctrl_msg;
+@@ -321,6 +325,9 @@
+ {
+ 	int ret = 0;
+ 
++	if (mcu.powered_on)
++		return 0;
++
+ 	ret = clk_prepare_enable(mcu.bus_clk);
+ 	if (ret) {
+ 		NPU_ERR("bus clk enable failed: %d\n", ret);
+@@ -354,10 +361,13 @@
+ 	ret = pm_runtime_get_sync(npu.dev);
+ 	if (ret < 0) {
+ 		NPU_ERR("power on failed: %d\n", ret);
++		pm_runtime_put_noidle(npu.dev);
+ 		goto err_disable_mgmt_clk;
+ 	}
+ 
+-	return ret;
++	mcu.powered_on = true;
++
++	return 0;
+ 
+ err_disable_mgmt_clk:
+ 	clk_disable_unprepare(mcu.mgmt_clk);
+@@ -379,6 +389,11 @@
+ 
+ static void mcu_power_off(void)
+ {
++	if (!mcu.powered_on)
++		return;
++
++	mcu.powered_on = false;
++
+ 	pm_runtime_put_sync(npu.dev);
+ 
+ 	clk_disable_unprepare(mcu.mgmt_clk);
+@@ -436,7 +451,19 @@
+ 
+ static inline void mcu_state_trans_err(void)
+ {
+-	wake_up_interruptible(&mcu.mcu_ctrl_wait_done);
++	wake_up_all(&mcu.mcu_ctrl_wait_done);
++}
++
++static inline bool mcu_state_is_done(void)
++{
++	unsigned long flag;
++	bool done;
++
++	spin_lock_irqsave(&mcu.ctrl_done_lock, flag);
++	done = (mcu.ctrl_done == CORE_NPU_MASK);
++	spin_unlock_irqrestore(&mcu.ctrl_done_lock, flag);
++
++	return done;
+ }
+ 
+ static inline int mcu_state_wait_complete(void (*state_complete_cb)(void))
+@@ -444,23 +471,21 @@
+ 	unsigned long flag;
+ 	int ret = 0;
+ 
+-	wait_event_interruptible(mcu.mcu_state_wait_done,
+-				 (mcu.ctrl_done == CORE_NPU_MASK) ||
+-				 (mcu.state_trans_fail));
++	wait_event(mcu.mcu_state_wait_done,
++		   mcu_state_is_done() || READ_ONCE(mcu.state_trans_fail));
+ 
+-	if (mcu.state_trans_fail)
++	if (READ_ONCE(mcu.state_trans_fail))
+ 		return -EINVAL;
+ 
+-	mcu.ctrl_msg.msg1 = mcu.ctrl_done_cmd;
+-
+ 	spin_lock_irqsave(&mcu.ctrl_done_lock, flag);
++	mcu.ctrl_msg.msg1 = mcu.ctrl_done_cmd;
+ 	mcu.ctrl_done |= BIT(MCU_CTRL_DONE_BIT);
+ 	spin_unlock_irqrestore(&mcu.ctrl_done_lock, flag);
+ 
+ 	if (state_complete_cb)
+ 		state_complete_cb();
+ 
+-	wake_up_interruptible(&mcu.mcu_ctrl_wait_done);
++	wake_up_all(&mcu.mcu_ctrl_wait_done);
+ 
+ 	return ret;
+ }
+@@ -469,13 +494,12 @@
+ {
+ 	unsigned long flag;
+ 
+-	/* if user does not specify CPU to control, default controll all CPU */
++	/* if user does not specify CPU to control, default control all CPU */
+ 	spin_lock_irqsave(&mcu.ctrl_done_lock, flag);
+ 	if ((mcu.ctrl_done & CORE_NPU_MASK) == CORE_NPU_MASK)
+ 		mcu.ctrl_done = 0;
++	WRITE_ONCE(mcu.ctrl_done_cmd, done_cmd);
+ 	spin_unlock_irqrestore(&mcu.ctrl_done_lock, flag);
+-
+-	mcu.ctrl_done_cmd = done_cmd;
+ }
+ 
+ static struct mcu_state *mtk_npu_mcu_state_shutdown_trans(u32 mcu_act,
+@@ -489,22 +513,27 @@
+ 
+ static int mtk_npu_mcu_state_shutdown_enter(struct mcu_state *state)
+ {
++	unsigned long flag;
++
+ 	mcu_power_off();
+ 
+ 	mtk_npu_net_dev_save_last_state();
+ 
+ 	mtk_npu_fw_clean_up();
+ 
+-	mcu.mcu_bring_up_done = false;
++	WRITE_ONCE(mcu.mcu_bring_up_done, false);
+ 
+-	if (mcu.shuting_down) {
+-		mcu.shuting_down = false;
+-		wake_up_interruptible(&mcu.mcu_ctrl_wait_done);
++	if (READ_ONCE(mcu.shuting_down)) {
++		spin_lock_irqsave(&mcu.pending_act_lock, flag);
++		mcu.pending_act = 0;
++		spin_unlock_irqrestore(&mcu.pending_act_lock, flag);
++		WRITE_ONCE(mcu.shuting_down, false);
++		wake_up_all(&mcu.mcu_ctrl_wait_done);
+ 
+ 		return 0;
+ 	}
+ 
+-	if (mcu.in_recover || mcu.in_reset)
++	if (READ_ONCE(mcu.in_recover) || READ_ONCE(mcu.in_reset))
+ 		mcu_ctrl_issue_pending_act(MCU_ACT_INIT);
+ 
+ 	return 0;
+@@ -528,27 +557,28 @@
+ 
+ static void mtk_npu_mcu_state_init_enter_complete_cb(void)
+ {
+-	mcu.mcu_bring_up_done = true;
+-	mcu.in_reset = false;
+-	mcu.in_recover = false;
+-	mcu.netsys_fe_ser = false;
++	WRITE_ONCE(mcu.mcu_bring_up_done, true);
++	WRITE_ONCE(mcu.in_reset, false);
++	WRITE_ONCE(mcu.in_recover, false);
++	WRITE_ONCE(mcu.netsys_fe_ser, false);
+ 
+ 	mcu_ctrl_issue_pending_act(MCU_ACT_FREERUN);
+ }
+ 
+ static int mtk_npu_mcu_state_init_enter(struct mcu_state *state)
+ {
++	unsigned long flag;
+ 	int ret = 0;
+ 
+ 	ret = mcu_power_on();
+ 	if (ret)
+ 		return ret;
+ 
+-	if (!mcu.mem_verified) {
++	if (!READ_ONCE(mcu.mem_verified)) {
+ 		ret = mtk_npu_mem_test();
+ 		if (ret)
+ 			return ret;
+-		mcu.mem_verified = true;
++		WRITE_ONCE(mcu.mem_verified, true);
+ 	}
+ 
+ 	mtk_npu_mbox_clear_all_cmd();
+@@ -559,7 +589,9 @@
+ 	/* synchronize the logger whether running */
+ 	mtk_npu_logger_running_sync();
+ 
++	spin_lock_irqsave(&mcu.ctrl_done_lock, flag);
+ 	mcu.ctrl_done = 0;
++	spin_unlock_irqrestore(&mcu.ctrl_done_lock, flag);
+ 	mcu_state_prepare_wait(MCU_CMD_TYPE_INIT_DONE);
+ 
+ 	ret = mtk_npu_fw_bring_up_default_cores();
+@@ -578,21 +610,33 @@
+ 
+ static int mtk_npu_mcu_state_init_leave(struct mcu_state *state)
+ {
++	const struct mcu_state *next = READ_ONCE(mcu.next_state);
+ 	int ret;
+ 
+-	mtk_npu_net_dev_enable();
++	ret = mtk_npu_net_dev_enable();
++	if (ret) {
++		NPU_ERR("net dev enable failed: %d\n", ret);
++		return ret;
++	}
+ 
+-	if (mtk_npu_netsys_is_dsa_mode())
+-		mtk_npu_net_dev_dsa_mode_enable();
++	if (mtk_npu_netsys_is_dsa_mode()) {
++		ret = mtk_npu_net_dev_dsa_mode_enable();
++		if (ret) {
++			NPU_ERR("net dev DSA mode enable failed: %d\n", ret);
++			mtk_npu_net_dev_disable();
++			return ret;
++		}
++	}
+ 
+ 	/* enable cls, dipfilter */
+ 	ret = mtk_pce_enable();
+ 	if (ret) {
+ 		NPU_ERR("netsys enable failed: %d\n", ret);
++		mtk_npu_net_dev_disable();
+ 		return ret;
+ 	}
+ 
+-	if (mcu.next_state->state == MCU_STATE_TYPE_FREERUN)
++	if (next && next->state == MCU_STATE_TYPE_FREERUN)
+ 		mtk_npu_thermal_apply_state();
+ 
+ 	return ret;
+@@ -663,7 +707,7 @@
+ 	 * if next state is going to stop network,
+ 	 * we should not let mcu do freerun cmd since it is going to abort stall
+ 	 */
+-	if (mcu.next_state->state == MCU_STATE_TYPE_NETSTOP)
++	if (READ_ONCE(mcu.next_state)->state == MCU_STATE_TYPE_NETSTOP)
+ 		return 0;
+ 
+ 	mcu_state_prepare_wait(MCU_CMD_TYPE_FREERUN_DONE);
+@@ -698,9 +742,11 @@
+ 
+ 	mtk_npu_net_dev_disable();
+ 
+-	if (mcu.in_recover)
++	if (READ_ONCE(mcu.shuting_down))
++		mcu_ctrl_issue_pending_act(MCU_ACT_SHUTDOWN);
++	else if (READ_ONCE(mcu.in_recover))
+ 		mcu_ctrl_issue_pending_act(MCU_ACT_ABNORMAL);
+-	else if (mcu.in_reset)
++	else if (READ_ONCE(mcu.in_reset))
+ 		mcu_ctrl_issue_pending_act(MCU_ACT_RESET);
+ 	else
+ 		mcu_ctrl_issue_pending_act(MCU_ACT_SHUTDOWN);
+@@ -716,9 +762,7 @@
+ static struct mcu_state *mtk_npu_mcu_state_reset_trans(u32 mcu_act,
+ 						       struct mcu_state *state)
+ {
+-	if (mcu_act == MCU_ACT_FREERUN)
+-		return &mcu_states[MCU_STATE_TYPE_FREERUN];
+-	else if (mcu_act == MCU_ACT_SHUTDOWN)
++	if (mcu_act == MCU_ACT_SHUTDOWN)
+ 		return &mcu_states[MCU_STATE_TYPE_SHUTDOWN];
+ 	else if (mcu_act == MCU_ACT_NETSTOP)
+ 		/*
+@@ -732,17 +776,20 @@
+ 
+ static int mtk_npu_mcu_state_reset_enter(struct mcu_state *state)
+ {
++	unsigned long flag;
+ 	int ret = 0;
+ 
+ 	mcu_state_prepare_wait(MCU_CMD_TYPE_ASSERT_RESET_DONE);
+ 
+-	if (!mcu.netsys_fe_ser) {
++	if (!READ_ONCE(mcu.netsys_fe_ser)) {
+ 		ret = mcu_state_send_cmd(state);
+ 		if (ret)
+ 			return ret;
+ 	} else {
+ 		/* skip to assert reset mcu if NETSYS SER */
++		spin_lock_irqsave(&mcu.ctrl_done_lock, flag);
+ 		mcu.ctrl_done = CORE_NPU_MASK;
++		spin_unlock_irqrestore(&mcu.ctrl_done_lock, flag);
+ 	}
+ 
+ 	ret = mcu_state_wait_complete(NULL);
+@@ -754,14 +801,16 @@
+ 
+ static int mtk_npu_mcu_state_reset_leave(struct mcu_state *state)
+ {
++	const struct mcu_state *next = READ_ONCE(mcu.next_state);
+ 	int ret = 0;
+ 
+ 	/*
+ 	 * if next state is going to shutdown,
+ 	 * no need to let mcu do release reset cmd
+ 	 */
+-	if (mcu.next_state->state == MCU_STATE_TYPE_ABNORMAL
+-	    || mcu.next_state->state == MCU_STATE_TYPE_SHUTDOWN)
++	if (next &&
++	    (next->state == MCU_STATE_TYPE_ABNORMAL ||
++	     next->state == MCU_STATE_TYPE_SHUTDOWN))
+ 		return 0;
+ 
+ 	mcu_state_prepare_wait(MCU_CMD_TYPE_RELEASE_RESET_DONE);
+@@ -795,7 +844,7 @@
+ 
+ static int mtk_npu_mcu_state_abnormal_leave(struct mcu_state *state)
+ {
+-	if (mcu.mcu_bring_up_done)
++	if (READ_ONCE(mcu.mcu_bring_up_done) && !READ_ONCE(mcu.shuting_down))
+ 		mtk_trm_dump(TRM_RSN_MCU_STATE_ACT_FAIL);
+ 
+ 	return 0;
+@@ -803,12 +852,13 @@
+ 
+ static int mtk_npu_mcu_state_leave(void)
+ {
++	struct mcu_state *cur = READ_ONCE(mcu.cur_state);
+ 	struct mcu_state_notifier *notifier;
+ 	int ret = 0;
+ 
+-	mutex_lock(&mcu.cur_state->notifier_lock);
++	mutex_lock(&cur->notifier_lock);
+ 
+-	list_for_each_entry(notifier, &mcu.cur_state->notifiers, node) {
++	list_for_each_entry(notifier, &cur->notifiers, node) {
+ 		if (notifier->pre_leave) {
+ 			ret = notifier->pre_leave(notifier);
+ 			if (ret)
+@@ -816,20 +866,30 @@
+ 		}
+ 	}
+ 
+-	mutex_unlock(&mcu.cur_state->notifier_lock);
++	mutex_unlock(&cur->notifier_lock);
++
++	if (cur->leave) {
++		bool use_timer = (cur->state != MCU_STATE_TYPE_ABNORMAL);
+ 
+-	if (mcu.cur_state->leave) {
+-		ret = mcu.cur_state->leave(mcu.cur_state);
++		if (use_timer)
++			mcu_state_trans_start();
++		ret = cur->leave(cur);
++		if (use_timer)
++			mcu_state_trans_end();
+ 		if (ret) {
+ 			NPU_ERR("state%d transition leave failed: %d\n",
+-				mcu.cur_state->state, ret);
++				cur->state, ret);
++			goto state_trans_end;
++		}
++		if (use_timer && READ_ONCE(mcu.state_trans_fail)) {
++			ret = -ETIME;
+ 			goto state_trans_end;
+ 		}
+ 	}
+ 
+-	mutex_lock(&mcu.cur_state->notifier_lock);
++	mutex_lock(&cur->notifier_lock);
+ 
+-	list_for_each_entry(notifier, &mcu.cur_state->notifiers, node) {
++	list_for_each_entry(notifier, &cur->notifiers, node) {
+ 		if (notifier->post_leave) {
+ 			ret = notifier->post_leave(notifier);
+ 			if (ret)
+@@ -838,10 +898,10 @@
+ 	}
+ 
+ 	if (mcu.statistic_en)
+-		mcu.cur_state->leave_cnt++;
++		cur->leave_cnt++;
+ 
+ notifier_end:
+-	mutex_unlock(&mcu.cur_state->notifier_lock);
++	mutex_unlock(&cur->notifier_lock);
+ 
+ state_trans_end:
+ 	return ret;
+@@ -849,12 +909,13 @@
+ 
+ static int mtk_npu_mcu_state_enter(void)
+ {
++	struct mcu_state *cur = READ_ONCE(mcu.cur_state);
+ 	struct mcu_state_notifier *notifier;
+ 	int ret = 0;
+ 
+-	mutex_lock(&mcu.cur_state->notifier_lock);
++	mutex_lock(&cur->notifier_lock);
+ 
+-	list_for_each_entry(notifier, &mcu.cur_state->notifiers, node) {
++	list_for_each_entry(notifier, &cur->notifiers, node) {
+ 		if (notifier->pre_enter) {
+ 			ret = notifier->pre_enter(notifier);
+ 			if (ret)
+@@ -862,20 +923,26 @@
+ 		}
+ 	}
+ 
+-	mutex_unlock(&mcu.cur_state->notifier_lock);
++	mutex_unlock(&cur->notifier_lock);
+ 
+-	if (mcu.cur_state->enter) {
+-		ret = mcu.cur_state->enter(mcu.cur_state);
++	if (cur->enter) {
++		mcu_state_trans_start();
++		ret = cur->enter(cur);
++		mcu_state_trans_end();
+ 		if (ret) {
+ 			NPU_ERR("state%d transition enter failed: %d\n",
+-				mcu.cur_state->state, ret);
++				cur->state, ret);
++			goto state_trans_end;
++		}
++		if (READ_ONCE(mcu.state_trans_fail)) {
++			ret = -ETIME;
+ 			goto state_trans_end;
+ 		}
+ 	}
+ 
+-	mutex_lock(&mcu.cur_state->notifier_lock);
++	mutex_lock(&cur->notifier_lock);
+ 
+-	list_for_each_entry(notifier, &mcu.cur_state->notifiers, node) {
++	list_for_each_entry(notifier, &cur->notifiers, node) {
+ 		if (notifier->post_enter) {
+ 			ret = notifier->post_enter(notifier);
+ 			if (ret)
+@@ -884,10 +951,10 @@
+ 	}
+ 
+ 	if (mcu.statistic_en)
+-		mcu.cur_state->enter_cnt++;
++		cur->enter_cnt++;
+ 
+ notifier_end:
+-	mutex_unlock(&mcu.cur_state->notifier_lock);
++	mutex_unlock(&cur->notifier_lock);
+ 
+ state_trans_end:
+ 	return ret;
+@@ -895,48 +962,64 @@
+ 
+ static int mtk_npu_mcu_state_transition(u32 mcu_act)
+ {
++	struct mcu_state *prev = READ_ONCE(mcu.cur_state);
++	struct mcu_state *next;
++	unsigned long flag;
+ 	int ret = 0;
+ 
+-	mcu.next_state = mcu.cur_state->state_trans(mcu_act, mcu.cur_state);
+-	if (IS_ERR(mcu.next_state))
+-		return PTR_ERR(mcu.next_state);
+-
+-	/* skip mcu_state leave if current MCU_ACT has failure */
+-	if (unlikely(mcu_act == MCU_ACT_ABNORMAL))
++	next = prev->state_trans(mcu_act, prev);
++	if (IS_ERR(next))
++		return PTR_ERR(next);
++
++	WRITE_ONCE(mcu.next_state, next);
++
++	if (next->state == MCU_STATE_TYPE_NETSTOP ||
++	    next->state == MCU_STATE_TYPE_ABNORMAL ||
++	    next->state == MCU_STATE_TYPE_SHUTDOWN) {
++		spin_lock_irqsave(&mcu.pending_act_lock, flag);
++		mcu.pending_act &= ~(MCU_ACT_FREERUN | MCU_ACT_STALL);
++		spin_unlock_irqrestore(&mcu.pending_act_lock, flag);
++	}
++
++	/* skip mcu_state leave on ABNORMAL or aborted INIT -> non-FREERUN */
++	if (unlikely(mcu_act == MCU_ACT_ABNORMAL) ||
++	    (prev->state == MCU_STATE_TYPE_INIT &&
++	     (next->state != MCU_STATE_TYPE_FREERUN ||
++	      !READ_ONCE(mcu.mcu_bring_up_done))))
+ 		goto skip_state_leave;
+ 
+-	mcu_state_trans_start();
+-
+ 	ret = mtk_npu_mcu_state_leave();
+ 	if (ret)
+-		goto state_trans_end;
+-
+-	mcu_state_trans_end();
++		return ret;
+ 
+ skip_state_leave:
+-	mcu.cur_state = mcu.next_state;
+-
+-	mcu_state_trans_start();
++	WRITE_ONCE(mcu.cur_state, next);
+ 
+ 	ret = mtk_npu_mcu_state_enter();
+ 	if (ret)
+-		goto state_trans_end;
++		return ret;
+ 
+-state_trans_end:
+-	mcu_state_trans_end();
++	if (prev->state == MCU_STATE_TYPE_INIT &&
++	    next->state == MCU_STATE_TYPE_FREERUN &&
++	    !READ_ONCE(mcu.state_trans_fail)) {
++		WRITE_ONCE(mcu.freerun_seq, READ_ONCE(mcu.freerun_seq) + 1);
++		wake_up_all(&mcu.mcu_ctrl_wait_done);
++	}
+ 
+-	return ret;
++	return 0;
+ }
+ 
+ static void mtk_npu_mcu_state_trans_timeout(struct timer_list *timer)
+ {
+-	NPU_ERR("state%d transition timeout!\n", mcu.cur_state->state);
++	const struct mcu_state *cur = READ_ONCE(mcu.cur_state);
++
++	NPU_ERR("state%d transition timeout!\n", cur ? cur->state : -1);
+ 	NPU_ERR("ctrl_done=0x%x ctrl_msg.msg1: 0x%x\n",
+ 		 mcu.ctrl_done, mcu.ctrl_msg.msg1);
+ 
+-	mcu.state_trans_fail = true;
++	WRITE_ONCE(mcu.state_trans_fail, true);
+ 
+-	wake_up_interruptible(&mcu.mcu_state_wait_done);
++	wake_up(&mcu.mcu_state_wait_done);
+ }
+ 
+ int mtk_npu_mcu_state_notifier_register(enum mcu_state_type state,
+@@ -1030,7 +1113,7 @@
+ 
+ 	spin_unlock_irqrestore(&mcu.pending_act_lock, flag);
+ 
+-	wake_up_interruptible(&mcu.mcu_ctrl_wait_act);
++	wake_up(&mcu.mcu_ctrl_wait_act);
+ }
+ 
+ static inline enum mcu_act mcu_ctrl_pop_pending_act(void)
+@@ -1040,6 +1123,11 @@
+ 
+ 	spin_lock_irqsave(&mcu.pending_act_lock, flag);
+ 
++	if (!mcu.pending_act) {
++		spin_unlock_irqrestore(&mcu.pending_act_lock, flag);
++		return __MCU_ACT_MAX;
++	}
++
+ 	act = ffs(mcu.pending_act) - 1;
+ 	mcu.pending_act &= ~BIT(act);
+ 
+@@ -1074,32 +1162,76 @@
+ 
+ static int mcu_ctrl_task(void *data)
+ {
++	const struct mcu_state *cur;
++	unsigned long flag;
+ 	enum mcu_act act;
+ 	int ret;
+ 
+ 	while (1) {
+-		wait_event_interruptible(mcu.mcu_ctrl_wait_act,
+-					 mcu.pending_act || kthread_should_stop());
++		wait_event(mcu.mcu_ctrl_wait_act,
++			   READ_ONCE(mcu.pending_act) ||
++			   READ_ONCE(mcu.shuting_down) ||
++			   kthread_should_stop());
+ 
+ 		if (kthread_should_stop()) {
+ 			NPU_INFO("mcu mcu ctrl task stop\n");
+ 			break;
+ 		}
+ 
++		if (READ_ONCE(mcu.shuting_down)) {
++			u32 act_mask;
++
++			spin_lock_irqsave(&mcu.pending_act_lock, flag);
++			mcu.pending_act &= ~(MCU_ACT_FREERUN | MCU_ACT_STALL |
++					     MCU_ACT_RESET | MCU_ACT_INIT);
++			spin_unlock_irqrestore(&mcu.pending_act_lock, flag);
++
++			cur = READ_ONCE(mcu.cur_state);
++			if (!cur || cur->state == MCU_STATE_TYPE_SHUTDOWN) {
++				mcu_power_off();
++				spin_lock_irqsave(&mcu.pending_act_lock, flag);
++				mcu.pending_act = 0;
++				spin_unlock_irqrestore(&mcu.pending_act_lock, flag);
++				WRITE_ONCE(mcu.mcu_bring_up_done, false);
++				WRITE_ONCE(mcu.shuting_down, false);
++				wake_up_all(&mcu.mcu_ctrl_wait_done);
++				continue;
++			}
++
++			if (cur->state == MCU_STATE_TYPE_INIT ||
++			    cur->state == MCU_STATE_TYPE_FREERUN ||
++			    cur->state == MCU_STATE_TYPE_STALL)
++				act_mask = MCU_ACT_NETSTOP;
++			else
++				act_mask = MCU_ACT_SHUTDOWN;
++
++			ret = mtk_npu_mcu_state_transition(act_mask);
++			if (ret) {
++				WRITE_ONCE(mcu.state_trans_fail, true);
++				mcu_state_trans_err();
++				msleep(50);
++			}
++			continue;
++		}
++
+ 		act = mcu_ctrl_pop_pending_act();
++		if (act == __MCU_ACT_MAX)
++			continue;
+ 		if (unlikely(act >= __MCU_ACT_MAX)) {
+ 			NPU_ERR("invalid MCU act: %u\n", act);
+ 			continue;
+ 		}
+ 
+-		if (unlikely(!mcu.cur_state->state_trans)) {
++		cur = READ_ONCE(mcu.cur_state);
++		if (unlikely(!cur || !cur->state_trans)) {
+ 			NPU_ERR("cur state has no state_trans()\n");
+ 			WARN_ON(1);
++			continue;
+ 		}
+ 
+ 		ret = mtk_npu_mcu_state_transition(BIT(act));
+ 		if (ret) {
+-			mcu.state_trans_fail = true;
++			WRITE_ONCE(mcu.state_trans_fail, true);
+ 
+ 			mcu_state_trans_err();
+ 		}
+@@ -1109,35 +1241,85 @@
+ 
+ bool mtk_npu_mcu_alive(void)
+ {
+-	return mcu.mcu_bring_up_done && !mcu.in_reset && !mcu.state_trans_fail;
++	const struct mcu_state *st = READ_ONCE(mcu.cur_state);
++
++	return READ_ONCE(mcu.mcu_bring_up_done) &&
++	       !READ_ONCE(mcu.in_reset) &&
++	       !READ_ONCE(mcu.in_recover) &&
++	       !READ_ONCE(mcu.shuting_down) &&
++	       !READ_ONCE(mcu.state_trans_fail) &&
++	       st &&
++	       (st->state == MCU_STATE_TYPE_FREERUN ||
++		(st->state == MCU_STATE_TYPE_INIT &&
++		 READ_ONCE(mcu.next_state) == &mcu_states[MCU_STATE_TYPE_FREERUN]));
++}
++EXPORT_SYMBOL_GPL(mtk_npu_mcu_alive);
++
++bool mtk_npu_mcu_freerun_ready(void)
++{
++	const struct mcu_state *st = READ_ONCE(mcu.cur_state);
++
++	return READ_ONCE(mcu.mcu_bring_up_done) &&
++	       !READ_ONCE(mcu.in_reset) &&
++	       !READ_ONCE(mcu.in_recover) &&
++	       !READ_ONCE(mcu.shuting_down) &&
++	       !READ_ONCE(mcu.state_trans_fail) &&
++	       st == &mcu_states[MCU_STATE_TYPE_FREERUN];
+ }
+-EXPORT_SYMBOL(mtk_npu_mcu_alive);
++EXPORT_SYMBOL_GPL(mtk_npu_mcu_freerun_ready);
+ 
+ bool mtk_npu_mcu_bring_up_done(void)
+ {
+-	return mcu.mcu_bring_up_done;
++	return READ_ONCE(mcu.mcu_bring_up_done);
+ }
+ 
+ bool mtk_npu_mcu_netsys_fe_rst(void)
+ {
+-	return mcu.netsys_fe_ser;
++	return READ_ONCE(mcu.netsys_fe_ser);
+ }
+ 
+ static int mtk_npu_mcu_wait_done(enum mcu_cmd_type done_cmd)
+ {
+-	int ret;
++	long ret;
+ 
+-	ret = wait_event_interruptible_timeout(mcu.mcu_ctrl_wait_done,
+-		mcu_ctrl_is_complete(done_cmd) || mcu.state_trans_fail,
++	ret = wait_event_timeout(mcu.mcu_ctrl_wait_done,
++		mcu_ctrl_is_complete(done_cmd) ||
++		READ_ONCE(mcu.state_trans_fail) ||
++		READ_ONCE(mcu.shuting_down),
+ 		msecs_to_jiffies(MCU_STATE_TRANS_TIMEOUT));
+ 
+-	if (mcu.state_trans_fail)
++	if (READ_ONCE(mcu.shuting_down))
++		return -ESHUTDOWN;
++
++	if (READ_ONCE(mcu.state_trans_fail))
+ 		return -EINVAL;
+ 
+ 	if (ret == 0)
+ 		return -ETIME;
+ 
+-	return 0;
++	return mcu_ctrl_is_complete(done_cmd) ? 0 : -ETIME;
++}
++
++static int mtk_npu_mcu_wait_freerun(u32 start_seq, unsigned int timeout_ms)
++{
++	long ret;
++
++	ret = wait_event_timeout(mcu.mcu_ctrl_wait_done,
++		READ_ONCE(mcu.freerun_seq) != start_seq ||
++		READ_ONCE(mcu.state_trans_fail) ||
++		READ_ONCE(mcu.shuting_down),
++		msecs_to_jiffies(timeout_ms));
++
++	if (READ_ONCE(mcu.shuting_down))
++		return -ESHUTDOWN;
++
++	if (READ_ONCE(mcu.state_trans_fail))
++		return -EINVAL;
++
++	if (ret == 0)
++		return -ETIME;
++
++	return (READ_ONCE(mcu.freerun_seq) != start_seq) ? 0 : -ETIME;
+ }
+ 
+ int mtk_npu_mcu_stall(struct mcu_ctrl_cmd *mcmd,
+@@ -1145,7 +1327,10 @@
+ {
+ 	int ret = 0;
+ 
+-	if (unlikely(!mcu.mcu_bring_up_done || mcu.state_trans_fail))
++	if (unlikely(!READ_ONCE(mcu.mcu_bring_up_done) ||
++		     READ_ONCE(mcu.state_trans_fail) ||
++		     READ_ONCE(mcu.in_recover) ||
++		     READ_ONCE(mcu.shuting_down)))
+ 		return -EBUSY;
+ 
+ 	if (unlikely(!mcmd || mcmd->e >= __MCU_EVENT_TYPE_MAX))
+@@ -1153,6 +1338,14 @@
+ 
+ 	mutex_lock(&mcu.mcu_ctrl_lock);
+ 
++	if (unlikely(!READ_ONCE(mcu.mcu_bring_up_done) ||
++		     READ_ONCE(mcu.state_trans_fail) ||
++		     READ_ONCE(mcu.in_recover) ||
++		     READ_ONCE(mcu.shuting_down))) {
++		ret = -EBUSY;
++		goto unlock;
++	}
++
+ 	/* go to stall state */
+ 	ret = mcu_ctrl_cmd_prepare(MCU_CMD_TYPE_STALL, mcmd);
+ 	if (ret)
+@@ -1185,7 +1378,8 @@
+ 	goto unlock;
+ 
+ recover_mcu:
+-	schedule_work(&mcu.recover_work);
++	if (!READ_ONCE(mcu.shuting_down))
++		schedule_work(&mcu.recover_work);
+ 
+ unlock:
+ 	mutex_unlock(&mcu.mcu_ctrl_lock);
+@@ -1197,9 +1391,13 @@
+ int mtk_npu_mcu_reset(struct mcu_ctrl_cmd *mcmd,
+ 		      void (*callback)(void *param), void *param)
+ {
++	u32 start_seq;
+ 	int ret = 0;
+ 
+-	if (unlikely(!mcu.mcu_bring_up_done || mcu.state_trans_fail))
++	if (unlikely(!READ_ONCE(mcu.mcu_bring_up_done) ||
++		     READ_ONCE(mcu.state_trans_fail) ||
++		     READ_ONCE(mcu.in_recover) ||
++		     READ_ONCE(mcu.shuting_down)))
+ 		return -EBUSY;
+ 
+ 	if (unlikely(!mcmd || mcmd->e >= __MCU_EVENT_TYPE_MAX))
+@@ -1207,9 +1405,17 @@
+ 
+ 	mutex_lock(&mcu.mcu_ctrl_lock);
+ 
+-	mcu.in_reset = true;
++	if (unlikely(!READ_ONCE(mcu.mcu_bring_up_done) ||
++		     READ_ONCE(mcu.state_trans_fail) ||
++		     READ_ONCE(mcu.in_recover) ||
++		     READ_ONCE(mcu.shuting_down))) {
++		ret = -EBUSY;
++		goto unlock;
++	}
++
++	WRITE_ONCE(mcu.in_reset, true);
+ 	if (mcmd->e == MCU_EVENT_TYPE_FE_RESET)
+-		mcu.netsys_fe_ser = true;
++		WRITE_ONCE(mcu.netsys_fe_ser, true);
+ 
+ 	ret = mcu_ctrl_cmd_prepare(MCU_CMD_TYPE_ASSERT_RESET, mcmd);
+ 	if (ret)
+@@ -1228,9 +1434,11 @@
+ 	switch (mcmd->e) {
+ 	case MCU_EVENT_TYPE_WDT_TIMEOUT:
+ 	case MCU_EVENT_TYPE_FE_RESET:
++		start_seq = READ_ONCE(mcu.freerun_seq);
+ 		mcu_ctrl_issue_pending_act(MCU_ACT_SHUTDOWN);
+ 
+-		ret = mtk_npu_mcu_wait_done(MCU_CMD_TYPE_INIT_DONE);
++		ret = mtk_npu_mcu_wait_freerun(start_seq,
++					       2 * MCU_STATE_TRANS_TIMEOUT);
+ 		if (ret)
+ 			goto recover_mcu;
+ 
+@@ -1252,7 +1460,8 @@
+ 	goto unlock;
+ 
+ recover_mcu:
+-	schedule_work(&mcu.recover_work);
++	if (!READ_ONCE(mcu.shuting_down))
++		schedule_work(&mcu.recover_work);
+ 
+ unlock:
+ 	mutex_unlock(&mcu.mcu_ctrl_lock);
+@@ -1260,34 +1469,66 @@
+ 	return ret;
+ }
+ 
++static void mcu_ctrl_issue_recover_act(void)
++{
++	const struct mcu_state *st = READ_ONCE(mcu.cur_state);
++
++	if (!st || st->state == MCU_STATE_TYPE_SHUTDOWN)
++		mcu_ctrl_issue_pending_act(MCU_ACT_INIT);
++	else if (st->state == MCU_STATE_TYPE_ABNORMAL)
++		mcu_ctrl_issue_pending_act(MCU_ACT_SHUTDOWN);
++	else if (st->state == MCU_STATE_TYPE_NETSTOP)
++		mcu_ctrl_issue_pending_act(MCU_ACT_ABNORMAL);
++	else
++		mcu_ctrl_issue_pending_act(MCU_ACT_NETSTOP);
++}
++
+ static void mtk_npu_mcu_recover_work(struct work_struct *work)
+ {
++	static const unsigned int backoff_ms[] = { 1000, 2000, 5000, 10000, 30000 };
++	unsigned int attempt = 0;
++	u32 start_seq;
+ 	int ret;
+ 
+ 	mutex_lock(&mcu.mcu_ctrl_lock);
+ 
+-	if (!mcu.mcu_bring_up_done && !mcu.in_reset && !mcu.state_trans_fail)
+-		mcu_ctrl_issue_pending_act(MCU_ACT_INIT);
+-	else if (mcu.in_reset || mcu.state_trans_fail)
+-		mcu_ctrl_issue_pending_act(MCU_ACT_NETSTOP);
++	if (READ_ONCE(mcu.shuting_down))
++		goto unlock;
+ 
+-	mcu.state_trans_fail = false;
+-	mcu.in_recover = true;
++	WRITE_ONCE(mcu.state_trans_fail, false);
++	WRITE_ONCE(mcu.in_recover, true);
++	start_seq = READ_ONCE(mcu.freerun_seq);
++	mcu_ctrl_issue_recover_act();
++
++	while ((ret = mtk_npu_mcu_wait_freerun(start_seq,
++					       3 * MCU_STATE_TRANS_TIMEOUT))) {
++		unsigned int delay_ms = backoff_ms[attempt];
+ 
+-	while ((ret = mtk_npu_mcu_wait_done(MCU_CMD_TYPE_INIT_DONE))) {
+-		if (mcu.shuting_down)
++		if (READ_ONCE(mcu.shuting_down))
+ 			goto unlock;
+ 
+-		mcu.mcu_bring_up_done = false;
+-		mcu.state_trans_fail = false;
+-		NPU_ERR("bring up failed: %d\n", ret);
++		WRITE_ONCE(mcu.mcu_bring_up_done, false);
++		WRITE_ONCE(mcu.state_trans_fail, false);
++		WRITE_ONCE(mcu.in_recover, true);
++		NPU_ERR("bring up failed: %d (retry in %u ms)\n",
++			ret, delay_ms);
++
++		wait_event_timeout(mcu.mcu_ctrl_wait_done,
++				   READ_ONCE(mcu.shuting_down),
++				   msecs_to_jiffies(delay_ms));
+ 
+-		msleep(1000);
++		if (READ_ONCE(mcu.shuting_down))
++			goto unlock;
+ 
+-		mcu_ctrl_issue_pending_act(MCU_ACT_NETSTOP);
++		if (attempt < ARRAY_SIZE(backoff_ms) - 1)
++			attempt++;
++
++		start_seq = READ_ONCE(mcu.freerun_seq);
++		mcu_ctrl_issue_recover_act();
+ 	}
+ 
+ unlock:
++	WRITE_ONCE(mcu.in_recover, false);
+ 	mutex_unlock(&mcu.mcu_ctrl_lock);
+ }
+ 
+@@ -1356,14 +1597,29 @@
+ 
+ static void mtk_npu_mcu_shutdown(void)
+ {
+-	mcu.shuting_down = true;
++	long ret;
+ 
+ 	mutex_lock(&mcu.mcu_ctrl_lock);
+ 
+-	mcu_ctrl_issue_pending_act(MCU_ACT_NETSTOP);
++	if (READ_ONCE(mcu.cur_state) == &mcu_states[MCU_STATE_TYPE_SHUTDOWN] &&
++	    !READ_ONCE(mcu.mcu_bring_up_done) &&
++	    !READ_ONCE(mcu.shuting_down)) {
++		mutex_unlock(&mcu.mcu_ctrl_lock);
++		return;
++	}
+ 
+-	wait_event_interruptible(mcu.mcu_ctrl_wait_done,
+-				 !mcu.mcu_bring_up_done && !mcu.shuting_down);
++	WRITE_ONCE(mcu.shuting_down, true);
++	wake_up(&mcu.mcu_ctrl_wait_act);
++
++	ret = wait_event_timeout(mcu.mcu_ctrl_wait_done,
++		!READ_ONCE(mcu.shuting_down) &&
++		!READ_ONCE(mcu.mcu_bring_up_done) &&
++		READ_ONCE(mcu.cur_state) == &mcu_states[MCU_STATE_TYPE_SHUTDOWN],
++		msecs_to_jiffies(2 * MCU_STATE_TRANS_TIMEOUT));
++	if (ret == 0) {
++		NPU_ERR("mcu shutdown timed out\n");
++		WRITE_ONCE(mcu.shuting_down, false);
++	}
+ 
+ 	mutex_unlock(&mcu.mcu_ctrl_lock);
+ }
+@@ -1371,30 +1627,50 @@
+ /* TODO: should be implemented to not block other module's init tasks */
+ static int mtk_npu_mcu_cold_boot(void)
+ {
++	u32 start_seq;
+ 	int ret = 0;
+ 
+-	mcu.cur_state = &mcu_states[MCU_STATE_TYPE_SHUTDOWN];
++	WRITE_ONCE(mcu.cur_state, &mcu_states[MCU_STATE_TYPE_SHUTDOWN]);
++	WRITE_ONCE(mcu.next_state, NULL);
++	WRITE_ONCE(mcu.state_trans_fail, false);
+ 
+ 	mutex_lock(&mcu.mcu_ctrl_lock);
+ 
++	start_seq = READ_ONCE(mcu.freerun_seq);
+ 	mcu_ctrl_issue_pending_act(MCU_ACT_INIT);
+-	ret = mtk_npu_mcu_wait_done(MCU_CMD_TYPE_INIT_DONE);
++	ret = mtk_npu_mcu_wait_freerun(start_seq, 2 * MCU_STATE_TRANS_TIMEOUT);
+ 
+ 	mutex_unlock(&mcu.mcu_ctrl_lock);
+-	if (!ret)
+-		return ret;
+-
+-	NPU_ERR("cold boot failed: %d\n", ret);
+-
+-	schedule_work(&mcu.recover_work);
++	if (ret)
++		NPU_ERR("cold boot failed: %d\n", ret);
+ 
+ 	return ret;
+ }
+ 
+ int mtk_npu_mcu_bring_up(struct platform_device *pdev)
+ {
++	unsigned long flag;
+ 	int ret = 0;
+ 
++	WRITE_ONCE(mcu.shuting_down, false);
++	WRITE_ONCE(mcu.in_reset, false);
++	WRITE_ONCE(mcu.in_recover, false);
++	WRITE_ONCE(mcu.netsys_fe_ser, false);
++	WRITE_ONCE(mcu.state_trans_fail, false);
++	WRITE_ONCE(mcu.mcu_bring_up_done, false);
++	mcu.powered_on = false;
++	WRITE_ONCE(mcu.cur_state, &mcu_states[MCU_STATE_TYPE_SHUTDOWN]);
++	WRITE_ONCE(mcu.next_state, NULL);
++
++	spin_lock_irqsave(&mcu.pending_act_lock, flag);
++	mcu.pending_act = 0;
++	spin_unlock_irqrestore(&mcu.pending_act_lock, flag);
++
++	spin_lock_irqsave(&mcu.ctrl_done_lock, flag);
++	mcu.ctrl_done = 0;
++	WRITE_ONCE(mcu.ctrl_done_cmd, MCU_CMD_TYPE_NULL);
++	spin_unlock_irqrestore(&mcu.ctrl_done_lock, flag);
++
+ 	pm_runtime_enable(&pdev->dev);
+ 
+ 	ret = mtk_npu_mcu_register_mbox();
+@@ -1406,6 +1682,7 @@
+ 	mcu.mcu_ctrl_thread = kthread_run(mcu_ctrl_task, NULL, "mcu mcu ctrl task");
+ 	if (IS_ERR(mcu.mcu_ctrl_thread)) {
+ 		ret = PTR_ERR(mcu.mcu_ctrl_thread);
++		mcu.mcu_ctrl_thread = NULL;
+ 		NPU_ERR("mcu ctrl thread create failed: %d\n", ret);
+ 		goto err_unregister_mbox;
+ 	}
+@@ -1419,7 +1696,14 @@
+ 	return ret;
+ 
+ err_stop_mcu_ctrl_thread:
++	WRITE_ONCE(mcu.shuting_down, true);
++	wake_up_all(&mcu.mcu_ctrl_wait_done);
++	wake_up(&mcu.mcu_ctrl_wait_act);
++	cancel_work_sync(&mcu.recover_work);
+ 	kthread_stop(mcu.mcu_ctrl_thread);
++	mcu.mcu_ctrl_thread = NULL;
++	del_timer_sync(&mcu.mcu_ctrl_timer);
++	mcu_power_off();
+ 
+ err_unregister_mbox:
+ 	mtk_npu_mcu_unregister_mbox();
+@@ -1432,11 +1716,22 @@
+ 
+ void mtk_npu_mcu_tear_down(struct platform_device *pdev)
+ {
++	WRITE_ONCE(mcu.shuting_down, true);
++	wake_up_all(&mcu.mcu_ctrl_wait_done);
++	wake_up(&mcu.mcu_ctrl_wait_act);
++
++	cancel_work_sync(&mcu.recover_work);
++
+ 	mtk_npu_mcu_shutdown();
+ 
+-	kthread_stop(mcu.mcu_ctrl_thread);
++	if (mcu.mcu_ctrl_thread) {
++		kthread_stop(mcu.mcu_ctrl_thread);
++		mcu.mcu_ctrl_thread = NULL;
++	}
+ 
+-	/* TODO: stop mcu? */
++	del_timer_sync(&mcu.mcu_ctrl_timer);
++
++	mcu_power_off();
+ 
+ 	mtk_npu_mcu_unregister_mbox();
+ 
+@@ -1492,6 +1787,8 @@
+ 		device_link_del(mcu.pd_links[i]);
+ 		dev_pm_domain_detach(mcu.pd_devices[i], true);
+ 	}
++
++	mcu.pd_num = 0;
+ }
+ 
+ static int mtk_npu_mcu_pm_domain_attach(struct platform_device *pdev)
+@@ -1509,7 +1806,7 @@
+ 		return 0;
+ 
+ 	mcu.pd_devices = devm_kmalloc_array(dev, mcu.pd_num,
+-					    sizeof(struct device),
++					    sizeof(*mcu.pd_devices),
+ 					    GFP_KERNEL);
+ 	if (!mcu.pd_devices)
+ 		return -ENOMEM;
+@@ -1553,7 +1850,6 @@
+ int mtk_npu_mcu_init(struct platform_device *pdev)
+ {
+ 	int ret = 0;
+-	u32 i;
+ 
+ 	dma_set_mask(npu.dev, DMA_BIT_MASK(32));
+ 
+@@ -1574,14 +1870,10 @@
+ 	mutex_init(&mcu.mcu_ctrl_lock);
+ 	timer_setup(&mcu.mcu_ctrl_timer, mtk_npu_mcu_state_trans_timeout, 0);
+ 
+-	for (i = 0; i < __MCU_STATE_TYPE_MAX; i++) {
+-		mutex_init(&mcu_states[i].notifier_lock);
+-		INIT_LIST_HEAD(&mcu_states[i].notifiers);
+-	}
+-
+ 	ret = mtk_trm_hw_config_register(TRM_NPU, &mcu_trm_hw_cfg);
+ 	if (ret) {
+ 		NPU_ERR("TRM register failed: %d\n", ret);
++		mtk_npu_mcu_pm_domain_detach();
+ 		return ret;
+ 	}
+ 
+@@ -1590,6 +1882,9 @@
+ 
+ void mtk_npu_mcu_deinit(struct platform_device *pdev)
+ {
++	cancel_work_sync(&mcu.recover_work);
++	del_timer_sync(&mcu.mcu_ctrl_timer);
++
+ 	mtk_trm_hw_config_unregister(TRM_NPU, &mcu_trm_hw_cfg);
+ 
+ 	mtk_npu_mcu_pm_domain_detach();
+@@ -1598,14 +1893,18 @@
+ static enum mbox_msg_cnt mtk_npu_ap_recv_mgmt_mbox_msg(struct mailbox_dev *mdev,
+ 						struct mailbox_msg *msg)
+ {
+-	if (msg->msg1 == mcu.ctrl_done_cmd)
+-		/* mcu side state transition success */
+-		mcu_ctrl_done(mdev->core);
+-	else
+-		/* mcu side state transition failed */
+-		mcu.state_trans_fail = true;
++	unsigned long flag;
++
++	spin_lock_irqsave(&mcu.ctrl_done_lock, flag);
++	if (msg->msg1 == mcu.ctrl_done_cmd) {
++		if (mdev->core <= CORE_MGMT)
++			mcu.ctrl_done |= BIT(mdev->core);
++	} else {
++		WRITE_ONCE(mcu.state_trans_fail, true);
++	}
++	spin_unlock_irqrestore(&mcu.ctrl_done_lock, flag);
+ 
+-	wake_up_interruptible(&mcu.mcu_state_wait_done);
++	wake_up(&mcu.mcu_state_wait_done);
+ 
+ 	return MBOX_NO_RET_MSG;
+ }
+@@ -1613,14 +1912,18 @@
+ static enum mbox_msg_cnt mtk_npu_ap_recv_offload_mbox_msg(struct mailbox_dev *mdev,
+ 							  struct mailbox_msg *msg)
+ {
+-	if (msg->msg1 == mcu.ctrl_done_cmd)
+-		/* mcu side state transition success */
+-		mcu_ctrl_done(mdev->core);
+-	else
+-		/* mcu side state transition failed */
+-		mcu.state_trans_fail = true;
++	unsigned long flag;
++
++	spin_lock_irqsave(&mcu.ctrl_done_lock, flag);
++	if (msg->msg1 == mcu.ctrl_done_cmd) {
++		if (mdev->core <= CORE_MGMT)
++			mcu.ctrl_done |= BIT(mdev->core);
++	} else {
++		WRITE_ONCE(mcu.state_trans_fail, true);
++	}
++	spin_unlock_irqrestore(&mcu.ctrl_done_lock, flag);
+ 
+-	wake_up_interruptible(&mcu.mcu_state_wait_done);
++	wake_up(&mcu.mcu_state_wait_done);
+ 
+ 	return MBOX_NO_RET_MSG;
+ }
+--- a/mbox.c
++++ b/mbox.c
+@@ -36,9 +36,12 @@
+ 
+ struct mailbox_hw {
+ 	struct mailbox_core core[MBOX_ACT_MAX][CORE_MAX];
++	int irq;
+ };
+ 
+-static struct mailbox_hw mbox;
++static struct mailbox_hw mbox = {
++	.irq = -1,
++};
+ 
+ static inline void mbox_write(u32 reg, u32 val)
+ {
+@@ -119,8 +122,11 @@
+ 	struct mailbox_dev *mdev = NULL;
+ 	struct mailbox_msg msg = {0};
+ 	enum mbox_msg_cnt ret = 0;
++	unsigned long flags;
+ 	u32 cmd_id = 0;
+ 
++	spin_lock_irqsave(&mcore->lock, flags);
++
+ 	cmd_id = mbox_read(mbox_reg->msg_reg);
+ 
+ 	list_for_each_entry(mdev, &mcore->mdev_list, list) {
+@@ -147,6 +153,8 @@
+ 
+ 	/* clear cmd */
+ 	mbox_write(mbox_reg->cmd_clr_reg, 0xFFFFFFFF);
++
++	spin_unlock_irqrestore(&mcore->lock, flags);
+ }
+ 
+ static irqreturn_t mtk_npu_mbox_handler(int irq, void *dev_id)
+@@ -392,10 +400,11 @@
+ }
+ EXPORT_SYMBOL(mbox_send_msg);
+ 
+-static inline int mbox_ctrl_sanity_check(enum core_id core, enum mbox_act act)
++static inline int mbox_ctrl_sanity_check(enum core_id core, enum mbox_act act,
++					 u8 cmd_id)
+ {
+ 	/* sanity check */
+-	if (core >= CORE_MAX || act >= MBOX_ACT_MAX)
++	if (core >= CORE_MAX || act >= MBOX_ACT_MAX || cmd_id >= 32)
+ 		return -EINVAL;
+ 
+ 	/* mbox handler should not be register to core itself */
+@@ -417,9 +426,9 @@
+ 		if (cur->cmd_id > mdev->cmd_id)
+ 			break;
+ 
+-	list_add(&mdev->list, &cur->list);
++	list_add_tail(&mdev->list, &cur->list);
+ 
+-	mcore->registered_cmd |= (0x1 << mdev->cmd_id);
++	mcore->registered_cmd |= (1U << mdev->cmd_id);
+ }
+ 
+ static void __unregister_mbox_dev(struct mailbox_core *mcore,
+@@ -431,31 +440,39 @@
+ 	/* ensure the node being deleted is existed in the list */
+ 	list_for_each_entry_safe(cur, next, &mcore->mdev_list, list) {
+ 		if (cur->cmd_id == mdev->cmd_id && cur == mdev) {
+-			list_del(&mdev->list);
++			list_del_init(&mdev->list);
+ 			break;
+ 		}
+ 	}
+ 
+-	mcore->registered_cmd &= (~(0x1 << mdev->cmd_id));
++	mcore->registered_cmd &= ~(1U << mdev->cmd_id);
+ }
+ 
+ int register_mbox_dev(enum mbox_act act, struct mailbox_dev *mdev)
+ {
+ 	struct mailbox_core *mcore;
++	unsigned long flags;
+ 	int ret = 0;
+ 
++	if (!mdev)
++		return -EINVAL;
++
+ 	/* sanity check */
+-	ret = mbox_ctrl_sanity_check(mdev->core, act);
++	ret = mbox_ctrl_sanity_check(mdev->core, act, mdev->cmd_id);
+ 	if (ret)
+ 		return ret;
+ 
+ 	mcore = &mbox.core[act][mdev->core];
+ 
++	spin_lock_irqsave(&mcore->lock, flags);
+ 	/* check cmd is occupied or not */
+-	if (mcore->registered_cmd & (0x1 << mdev->cmd_id))
++	if (mcore->registered_cmd & (1U << mdev->cmd_id)) {
++		spin_unlock_irqrestore(&mcore->lock, flags);
+ 		return -EBUSY;
++	}
+ 
+ 	__register_mbox_dev(mcore, mdev);
++	spin_unlock_irqrestore(&mcore->lock, flags);
+ 
+ 	return 0;
+ }
+@@ -464,20 +481,28 @@
+ int unregister_mbox_dev(enum mbox_act act, struct mailbox_dev *mdev)
+ {
+ 	struct mailbox_core *mcore;
++	unsigned long flags;
+ 	int ret = 0;
+ 
++	if (!mdev)
++		return -EINVAL;
++
+ 	/* sanity check */
+-	ret = mbox_ctrl_sanity_check(mdev->core, act);
++	ret = mbox_ctrl_sanity_check(mdev->core, act, mdev->cmd_id);
+ 	if (ret)
+ 		return ret;
+ 
+ 	mcore = &mbox.core[act][mdev->core];
+ 
++	spin_lock_irqsave(&mcore->lock, flags);
+ 	/* check cmd need to unregister or not */
+-	if (!(mcore->registered_cmd & (0x1 << mdev->cmd_id)))
++	if (!(mcore->registered_cmd & (1U << mdev->cmd_id))) {
++		spin_unlock_irqrestore(&mcore->lock, flags);
+ 		return 0;
++	}
+ 
+ 	__unregister_mbox_dev(mcore, mdev);
++	spin_unlock_irqrestore(&mcore->lock, flags);
+ 
+ 	return 0;
+ }
+@@ -511,6 +536,23 @@
+ 	int ret;
+ 	int irq;
+ 
++	for (i = 0; i < CORE_MAX; i++) {
++		if (mbox.core[MBOX_SEND][i].registered_cmd)
++			NPU_WARN("mbox send core%u had stale registered_cmd=0x%x\n",
++				 i, mbox.core[MBOX_SEND][i].registered_cmd);
++		if (mbox.core[MBOX_RECV][i].registered_cmd)
++			NPU_WARN("mbox recv core%u had stale registered_cmd=0x%x\n",
++				 i, mbox.core[MBOX_RECV][i].registered_cmd);
++		mbox.core[MBOX_SEND][i].registered_cmd = 0;
++		mbox.core[MBOX_RECV][i].registered_cmd = 0;
++		INIT_LIST_HEAD(&mbox.core[MBOX_SEND][i].mdev_list);
++		INIT_LIST_HEAD(&mbox.core[MBOX_RECV][i].mdev_list);
++		spin_lock_init(&mbox.core[MBOX_SEND][i].lock);
++		spin_lock_init(&mbox.core[MBOX_RECV][i].lock);
++	}
++
++	mtk_npu_mbox_clear_all_cmd();
++
+ 	irq = platform_get_irq_byname(pdev, "mbox");
+ 	if (irq < 0) {
+ 		NPU_NOTICE("get mailbox irq handle failed\n");
+@@ -526,14 +568,15 @@
+ 		return ret;
+ 	}
+ 
+-	for (i = 0; i < CORE_MAX; i++) {
+-		INIT_LIST_HEAD(&mbox.core[MBOX_SEND][i].mdev_list);
+-		INIT_LIST_HEAD(&mbox.core[MBOX_RECV][i].mdev_list);
+-		spin_lock_init(&mbox.core[MBOX_SEND][i].lock);
+-		spin_lock_init(&mbox.core[MBOX_RECV][i].lock);
+-	}
++	mbox.irq = irq;
+ 
+-	mtk_npu_mbox_clear_all_cmd();
++	return 0;
++}
+ 
+-	return ret;
++void mtk_npu_mbox_exit(void)
++{
++	if (mbox.irq >= 0) {
++		devm_free_irq(npu.dev, mbox.irq, NULL);
++		mbox.irq = -1;
++	}
+ }
+--- a/init.c
++++ b/init.c
+@@ -182,6 +182,9 @@
+ 	if (!npu.base)
+ 		return -ENOMEM;
+ 
++	npu.base_phys = res->start;
++	npu.base_size = resource_size(res);
++
+ 	ret = mtk_npu_mbox_init(pdev);
+ 	if (ret) {
+ 		NPU_ERR("mailbox init failed: %d\n", ret);
+@@ -191,19 +194,19 @@
+ 	ret = mtk_npu_fw_init(pdev);
+ 	if (ret) {
+ 		NPU_ERR("firmware init failed: %d\n", ret);
+-		return ret;
++		goto err_mbox_exit;
+ 	}
+ 
+ 	ret = mtk_npu_trm_init(pdev);
+ 	if (ret) {
+ 		NPU_ERR("trm init failed: %d\n", ret);
+-		return ret;
++		goto err_mbox_exit;
+ 	}
+ 
+ 	ret = mtk_npu_mcu_init(pdev);
+ 	if (ret) {
+ 		NPU_ERR("mcu init failed: %d\n", ret);
+-		return ret;
++		goto err_trm_deinit;
+ 	}
+ 
+ 	ret = mtk_npu_netsys_init(pdev);
+@@ -258,6 +261,12 @@
+ err_mcu_deinit:
+ 	mtk_npu_mcu_deinit(pdev);
+ 
++err_trm_deinit:
++	mtk_npu_trm_deinit(pdev);
++
++err_mbox_exit:
++	mtk_npu_mbox_exit();
++
+ 	return ret;
+ }
+ 
+@@ -293,12 +302,16 @@
+ 
+ 	mtk_npu_tnl_offload_deinit(pdev);
+ 
++	mtk_npu_net_core_deinit(pdev);
++
+ 	mtk_npu_netsys_deinit(pdev);
+ 
+ 	mtk_npu_mcu_deinit(pdev);
+ 
+ 	mtk_npu_trm_deinit(pdev);
+ 
++	mtk_npu_mbox_exit();
++
+ #if KERNEL_VERSION(6, 11, 0) > LINUX_VERSION_CODE
+ 	return 0;
+ #endif /* KERNEL_VERSION(6, 11, 0) > LINUX_VERSION_CODE */
+@@ -371,13 +384,23 @@
+ 
+ 	mtk_npu_ocd_init();
+ 
+-	return platform_driver_register(&mtk_npu_driver);
++	mtk_npu_procfs_root_init();
++
++	ret = platform_driver_register(&mtk_npu_driver);
++	if (ret) {
++		mtk_npu_procfs_root_deinit();
++		mtk_npu_ocd_exit();
++	}
++
++	return ret;
+ }
+ 
+ static void __exit mtk_npu_exit(void)
+ {
+ 	platform_driver_unregister(&mtk_npu_driver);
+ 
++	mtk_npu_procfs_root_deinit();
++
+ 	mtk_npu_ocd_exit();
+ }
+ 
+--- a/tdma.c
++++ b/tdma.c
+@@ -9,6 +9,7 @@
+ #include <linux/delay.h>
+ #include <linux/device.h>
+ #include <linux/io.h>
++#include <linux/iopoll.h>
+ #include <linux/of.h>
+ #include <linux/of_address.h>
+ #include <linux/platform_device.h>
+@@ -22,6 +23,8 @@
+ 
+ /* TDMA dump length */
+ #define TDMA_BASE_LEN				(0x400)
++#define TDMA_POLL_INTERVAL_US			(1000)
++#define TDMA_POLL_TIMEOUT_US			(300000)
+ 
+ static int tdma_trm_hw_dump(void *dst, u32 start_addr, u32 len);
+ 
+@@ -86,40 +89,76 @@
+ 	return 0;
+ }
+ 
+-static inline void tdma_prefetch_enable(bool en)
++static inline int tdma_prefetch_enable(bool en)
+ {
++	int ret = 0;
++	u32 val;
++
+ 	if (en) {
+ 		tdma_set(TDMA_PREF_TX_CFG, PREF_EN);
+ 		tdma_set(TDMA_PREF_RX_CFG, PREF_EN);
+ 	} else {
+-		/* wait for prefetch idle */
+-		while ((tdma_read(TDMA_PREF_TX_CFG) & PREF_BUSY)
+-		       || (tdma_read(TDMA_PREF_RX_CFG) & PREF_BUSY))
+-			;
++		if (!mtk_npu_mcu_netsys_fe_rst()) {
++			ret = readl_poll_timeout(tdma.base + TDMA_PREF_TX_CFG,
++						 val, !(val & PREF_BUSY),
++						 TDMA_POLL_INTERVAL_US,
++						 TDMA_POLL_TIMEOUT_US);
++			if (ret)
++				NPU_ERR("TDMA prefetch TX idle timeout\n");
++
++			if (readl_poll_timeout(tdma.base + TDMA_PREF_RX_CFG,
++					       val, !(val & PREF_BUSY),
++					       TDMA_POLL_INTERVAL_US,
++					       TDMA_POLL_TIMEOUT_US)) {
++				NPU_ERR("TDMA prefetch RX idle timeout\n");
++				if (!ret)
++					ret = -ETIMEDOUT;
++			}
++		}
+ 
+ 		tdma_write(TDMA_PREF_TX_CFG,
+ 			   tdma_read(TDMA_PREF_TX_CFG) & (~PREF_EN));
+ 		tdma_write(TDMA_PREF_RX_CFG,
+ 			   tdma_read(TDMA_PREF_RX_CFG) & (~PREF_EN));
+ 	}
++
++	return ret;
+ }
+ 
+-static inline void tdma_writeback_enable(bool en)
++static inline int tdma_writeback_enable(bool en)
+ {
++	int ret = 0;
++	u32 val;
++
+ 	if (en) {
+ 		tdma_set(TDMA_WRBK_TX_CFG, WRBK_EN);
+ 		tdma_set(TDMA_WRBK_RX_CFG, WRBK_EN);
+ 	} else {
+-		/* wait for write back idle */
+-		while ((tdma_read(TDMA_WRBK_TX_CFG) & WRBK_BUSY)
+-		       || (tdma_read(TDMA_WRBK_RX_CFG) & WRBK_BUSY))
+-			;
++		if (!mtk_npu_mcu_netsys_fe_rst()) {
++			ret = readl_poll_timeout(tdma.base + TDMA_WRBK_TX_CFG,
++						 val, !(val & WRBK_BUSY),
++						 TDMA_POLL_INTERVAL_US,
++						 TDMA_POLL_TIMEOUT_US);
++			if (ret)
++				NPU_ERR("TDMA writeback TX idle timeout\n");
++
++			if (readl_poll_timeout(tdma.base + TDMA_WRBK_RX_CFG,
++					       val, !(val & WRBK_BUSY),
++					       TDMA_POLL_INTERVAL_US,
++					       TDMA_POLL_TIMEOUT_US)) {
++				NPU_ERR("TDMA writeback RX idle timeout\n");
++				if (!ret)
++					ret = -ETIMEDOUT;
++			}
++		}
+ 
+ 		tdma_write(TDMA_WRBK_TX_CFG,
+ 			   tdma_read(TDMA_WRBK_TX_CFG) & (~WRBK_EN));
+ 		tdma_write(TDMA_WRBK_RX_CFG,
+ 			   tdma_read(TDMA_WRBK_RX_CFG) & (~WRBK_EN));
+ 	}
++
++	return ret;
+ }
+ 
+ static inline void tdma_assert_prefetch_reset(bool en)
+@@ -322,22 +361,44 @@
+ 
+ static int mtk_npu_tdma_dev_disable(void)
+ {
+-	tdma_prefetch_enable(false);
++	int ret, first_err = 0;
++	u32 val;
+ 
+-	/* There is no need to wait for Tx/Rx idle before we stop Tx/Rx */
+-	if (!mtk_npu_mcu_netsys_fe_rst())
+-		while (tdma_read(TDMA_GLO_CFG0) & RX_DMA_BUSY)
+-			;
++	ret = tdma_prefetch_enable(false);
++	if (ret && !first_err)
++		first_err = ret;
++
++	if (!mtk_npu_mcu_netsys_fe_rst()) {
++		ret = readl_poll_timeout(tdma.base + TDMA_GLO_CFG0,
++					 val, !(val & RX_DMA_BUSY),
++					 TDMA_POLL_INTERVAL_US,
++					 TDMA_POLL_TIMEOUT_US);
++		if (ret) {
++			NPU_ERR("TDMA RX DMA idle timeout\n");
++			if (!first_err)
++				first_err = ret;
++		}
++	}
+ 	tdma_write(TDMA_GLO_CFG0, tdma_read(TDMA_GLO_CFG0) & (~RX_DMA_EN));
+ 
+-	if (!mtk_npu_mcu_netsys_fe_rst())
+-		while (tdma_read(TDMA_GLO_CFG0) & TX_DMA_BUSY)
+-			;
++	if (!mtk_npu_mcu_netsys_fe_rst()) {
++		ret = readl_poll_timeout(tdma.base + TDMA_GLO_CFG0,
++					 val, !(val & TX_DMA_BUSY),
++					 TDMA_POLL_INTERVAL_US,
++					 TDMA_POLL_TIMEOUT_US);
++		if (ret) {
++			NPU_ERR("TDMA TX DMA idle timeout\n");
++			if (!first_err)
++				first_err = ret;
++		}
++	}
+ 	tdma_write(TDMA_GLO_CFG0, tdma_read(TDMA_GLO_CFG0) & (~TX_DMA_EN));
+ 
+-	tdma_writeback_enable(false);
++	ret = tdma_writeback_enable(false);
++	if (ret && !first_err)
++		first_err = ret;
+ 
+-	return 0;
++	return first_err;
+ }
+ 
+ static int mtk_npu_tdma_dts_init(void)
+@@ -352,17 +413,22 @@
+ 		return -ENODEV;
+ 	}
+ 
+-	if (of_address_to_resource(fe_mem, 0, &res))
+-		return -ENXIO;
++	if (of_address_to_resource(fe_mem, 0, &res)) {
++		ret = -ENXIO;
++		goto err_put;
++	}
+ 
+ 	/* map FE address */
+ 	tdma.base = devm_ioremap(npu.dev, res.start, resource_size(&res));
+-	if (!tdma.base)
+-		return -ENOMEM;
++	if (!tdma.base) {
++		ret = -ENOMEM;
++		goto err_put;
++	}
+ 
+ 	/* shift FE address to TDMA base */
+ 	tdma.base += TDMA_BASE;
+ 
++err_put:
+ 	of_node_put(fe_mem);
+ 
+ 	return ret;
+--- a/net-core.c
++++ b/net-core.c
+@@ -173,7 +173,11 @@
+ 	if (ret)
+ 		return ret;
+ 
+-	return __mtk_npu_net_send_cmd_all_no_wait(&cmd);
++	ret = __mtk_npu_net_send_cmd_all_no_wait(&cmd);
++	if (ret && net_core.ndev->disable)
++		net_core.ndev->disable();
++
++	return ret;
+ }
+ 
+ int mtk_npu_net_dev_disable(void)
+@@ -230,7 +234,7 @@
+ 	net_core.ndev->save_last_state();
+ }
+ 
+-void mtk_npu_net_dev_dsa_mode_enable(void)
++int mtk_npu_net_dev_dsa_mode_enable(void)
+ {
+ 	struct net_cmd cmd = {
+ 		.type = NPU_NET_CMD_TYPE_CORE,
+@@ -238,7 +242,7 @@
+ 		.arg[0] = 1,
+ 	};
+ 
+-	__mtk_npu_net_send_cmd_all_no_wait(&cmd);
++	return __mtk_npu_net_send_cmd_all_no_wait(&cmd);
+ }
+ 
+ int mtk_npu_net_dev_register(struct npu_net_dev *ndev)
+--- a/wdt.c
++++ b/wdt.c
+@@ -23,11 +23,13 @@
+ 
+ struct watchdog_hw {
+ 	void __iomem *base;
++	int irq;
+ 	struct mailbox_dev mgmt_mdev;
+ 	struct mailbox_dev offload_mdev[CORE_OFFLOAD_NUM];
+ };
+ 
+ static struct watchdog_hw wdt = {
++	.irq = -1,
+ 	.mgmt_mdev = MBOX_SEND_MGMT_DEV(WDT),
+ 	.offload_mdev = {
+ 		[CORE_OFFLOAD_0] = MBOX_SEND_OFFLOAD_DEV(0, WDT),
+@@ -181,16 +183,25 @@
+ 		NPU_ERR("request wdt irq failed\n");
+ 		return ret;
+ 	}
++	wdt.irq = irq;
+ 
+ 	ret = mtk_npu_wdt_register_mbox();
+-	if (ret)
++	if (ret) {
++		devm_free_irq(npu.dev, wdt.irq, NULL);
++		wdt.irq = -1;
+ 		return ret;
++	}
+ 
+ 	return ret;
+ }
+ 
+ int mtk_npu_wdt_deinit(struct platform_device *pdev)
+ {
++	if (wdt.irq >= 0) {
++		devm_free_irq(npu.dev, wdt.irq, NULL);
++		wdt.irq = -1;
++	}
++
+ 	mtk_npu_wdt_unregister_mbox();
+ 
+ 	return 0;
+--- a/tnl_offload.c
++++ b/tnl_offload.c
+@@ -5,6 +5,8 @@
+  * Author: Ren-Ting Wang <ren-ting.wang@mediatek.com>
+  */
+ 
++#include <linux/atomic.h>
++#include <linux/bitmap.h>
+ #include <linux/completion.h>
+ #include <linux/device.h>
+ #include <linux/err.h>
+@@ -14,8 +16,12 @@
+ #include <linux/kthread.h>
+ #include <linux/list.h>
+ #include <linux/lockdep.h>
++#include <linux/module.h>
++#include <linux/rcupdate.h>
+ #include <linux/string.h>
+ 
++#include <mtk_eth_reset.h>
++
+ #include <pce/cdrt.h>
+ #include <pce/cls.h>
+ #include <pce/dipfilter.h>
+@@ -54,16 +60,23 @@
+ 	struct list_head *tnl_sync_submit;
+ 	struct npu_tnl_info *tnl_infos;
+ 
+-	struct npu_tnl_offload_ops *ops;
++	struct npu_tnl_offload_ops __rcu *ops;
+ 
+ 	bool statistic_en;
+ };
+ 
+-static struct npu_tnl npu_tnl;
+-
+ static LIST_HEAD(tnl_sync_q1);
+ static LIST_HEAD(tnl_sync_q2);
+ 
++static struct npu_tnl npu_tnl = {
++	.tnl_sync_lock = __SPIN_LOCK_UNLOCKED(npu_tnl.tnl_sync_lock),
++	.tbl_lock = __SPIN_LOCK_UNLOCKED(npu_tnl.tbl_lock),
++	.tnl_sync_submit = &tnl_sync_q1,
++	.tnl_sync_pending = &tnl_sync_q2,
++};
++
++static atomic_t npu_tnl_gen_seq = ATOMIC_INIT(0);
++
+ static inline u32 tnl_params_hash(struct npu_tnl_params *tnl_params)
+ {
+ 	if (!tnl_params)
+@@ -215,6 +228,18 @@
+ 	return tnl_info->status & TNL_STA_UNINIT;
+ }
+ 
++static inline void tnl_info_clear_updating(struct npu_tnl_info *tnl_info)
++{
++	unsigned long flag = 0;
++
++	if (unlikely(!tnl_info))
++		return;
++
++	spin_lock_irqsave(&tnl_info->lock, flag);
++	tnl_info->status &= ~TNL_STA_UPDATING;
++	spin_unlock_irqrestore(&tnl_info->lock, flag);
++}
++
+ static inline void tnl_info_submit_no_tnl_lock(struct npu_tnl_info *tnl_info)
+ {
+ 	unsigned long flag = 0;
+@@ -227,7 +252,7 @@
+ 
+ 	spin_unlock_irqrestore(&npu_tnl.tnl_sync_lock, flag);
+ 
+-	if (mtk_npu_mcu_alive())
++	if (mtk_npu_mcu_freerun_ready())
+ 		wake_up_interruptible(&npu_tnl.tnl_sync_wait);
+ }
+ 
+@@ -360,7 +385,8 @@
+ 
+ static int mtk_npu_tnl_info_cls_tear_down(struct npu_tnl_info *tnl_info)
+ {
+-	tnl_info->ops->cls_destroy(tnl_info);
++	if (tnl_info->ops && tnl_info->ops->cls_destroy)
++		tnl_info->ops->cls_destroy(tnl_info);
+ 
+ 	mtk_npu_tnl_info_cls_entry_free(tnl_info, &tnl_info->tnl_params);
+ 
+@@ -482,19 +508,25 @@
+ 
+ struct npu_tnl_info *mtk_npu_tnl_info_get_by_idx(u32 tnl_idx)
+ {
++	struct npu_tnl_info *infos = smp_load_acquire(&npu_tnl.tnl_infos);
++
++	if (!infos)
++		return ERR_PTR(-ENODEV);
++
+ 	if (tnl_idx >= CONFIG_NPU_TNL_NUM)
+ 		return ERR_PTR(-EINVAL);
+ 
+ 	if (!test_bit(tnl_idx, npu_tnl.tnl_used))
+ 		return ERR_PTR(-EACCES);
+ 
+-	return &npu_tnl.tnl_infos[tnl_idx];
++	return &infos[tnl_idx];
+ }
+ EXPORT_SYMBOL(mtk_npu_tnl_info_get_by_idx);
+ 
+ static bool mtk_npu_tnl_info_match(struct npu_tnl_type *tnl_type,
+ 				   struct npu_tnl_info *tnl_info,
+-				   struct npu_params *target)
++				   struct npu_params *target,
++				   bool *is_busy)
+ {
+ 	struct npu_params *p = &tnl_info->cache.params;
+ 	unsigned long flag = 0;
+@@ -505,6 +537,11 @@
+ 	match = (p->tunnel.type == target->tunnel.type
+ 		 && mtk_npu_params_match(p, target)
+ 		 && tnl_type->tnl_param_match(p, target));
++	if (match && is_busy)
++		*is_busy = !!(tnl_info->status &
++			      (TNL_STA_DELETING |
++			       TNL_STA_DELETING_SKIP_PCE |
++			       TNL_STA_RETIRING));
+ 
+ 	spin_unlock_irqrestore(&tnl_info->lock, flag);
+ 
+@@ -518,6 +555,9 @@
+ 
+ 	lockdep_assert_held(&npu_tnl.tbl_lock);
+ 
++	if (!READ_ONCE(npu_tnl.tnl_infos))
++		return ERR_PTR(-ENODEV);
++
+ 	if (unlikely(!tnl_params->npu_entry_proto
+ 		     || tnl_params->npu_entry_proto >= __NPU_TUNNEL_TYPE_MAX))
+ 		return ERR_PTR(-EINVAL);
+@@ -525,9 +565,13 @@
+ 	hash_for_each_possible(npu_tnl.ht,
+ 			       tnl_info,
+ 			       hlist,
+-			       tnl_params_hash(tnl_params))
+-		if (mtk_npu_tnl_info_match(tnl_type, tnl_info, &tnl_params->params))
+-			return tnl_info;
++			       tnl_params_hash(tnl_params)) {
++		bool is_busy = false;
++
++		if (mtk_npu_tnl_info_match(tnl_type, tnl_info,
++					   &tnl_params->params, &is_busy))
++			return is_busy ? ERR_PTR(-EBUSY) : tnl_info;
++	}
+ 
+ 	return ERR_PTR(-ENODEV);
+ }
+@@ -552,12 +596,16 @@
+ static struct npu_tnl_info *
+ mtk_npu_tnl_info_alloc_no_lock(struct npu_tnl_type *tnl_type)
+ {
++	struct npu_tnl_info *infos = READ_ONCE(npu_tnl.tnl_infos);
+ 	struct npu_tnl_info *tnl_info;
+ 	unsigned long flag = 0;
+-	u32 tnl_idx;
++	u32 tnl_idx, gen;
+ 
+ 	lockdep_assert_held(&npu_tnl.tbl_lock);
+ 
++	if (!infos)
++		return ERR_PTR(-ENODEV);
++
+ 	tnl_idx = find_first_zero_bit(npu_tnl.tnl_used, CONFIG_NPU_TNL_NUM);
+ 	if (tnl_idx == CONFIG_NPU_TNL_NUM) {
+ 		NPU_NOTICE("offload tunnel table full!\n");
+@@ -565,11 +613,10 @@
+ 	}
+ 
+ 	/* occupy used tunnel */
+-	tnl_info = &npu_tnl.tnl_infos[tnl_idx];
++	tnl_info = &infos[tnl_idx];
+ 	memset(&tnl_info->tnl_params, 0, sizeof(struct npu_tnl_params));
+ 	memset(&tnl_info->cache, 0, sizeof(struct npu_tnl_params));
+ 
+-	/* TODO: maybe spin_lock_bh() is enough? */
+ 	spin_lock_irqsave(&tnl_info->lock, flag);
+ 
+ 	if (tnl_info_sta_is_init(tnl_info)) {
+@@ -581,6 +628,15 @@
+ 	}
+ 	tnl_info_sta_init_no_tnl_lock(tnl_info);
+ 
++	gen = (u32)atomic_inc_return(&npu_tnl_gen_seq);
++	if (!gen)
++		gen = (u32)atomic_inc_return(&npu_tnl_gen_seq);
++	tnl_info->slot_gen = gen;
++	tnl_info->dev = NULL;
++	tnl_info->ops = NULL;
++	tnl_info->flag = 0;
++	tnl_info->tcls = NULL;
++
+ 	tnl_info->tnl_type = tnl_type;
+ 
+ 	INIT_HLIST_NODE(&tnl_info->hlist);
+@@ -617,6 +673,11 @@
+ 
+ 	hash_del(&tnl_info->hlist);
+ 
++	tnl_info->dev = NULL;
++	tnl_info->ops = NULL;
++	tnl_info->flag = 0;
++	tnl_info->tcls = NULL;
++
+ 	tnl_info_sta_uninit_no_tnl_lock(tnl_info);
+ 
+ 	clear_bit(tnl_info->tnl_idx, npu_tnl.tnl_used);
+@@ -645,17 +706,30 @@
+ 
+ 	spin_lock_irqsave(&npu_tnl.tbl_lock, flag);
+ 
++	if (!READ_ONCE(npu_tnl.tnl_infos)) {
++		spin_unlock_irqrestore(&npu_tnl.tbl_lock, flag);
++		return;
++	}
++
+ 	hash_for_each(npu_tnl.ht, bkt, tnl_info, hlist) {
+ 		/* clear all tunnel's synced parameters, but preserve cache */
+ 		memset(&tnl_info->tnl_params, 0, sizeof(struct npu_tnl_params));
+ 		/*
+-		 * make tnl_info status to TNL_INIT state
+-		 * so that it can be added to NPU again
++		 * preserve active delete/retire/update state while marking
++		 * TNL_STA_INIT so SER recovery knows FW state was dropped.
+ 		 */
+ 		spin_lock(&tnl_info->lock);
+ 
+-		tnl_info_sta_init_no_tnl_lock(tnl_info);
++		tnl_info->status = (tnl_info->status &
++				    (TNL_STA_DELETING |
++				     TNL_STA_DELETING_SKIP_PCE |
++				     TNL_STA_RETIRING |
++				     TNL_STA_UPDATING)) |
++				   TNL_STA_INIT;
++
++		spin_lock(&npu_tnl.tnl_sync_lock);
+ 		list_del_init(&tnl_info->sync_node);
++		spin_unlock(&npu_tnl.tnl_sync_lock);
+ 
+ 		spin_unlock(&tnl_info->lock);
+ 	}
+@@ -672,8 +746,17 @@
+ 
+ 	spin_lock_irqsave(&npu_tnl.tbl_lock, flag);
+ 
+-	hash_for_each(npu_tnl.ht, bkt, tnl_info, hlist)
+-		mtk_npu_tnl_info_submit(tnl_info);
++	if (!READ_ONCE(npu_tnl.tnl_infos)) {
++		spin_unlock_irqrestore(&npu_tnl.tbl_lock, flag);
++		return;
++	}
++
++	hash_for_each(npu_tnl.ht, bkt, tnl_info, hlist) {
++		spin_lock(&tnl_info->lock);
++		if (!(tnl_info->status & TNL_STA_RETIRING))
++			mtk_npu_tnl_info_submit_no_tnl_lock(tnl_info);
++		spin_unlock(&tnl_info->lock);
++	}
+ 
+ 	spin_unlock_irqrestore(&npu_tnl.tbl_lock, flag);
+ }
+@@ -792,34 +875,47 @@
+ 	return ret;
+ }
+ 
+-static int mtk_npu_tnl_sync_param_delete(bool skip_pce,
+-					  struct npu_tnl_info *tnl_info)
++static int mtk_npu_tnl_sync_param_delete(bool skip_pce, bool skip_fw,
++					 struct npu_tnl_info *tnl_info)
+ {
+-	struct npu_tnl_params tnl_params;
+-	int ret;
++	unsigned long flag;
++	int ret = 0;
+ 
+ 	if (!skip_pce) {
+ 		ret = mtk_npu_tnl_info_dipfilter_tear_down(tnl_info);
++		if (skip_fw && (ret == -ENOENT || ret == -ENODEV))
++			ret = 0;
+ 		if (ret) {
+ 			NPU_ERR("tnl sync dipfitler tear down failed: %d\n",
+ 				 ret);
++			tnl_info_clear_updating(tnl_info);
+ 			return ret;
+ 		}
+ 	}
+ 
+-	memcpy(&tnl_params, &tnl_info->tnl_params, sizeof(struct npu_tnl_params));
+-	ret = __mtk_npu_tnl_sync_param_delete(tnl_info);
+-	if (ret) {
+-		NPU_ERR("tnl sync deletion failed: %d\n", ret);
+-		return ret;
++	if (skip_fw) {
++		spin_lock_irqsave(&tnl_info->lock, flag);
++		memset(&tnl_info->cache, 0, sizeof(struct npu_tnl_params));
++		memset(&tnl_info->tnl_params, 0, sizeof(struct npu_tnl_params));
++		spin_unlock_irqrestore(&tnl_info->lock, flag);
++	} else {
++		ret = __mtk_npu_tnl_sync_param_delete(tnl_info);
++		if (ret) {
++			NPU_ERR("tnl sync deletion failed: %d\n", ret);
++			tnl_info_clear_updating(tnl_info);
++			return ret;
++		}
+ 	}
+ 
+ 	if (!skip_pce) {
+-		ret = mtk_npu_tnl_info_cls_tear_down(tnl_info);
+-		if (ret) {
+-			NPU_ERR("tnl sync cls tear down faild: %d\n",
+-				 ret);
+-			return ret;
++		if (tnl_info->tcls) {
++			ret = mtk_npu_tnl_info_cls_tear_down(tnl_info);
++			if (ret) {
++				NPU_ERR("tnl sync cls tear down faild: %d\n",
++					 ret);
++				tnl_info_clear_updating(tnl_info);
++				return ret;
++			}
+ 		}
+ 	} else {
+ 		mtk_npu_tnl_info_tcls_invalidate(tnl_info);
+@@ -877,6 +973,7 @@
+ 		ret = mtk_npu_tnl_info_cls_setup(tnl_info);
+ 		if (ret) {
+ 			NPU_ERR("tnl cls setup failed: %d\n", ret);
++			tnl_info_clear_updating(tnl_info);
+ 			return ret;
+ 		}
+ 	}
+@@ -901,7 +998,9 @@
+ 	return ret;
+ 
+ cls_tear_down:
+-	mtk_npu_tnl_info_cls_tear_down(tnl_info);
++	if (setup_pce)
++		mtk_npu_tnl_info_cls_tear_down(tnl_info);
++	tnl_info_clear_updating(tnl_info);
+ 
+ 	return ret;
+ }
+@@ -927,39 +1026,48 @@
+ 	spin_unlock_irqrestore(&npu_tnl.tnl_sync_lock, flag);
+ }
+ 
+-static void mtk_npu_tnl_sync_queue_proc(void)
++static bool mtk_npu_tnl_sync_queue_proc(void)
+ {
+ 	struct npu_tnl_info *tnl_info;
+-	struct npu_tnl_info *tmp;
+-	unsigned long flag = 0;
++	unsigned long flag = 0, sflag = 0;
+ 	bool is_decap = false;
++	bool need_yield = false;
+ 	u32 tnl_status = 0;
+ 	int ret;
+ 
+-	list_for_each_entry_safe(tnl_info,
+-				 tmp,
+-				 npu_tnl.tnl_sync_pending,
+-				 sync_node) {
++	while (!kthread_should_stop()) {
++		spin_lock_irqsave(&npu_tnl.tnl_sync_lock, sflag);
++		tnl_info = list_first_entry_or_null(npu_tnl.tnl_sync_pending,
++						    struct npu_tnl_info,
++						    sync_node);
++		if (!tnl_info) {
++			spin_unlock_irqrestore(&npu_tnl.tnl_sync_lock, sflag);
++			break;
++		}
++		list_del_init(&tnl_info->sync_node);
++		spin_unlock_irqrestore(&npu_tnl.tnl_sync_lock, sflag);
++
+ 		spin_lock_irqsave(&tnl_info->lock, flag);
+ 
++		spin_lock(&npu_tnl.tnl_sync_lock);
++		list_del_init(&tnl_info->sync_node);
++		spin_unlock(&npu_tnl.tnl_sync_lock);
++
++		/* Phase 2 flush is in progress; clear queued bit without spinning. */
++		if (tnl_info->status & TNL_STA_RETIRING) {
++			tnl_info->status &= ~TNL_STA_QUEUED;
++			goto next;
++		}
++
+ 		/* tnl update is on the fly, queue tnl to next round */
+ 		if (tnl_info_sta_is_updating(tnl_info)) {
+-			list_del_init(&tnl_info->sync_node);
+-
+ 			tnl_info_submit_no_tnl_lock(tnl_info);
+-
++			need_yield = true;
+ 			goto next;
+ 		}
+ 
+-		/*
+-		 * if tnl_info is not queued, something wrong
+-		 * just remove that tnl_info from the queue
+-		 * maybe trigger BUG_ON()?
+-		 */
+-		if (!tnl_info_sta_is_queued(tnl_info)) {
+-			list_del_init(&tnl_info->sync_node);
++		if (!tnl_info_sta_is_queued(tnl_info))
+ 			goto next;
+-		}
+ 
+ 		is_decap = (!(tnl_info->tnl_params.flag & TNL_DECAP_ENABLE)
+ 			    && tnl_info_decap_is_enable(tnl_info));
+@@ -968,27 +1076,28 @@
+ 		memcpy(&tnl_info->tnl_params, &tnl_info->cache,
+ 		       sizeof(struct npu_tnl_params));
+ 
+-		list_del_init(&tnl_info->sync_node);
+-
+ 		/*
+ 		 * mark tnl info to updating and release tnl info's spin lock
+ 		 * since it is going to use dma to transfer data
+-		 * and might going to sleep
++		 * and might sleep
+ 		 */
+ 		tnl_info_sta_updating_no_tnl_lock(tnl_info);
+ 
+ 		spin_unlock_irqrestore(&tnl_info->lock, flag);
+ 
+-		if (tnl_status & TNL_STA_INIT)
++		if (tnl_status & (TNL_STA_DELETING | TNL_STA_DELETING_SKIP_PCE)) {
++			bool skip_pce = !!(tnl_status & TNL_STA_DELETING_SKIP_PCE);
++			bool skip_fw = !!(tnl_status & TNL_STA_INIT);
++
++			ret = mtk_npu_tnl_sync_param_delete(skip_pce, skip_fw,
++							    tnl_info);
++		} else if (tnl_status & TNL_STA_INIT) {
+ 			ret = mtk_npu_tnl_sync_param_new(tnl_info, is_decap);
+-		else if (tnl_status & TNL_STA_DELETING)
+-			ret = mtk_npu_tnl_sync_param_delete(false, tnl_info);
+-		else if (tnl_status & TNL_STA_DELETING_SKIP_PCE)
+-			ret = mtk_npu_tnl_sync_param_delete(true, tnl_info);
+-		else
++		} else {
+ 			ret = mtk_npu_tnl_sync_param_update(tnl_info,
+-							     is_decap,
+-							     false);
++							    is_decap,
++							    false);
++		}
+ 
+ 		if (ret)
+ 			NPU_ERR("sync tunnel parameter failed: %d\n", ret);
+@@ -998,80 +1107,164 @@
+ next:
+ 		spin_unlock_irqrestore(&tnl_info->lock, flag);
+ 	}
++
++	return need_yield;
+ }
+ 
+ static int tnl_sync_task(void *data)
+ {
+ 	while (1) {
+ 		wait_event_interruptible(npu_tnl.tnl_sync_wait,
+-				(npu_tnl.has_tnl_to_sync && mtk_npu_mcu_alive())
+-				|| kthread_should_stop());
++				(READ_ONCE(npu_tnl.has_tnl_to_sync) &&
++				 mtk_npu_mcu_freerun_ready()) ||
++				kthread_should_stop());
+ 
+ 		if (kthread_should_stop())
+ 			break;
+ 
+ 		mtk_npu_tnl_sync_get_pending_queue();
+ 
+-		mtk_npu_tnl_sync_queue_proc();
++		if (mtk_npu_tnl_sync_queue_proc() && !kthread_should_stop())
++			schedule_timeout_interruptible(msecs_to_jiffies(10));
+ 	}
+ 
+ 	return 0;
+ }
+ 
++static int tnl_freerun_post_enter(struct mcu_state_notifier *notifier)
++{
++	wake_up_interruptible(&npu_tnl.tnl_sync_wait);
++	return 0;
++}
++
++static struct mcu_state_notifier tnl_freerun_notifier = {
++	.post_enter = tnl_freerun_post_enter,
++};
++
+ void mtk_npu_tnl_info_match_netdev_and_down(struct net_device *ndev,
+ 		void (*ndev_down_handler)(struct npu_tnl_info *tnl_info))
+ {
+-	struct npu_tnl_info *tnl_info;
++	DECLARE_BITMAP(flush_mask, CONFIG_NPU_TNL_NUM);
++	u32 saved_gen[CONFIG_NPU_TNL_NUM];
++	struct npu_tnl_info *infos, *tnl_info;
+ 	unsigned long flag;
+-	u32 bkt;
++	u32 bkt, idx;
+ 
+ 	if (unlikely(!ndev_down_handler))
+ 		return;
+ 
++	bitmap_zero(flush_mask, CONFIG_NPU_TNL_NUM);
++
+ 	spin_lock_irqsave(&npu_tnl.tbl_lock, flag);
++	infos = READ_ONCE(npu_tnl.tnl_infos);
++	if (!infos) {
++		spin_unlock_irqrestore(&npu_tnl.tbl_lock, flag);
++		return;
++	}
+ 
+ 	hash_for_each(npu_tnl.ht, bkt, tnl_info, hlist) {
+ 		spin_lock(&tnl_info->lock);
++		if (tnl_info->dev == ndev &&
++		    !(tnl_info->status &
++		      (TNL_STA_DELETING |
++		       TNL_STA_DELETING_SKIP_PCE |
++		       TNL_STA_RETIRING)) &&
++		    tnl_info->tnl_idx < CONFIG_NPU_TNL_NUM) {
++			tnl_info->status |= TNL_STA_RETIRING;
++			__set_bit(tnl_info->tnl_idx, flush_mask);
++			saved_gen[tnl_info->tnl_idx] = tnl_info->slot_gen;
++		}
++		spin_unlock(&tnl_info->lock);
++	}
++	spin_unlock_irqrestore(&npu_tnl.tbl_lock, flag);
+ 
+-		if (tnl_info->dev == ndev) {
+-			ndev_down_handler(tnl_info);
++	for_each_set_bit(idx, flush_mask, CONFIG_NPU_TNL_NUM) {
++		struct npu_tnl_info stub = { .tnl_idx = idx };
+ 
+-			spin_unlock(&tnl_info->lock);
++		ndev_down_handler(&stub);
++	}
+ 
+-			break;
++	spin_lock_irqsave(&npu_tnl.tbl_lock, flag);
++	infos = READ_ONCE(npu_tnl.tnl_infos);
++	if (infos) {
++		for_each_set_bit(idx, flush_mask, CONFIG_NPU_TNL_NUM) {
++			struct npu_tnl_info *ti = &infos[idx];
++
++			spin_lock(&ti->lock);
++			if (ti->slot_gen == saved_gen[idx] &&
++			    (ti->status & TNL_STA_RETIRING)) {
++				ti->status &= ~TNL_STA_RETIRING;
++				mtk_npu_tnl_info_delete_no_lock(ti);
++			}
++			spin_unlock(&ti->lock);
+ 		}
+-
+-		spin_unlock(&tnl_info->lock);
+ 	}
+-
+ 	spin_unlock_irqrestore(&npu_tnl.tbl_lock, flag);
+ }
+ EXPORT_SYMBOL(mtk_npu_tnl_info_match_netdev_and_down);
+ 
+ void mtk_npu_tnl_info_flush_af_and_down(enum npu_network_type af, u8 proto)
+ {
+-	struct npu_tnl_info *tnl_info;
++	DECLARE_BITMAP(flush_mask, CONFIG_NPU_TNL_NUM);
++	u32 saved_gen[CONFIG_NPU_TNL_NUM];
++	struct npu_tnl_info *infos, *tnl_info;
++	int (*flush_fn)(int tnl_idx);
+ 	unsigned long flag;
+-	u32 bkt;
++	u32 bkt, idx;
++
++	bitmap_zero(flush_mask, CONFIG_NPU_TNL_NUM);
+ 
+ 	spin_lock_irqsave(&npu_tnl.tbl_lock, flag);
++	infos = READ_ONCE(npu_tnl.tnl_infos);
++	if (!infos) {
++		spin_unlock_irqrestore(&npu_tnl.tbl_lock, flag);
++		return;
++	}
+ 
+ 	hash_for_each(npu_tnl.ht, bkt, tnl_info, hlist) {
+ 		spin_lock(&tnl_info->lock);
+-
+ 		if (tnl_info->cache.params.network.type == af &&
+ 		    (!proto ||
+ 		     (af == NPU_NETWORK_IPV6 &&
+-		      tnl_info->cache.params.network.ipv6.proto == proto))) {
+-			if (npu_tnl.ops && npu_tnl.ops->tnl_flush_one_ppe_tnl_no_lock)
+-				npu_tnl.ops->tnl_flush_one_ppe_tnl_no_lock(tnl_info);
+-			if (!(tnl_info->status & TNL_STA_DELETING))
+-				mtk_npu_tnl_info_delete_no_lock(tnl_info);
++		      tnl_info->cache.params.network.ipv6.proto == proto)) &&
++		    !(tnl_info->status &
++		      (TNL_STA_DELETING |
++		       TNL_STA_DELETING_SKIP_PCE |
++		       TNL_STA_RETIRING)) &&
++		    tnl_info->tnl_idx < CONFIG_NPU_TNL_NUM) {
++			tnl_info->status |= TNL_STA_RETIRING;
++			__set_bit(tnl_info->tnl_idx, flush_mask);
++			saved_gen[tnl_info->tnl_idx] = tnl_info->slot_gen;
+ 		}
+-
+ 		spin_unlock(&tnl_info->lock);
+ 	}
++	spin_unlock_irqrestore(&npu_tnl.tbl_lock, flag);
++
++	if (bitmap_empty(flush_mask, CONFIG_NPU_TNL_NUM))
++		return;
++
++	flush_fn = symbol_get(hnat_flush_npu_tnl_entries);
++	if (flush_fn) {
++		for_each_set_bit(idx, flush_mask, CONFIG_NPU_TNL_NUM)
++			flush_fn((int)idx);
++		symbol_put(hnat_flush_npu_tnl_entries);
++	}
+ 
++	spin_lock_irqsave(&npu_tnl.tbl_lock, flag);
++	infos = READ_ONCE(npu_tnl.tnl_infos);
++	if (infos) {
++		for_each_set_bit(idx, flush_mask, CONFIG_NPU_TNL_NUM) {
++			struct npu_tnl_info *ti = &infos[idx];
++
++			spin_lock(&ti->lock);
++			if (ti->slot_gen == saved_gen[idx] &&
++			    (ti->status & TNL_STA_RETIRING)) {
++				ti->status &= ~TNL_STA_RETIRING;
++				mtk_npu_tnl_info_delete_no_lock(ti);
++			}
++			spin_unlock(&ti->lock);
++		}
++	}
+ 	spin_unlock_irqrestore(&npu_tnl.tbl_lock, flag);
+ }
+ EXPORT_SYMBOL(mtk_npu_tnl_info_flush_af_and_down);
+@@ -1083,6 +1276,10 @@
+ 	u32 bkt;
+ 
+ 	spin_lock_irqsave(&npu_tnl.tbl_lock, flag);
++	if (!READ_ONCE(npu_tnl.tnl_infos)) {
++		spin_unlock_irqrestore(&npu_tnl.tbl_lock, flag);
++		return 0;
++	}
+ 
+ 	hash_for_each(npu_tnl.ht, bkt, tnl_info, hlist) {
+ 		spin_lock(&tnl_info->lock);
+@@ -1121,21 +1318,18 @@
+ 
+ int mtk_npu_tnl_offload_init(struct platform_device *pdev)
+ {
+-	struct npu_tnl_info *tnl_info;
++	struct npu_tnl_info *infos, *tnl_info;
++	unsigned long flag;
+ 	int i = 0;
+ 
+-	hash_init(npu_tnl.ht);
+-
+-	mtk_pce_register_cls_notifier(&mtk_npu_cls_nb);
+-
+-	npu_tnl.tnl_infos = devm_kzalloc(&pdev->dev,
+-				sizeof(struct npu_tnl_info) * CONFIG_NPU_TNL_NUM,
+-				GFP_KERNEL);
+-	if (!npu_tnl.tnl_infos)
++	infos = devm_kzalloc(&pdev->dev,
++			     sizeof(struct npu_tnl_info) * CONFIG_NPU_TNL_NUM,
++			     GFP_KERNEL);
++	if (!infos)
+ 		return -ENOMEM;
+ 
+ 	for (i = 0; i < CONFIG_NPU_TNL_NUM; i++) {
+-		tnl_info = &npu_tnl.tnl_infos[i];
++		tnl_info = &infos[i];
+ 		tnl_info->tnl_idx = i;
+ 		tnl_info->status = TNL_STA_UNINIT;
+ 		INIT_HLIST_NODE(&tnl_info->hlist);
+@@ -1143,19 +1337,38 @@
+ 		spin_lock_init(&tnl_info->lock);
+ 	}
+ 
++	spin_lock_irqsave(&npu_tnl.tnl_sync_lock, flag);
++	INIT_LIST_HEAD(&tnl_sync_q1);
++	INIT_LIST_HEAD(&tnl_sync_q2);
++	npu_tnl.tnl_sync_submit = &tnl_sync_q1;
++	npu_tnl.tnl_sync_pending = &tnl_sync_q2;
++	npu_tnl.has_tnl_to_sync = false;
++	spin_unlock_irqrestore(&npu_tnl.tnl_sync_lock, flag);
++
++	spin_lock_irqsave(&npu_tnl.tbl_lock, flag);
++	hash_init(npu_tnl.ht);
++	bitmap_zero(npu_tnl.tnl_used, CONFIG_NPU_TNL_NUM);
++	smp_store_release(&npu_tnl.tnl_infos, infos);
++	spin_unlock_irqrestore(&npu_tnl.tbl_lock, flag);
++
+ 	init_waitqueue_head(&npu_tnl.tnl_sync_wait);
+ 
+ 	npu_tnl.tnl_sync_thread = kthread_run(tnl_sync_task, NULL,
+ 					       "tnl sync param task");
+ 	if (IS_ERR(npu_tnl.tnl_sync_thread)) {
+-		NPU_ERR("tnl sync thread create failed\n");
+-		return -ENOMEM;
++		int err = PTR_ERR(npu_tnl.tnl_sync_thread);
++
++		npu_tnl.tnl_sync_thread = NULL;
++		spin_lock_irqsave(&npu_tnl.tbl_lock, flag);
++		WRITE_ONCE(npu_tnl.tnl_infos, NULL);
++		spin_unlock_irqrestore(&npu_tnl.tbl_lock, flag);
++		NPU_ERR("tnl sync thread create failed: %d\n", err);
++		return err;
+ 	}
+ 
+-	npu_tnl.tnl_sync_submit = &tnl_sync_q1;
+-	npu_tnl.tnl_sync_pending = &tnl_sync_q2;
+-	spin_lock_init(&npu_tnl.tnl_sync_lock);
+-	spin_lock_init(&npu_tnl.tbl_lock);
++	mtk_pce_register_cls_notifier(&mtk_npu_cls_nb);
++	mtk_npu_mcu_state_notifier_register(MCU_STATE_TYPE_FREERUN,
++					    &tnl_freerun_notifier);
+ 
+ 	return 0;
+ }
+@@ -1167,16 +1380,31 @@
+ 		.sub_type = NPU_TNL_NET_CMD_PARAMS,
+ 		.arg[0] = NPU_TNL_PARAMS_NET_CMD_BASE_ADDR_GET,
+ 	};
++	phys_addr_t base_phys;
++	u64 ofs, bytes;
+ 	int ret;
+ 
+ 	ret = mtk_npu_net_send_cmd_mgmt(&cmd);
+-	if (ret || cmd.return_cnt != 1) {
++	if (ret) {
+ 		NPU_NOTICE("Get tunnel offload table address failed: %d\n", ret);
+ 		return ret;
+ 	}
++	if (cmd.return_cnt != 1) {
++		NPU_NOTICE("Unexpected tunnel offload table reply count: %u\n",
++			   cmd.return_cnt);
++		return -EPROTO;
++	}
++
++	base_phys = npu.base_phys ? npu.base_phys : 0x09100000;
++	if ((u64)cmd.ret[0] < (u64)base_phys)
++		return -EINVAL;
++	ofs = (u64)cmd.ret[0] - (u64)base_phys;
++	bytes = (u64)CONFIG_NPU_TNL_NUM * sizeof(struct npu_tnl_params);
++	if (ofs > U32_MAX || (ofs & 3ULL) || !npu.base_size ||
++	    bytes > (u64)npu.base_size || ofs > (u64)npu.base_size - bytes)
++		return -EINVAL;
+ 
+-	/* TODO: adjust based on platform */
+-	npu_tnl.tbl_addr = cmd.ret[0] - 0x09100000;
++	npu_tnl.tbl_addr = (u32)ofs;
+ 
+ 	return 0;
+ }
+@@ -1188,6 +1416,10 @@
+ 	u32 bkt;
+ 
+ 	spin_lock_irqsave(&npu_tnl.tbl_lock, flag);
++	if (!READ_ONCE(npu_tnl.tnl_infos)) {
++		spin_unlock_irqrestore(&npu_tnl.tbl_lock, flag);
++		return;
++	}
+ 
+ 	hash_for_each(npu_tnl.ht, bkt, tnl_info, hlist) {
+ 		mtk_npu_tnl_info_dipfilter_tear_down(tnl_info);
+@@ -1200,11 +1432,35 @@
+ 
+ void mtk_npu_tnl_offload_deinit(struct platform_device *pdev)
+ {
+-	kthread_stop(npu_tnl.tnl_sync_thread);
++	unsigned long flag;
+ 
+-	mtk_npu_tnl_offload_pce_clean_up();
++	mtk_npu_mcu_state_notifier_unregister(MCU_STATE_TYPE_FREERUN,
++					      &tnl_freerun_notifier);
++
++	if (npu_tnl.tnl_sync_thread) {
++		kthread_stop(npu_tnl.tnl_sync_thread);
++		npu_tnl.tnl_sync_thread = NULL;
++	}
+ 
+ 	mtk_pce_unregister_cls_notifier(&mtk_npu_cls_nb);
++
++	mtk_npu_tnl_offload_pce_clean_up();
++
++	spin_lock_irqsave(&npu_tnl.tnl_sync_lock, flag);
++	INIT_LIST_HEAD(&tnl_sync_q1);
++	INIT_LIST_HEAD(&tnl_sync_q2);
++	npu_tnl.tnl_sync_submit = &tnl_sync_q1;
++	npu_tnl.tnl_sync_pending = &tnl_sync_q2;
++	npu_tnl.has_tnl_to_sync = false;
++	spin_unlock_irqrestore(&npu_tnl.tnl_sync_lock, flag);
++
++	spin_lock_irqsave(&npu_tnl.tbl_lock, flag);
++	hash_init(npu_tnl.ht);
++	bitmap_zero(npu_tnl.tnl_used, CONFIG_NPU_TNL_NUM);
++	WRITE_ONCE(npu_tnl.tnl_infos, NULL);
++	spin_unlock_irqrestore(&npu_tnl.tbl_lock, flag);
++
++	synchronize_net();
+ }
+ 
+ u32 mtk_npu_tnl_type_get_offload_num(void)
+@@ -1309,17 +1565,24 @@
+ 
+ bool mtk_npu_tnl_is_encrypted_offloadable(struct sk_buff *skb)
+ {
+-	return (npu_tnl.ops &&
+-		npu_tnl.ops->tnl_is_encrypted_offloadable &&
+-		npu_tnl.ops->tnl_is_encrypted_offloadable(skb));
++	struct npu_tnl_offload_ops *ops;
++	bool ret;
++
++	rcu_read_lock();
++	ops = rcu_dereference(npu_tnl.ops);
++	ret = ops && ops->tnl_is_encrypted_offloadable &&
++	      ops->tnl_is_encrypted_offloadable(skb);
++	rcu_read_unlock();
++
++	return ret;
+ }
+ 
+ int mtk_npu_tnl_offload_ops_register(struct npu_tnl_offload_ops *ops)
+ {
+-	if (npu_tnl.ops)
++	if (rcu_access_pointer(npu_tnl.ops))
+ 		return -EBUSY;
+ 
+-	npu_tnl.ops = ops;
++	rcu_assign_pointer(npu_tnl.ops, ops);
+ 
+ 	return 0;
+ }
+@@ -1327,10 +1590,11 @@
+ 
+ void mtk_npu_tnl_offload_ops_unregister(struct npu_tnl_offload_ops *ops)
+ {
+-	if (npu_tnl.ops != ops)
++	if (rcu_access_pointer(npu_tnl.ops) != ops)
+ 		return;
+ 
+-	npu_tnl.ops = NULL;
++	RCU_INIT_POINTER(npu_tnl.ops, NULL);
++	synchronize_rcu();
+ }
+ EXPORT_SYMBOL(mtk_npu_tnl_offload_ops_unregister);
+ 
+--- a/netsys.c
++++ b/netsys.c
+@@ -139,7 +139,7 @@
+ 	else
+ 		return PPE_DEFAULT_ENTRY_SIZE << 5; /* max entry count */
+ 
+-	tbl_entry_num = ppe_read(ppe, PPE_TBL_CFG);
++	tbl_entry_num = ppe_read(ppe, PPE_TBL_CFG) & 0x7;
+ 	if (tbl_entry_num > 5)
+ 		return PPE_DEFAULT_ENTRY_SIZE << 5;
+ 
+--- a/debugfs.c
++++ b/debugfs.c
+@@ -6,6 +6,7 @@
+  */
+ #include <linux/debugfs.h>
+ #include <linux/inet.h>
++#include <linux/module.h>
+ #include <linux/uaccess.h>
+ 
+ #include "npu/debugfs.h"
+@@ -156,6 +157,7 @@
+ }
+ 
+ static const struct file_operations npu_tnl_fops = {
++	.owner = THIS_MODULE,
+ 	.open = simple_open,
+ 	.write = npu_tnl_write,
+ };
+@@ -163,6 +165,11 @@
+ int mtk_npu_debugfs_init(struct platform_device *pdev)
+ {
+ 	npu_debugfs_root = debugfs_create_dir("npu", NULL);
++	if (IS_ERR_OR_NULL(npu_debugfs_root)) {
++		npu_debugfs_root = NULL;
++		mtk_npu_ring5_debugfs_init(NULL);
++		return 0;
++	}
+ 
+ 	debugfs_create_file("tunnel", 0444, npu_debugfs_root, NULL, &npu_tnl_fops);
+ 
+@@ -175,4 +182,5 @@
+ {
+ 	mtk_npu_ring5_debugfs_deinit();
+ 	debugfs_remove_recursive(npu_debugfs_root);
++	npu_debugfs_root = NULL;
+ }
+--- a/logger.c
++++ b/logger.c
+@@ -9,6 +9,7 @@
+ #include <linux/delay.h>
+ #include <linux/fs.h>
+ #include <linux/io.h>
++#include <linux/module.h>
+ #include <linux/platform_device.h>
+ #include <linux/relay.h>
+ #include <linux/slab.h>
+@@ -361,6 +362,9 @@
+ 
+ 	data_len = mtk_npu_logger_calculate_data_len(lp->info.head, lp->info.tail);
+ 
++	if (!info->relay)
++		return;
++
+ 	relay_dst = relay_reserve(info->relay, data_len);
+ 	if (!relay_dst) {
+ 		NPU_ERR("relay reserve %lu bytes failed\n", data_len);
+@@ -475,6 +479,7 @@
+ }
+ 
+ static const struct file_operations logger_debugfs_fops = {
++	.owner = THIS_MODULE,
+ 	.open = simple_open,
+ 	.read = logger_debugfs_read,
+ 	.write = logger_debugfs_write,
+@@ -490,7 +495,7 @@
+ 	int ret = 0;
+ 
+ 	if (!npu_debugfs_root)
+-		return -ENOMEM;
++		return 0;
+ 
+ 	if (!logger.mgmt.info.relay && !logger.offload.info.relay) {
+ 		logger.mgmt.info.relay =
+@@ -523,8 +528,10 @@
+ 		}
+ 	}
+ 
+-	relay_reset(logger.mgmt.info.relay);
+-	relay_reset(logger.offload.info.relay);
++	if (logger.mgmt.info.relay)
++		relay_reset(logger.mgmt.info.relay);
++	if (logger.offload.info.relay)
++		relay_reset(logger.offload.info.relay);
+ 
+ 	return ret;
+ 
+@@ -679,8 +686,10 @@
+ 	cancel_delayed_work_sync(&logger.mgmt.info.dwork);
+ 	cancel_delayed_work_sync(&logger.offload.info.dwork);
+ 
+-	relay_reset(logger.mgmt.info.relay);
+-	relay_reset(logger.offload.info.relay);
++	if (logger.mgmt.info.relay)
++		relay_reset(logger.mgmt.info.relay);
++	if (logger.offload.info.relay)
++		relay_reset(logger.offload.info.relay);
+ 
+ 	memset(&msg, 0, sizeof(msg));
+ 	msg.msg1 = LOGGER_CMD_TYPE_LOGGER_STOP;
+--- a/trm-fs.c
++++ b/trm-fs.c
+@@ -64,6 +64,9 @@
+ 	u32 rty = 0;
+ 	void *dst;
+ 
++	if (!relay)
++		return ERR_PTR(-ENODEV);
++
+ 	while (rty < RLY_RETRY_NUM) {
+ 		dst = relay_reserve(relay, size);
+ 		if (likely(dst))
+@@ -78,7 +81,8 @@
+ 
+ void mtk_npu_trm_fs_relay_flush(void)
+ {
+-	relay_flush(relay);
++	if (relay)
++		relay_flush(relay);
+ }
+ 
+ static struct dentry *trm_fs_create_buf_file_cb(const char *filename,
+@@ -131,13 +135,15 @@
+ 	struct proc_dir_entry *entry;
+ 	int ret = 0;
+ 
+-	if (!npu_debugfs_root)
+-		return -ENOMEM;
++	if (npu_proc_root) {
++		entry = proc_create("cpu-utilization", S_IFREG | 0444,
++				    npu_proc_root, &cpu_utilization_fops);
++		if (!entry)
++			return -ENOMEM;
++	}
+ 
+-	entry = proc_create("cpu-utilization", S_IFREG | 0444,
+-			    npu_proc_root, &cpu_utilization_fops);
+-	if (!entry)
+-		return -ENOMEM;
++	if (!npu_debugfs_root)
++		return 0;
+ 
+ 	if (!relay) {
+ 		relay = relay_open("dump-data", npu_debugfs_root,
+@@ -145,19 +151,22 @@
+ 				   RLY_DUMP_SUBBUF_NUM,
+ 				   &relay_cb, NULL);
+ 		if (!relay) {
+-			remove_proc_entry("cpu-utilization", npu_proc_root);
++			if (npu_proc_root)
++				remove_proc_entry("cpu-utilization", npu_proc_root);
+ 			return -EINVAL;
+ 		}
+ 	}
+ 
+-	relay_reset(relay);
++	if (relay)
++		relay_reset(relay);
+ 
+ 	return ret;
+ }
+ 
+ void mtk_npu_trm_fs_deinit(void)
+ {
+-	remove_proc_entry("cpu-utilization", npu_proc_root);
++	if (npu_proc_root)
++		remove_proc_entry("cpu-utilization", npu_proc_root);
+ 	if (relay) {
+ 		relay_close(relay);
+ 		relay = NULL;
+--- a/procfs.c
++++ b/procfs.c
+@@ -76,25 +76,33 @@
+ };
+ #endif /* KERNEL_VERSION(5, 6, 0) > LINUX_VERSION_CODE */
+ 
++void mtk_npu_procfs_root_init(void)
++{
++	if (!npu_proc_root)
++		npu_proc_root = proc_mkdir("npu", NULL);
++}
++
++void mtk_npu_procfs_root_deinit(void)
++{
++	if (npu_proc_root) {
++		remove_proc_entry("npu", NULL);
++		npu_proc_root = NULL;
++	}
++}
++
+ int mtk_npu_procfs_init(struct platform_device *pdev)
+ {
+-	npu_proc_root = proc_mkdir("npu", NULL);
+ 	if (!npu_proc_root)
+-		return -ENOMEM;
++		return 0;
+ 
+ 	if (!proc_create("tnl", S_IFREG | 0444, npu_proc_root, &tnl_proc_ops))
+-		goto err_out;
++		return -ENOMEM;
+ 
+ 	return 0;
+-
+-err_out:
+-	remove_proc_entry("npu", NULL);
+-
+-	return -ENOMEM;
+ }
+ 
+ void mtk_npu_procfs_deinit(struct platform_device *pdev)
+ {
+-	remove_proc_entry("tnl", npu_proc_root);
+-	remove_proc_entry("npu", NULL);
++	if (npu_proc_root)
++		remove_proc_entry("tnl", npu_proc_root);
+ }
+--- a/sysfs.c
++++ b/sysfs.c
+@@ -280,6 +280,10 @@
+ 			return -EINVAL;
+ 	}
+ 
++	if ((cmd == MISC_CMD_TYPE_MOD_CONFIG && arg1 != 3) ||
++	    (cmd == MISC_CMD_TYPE_MOD_STATS && arg1 == 0xff))
++		return -EACCES;
++
+ 	mutex_lock(&mod_probe_lock);
+ 	rc = mtk_npu_misc_mod_probe(core, cmd, arg1, arg2, &resp);
+ 	mod_probe_state.valid = true;
+@@ -316,41 +320,50 @@
+ 
+ int mtk_npu_sysfs_init(struct platform_device *pdev)
+ {
++	struct kset *kset;
+ 	int ret = 0;
+ 
+-	npu_kset = kset_create_and_add("npu", NULL, &pdev->dev.kobj);
+-	if (!npu_kset) {
++	kset = kset_create_and_add("npu", NULL, &pdev->dev.kobj);
++	if (!kset) {
+ 		NPU_NOTICE("create npu/ kset failed\n");
+ 		return -ENOMEM;
+ 	}
++	WRITE_ONCE(npu_kset, kset);
+ 
+-	ret = sysfs_create_group(&npu_kset->kobj, &mcu_attr_group);
++	ret = sysfs_create_group(&kset->kobj, &mcu_attr_group);
+ 	if (ret) {
+ 		NPU_NOTICE("create npu/mcu/ sysfs failed\n");
+ 		goto err_remove_npu;
+ 	}
+ 
+-	ret = sysfs_create_link(&pdev->dev.kobj.kset->kobj, &npu_kset->kobj, "npu");
++	ret = sysfs_create_link(&pdev->dev.kobj.kset->kobj, &kset->kobj, "npu");
+ 	if (ret) {
+ 		NPU_NOTICE("create npu/ sysfs link failed: %d\n", ret);
+ 		goto err_remove_mcu;
+ 	}
+ 
+-	return ret;
++	return 0;
+ 
+ err_remove_mcu:
+-	sysfs_remove_group(&npu_kset->kobj, &mcu_attr_group);
++	sysfs_remove_group(&kset->kobj, &mcu_attr_group);
+ 
+ err_remove_npu:
+-	kset_unregister(npu_kset);
++	kset_unregister(kset);
++	WRITE_ONCE(npu_kset, NULL);
+ 
+-	return 0;
++	return ret;
+ }
+ 
+ void mtk_npu_sysfs_deinit(struct platform_device *pdev)
+ {
++	struct kset *kset = READ_ONCE(npu_kset);
++
++	if (!kset)
++		return;
++
+ 	sysfs_remove_link(&pdev->dev.kobj.kset->kobj, "npu");
+-	sysfs_remove_group(&npu_kset->kobj, &mcu_attr_group);
++	sysfs_remove_group(&kset->kobj, &mcu_attr_group);
+ 
+-	kset_unregister(npu_kset);
++	kset_unregister(kset);
++	WRITE_ONCE(npu_kset, NULL);
+ }
+--- a/sysfs-net.c
++++ b/sysfs-net.c
+@@ -622,27 +622,33 @@
+ 
+ int mtk_npu_sysfs_net_init(struct platform_device *pdev)
+ {
++	struct kset *parent = READ_ONCE(npu_kset);
+ 	int ret;
+ 
++	if (!parent)
++		return -ENODEV;
++
+ 	net_kset = kzalloc(sizeof(struct kset), GFP_KERNEL);
+ 	if (!net_kset) {
+ 		NPU_NOTICE("allocate npu/net/ kset failed\n");
+ 		return -ENOMEM;
+ 	}
+ 
+-	net_kset->kobj.kset = npu_kset;
+-	net_kset->kobj.ktype = npu_kset->kobj.ktype;
+-	net_kset->kobj.parent = &npu_kset->kobj;
++	net_kset->kobj.kset = parent;
++	net_kset->kobj.ktype = parent->kobj.ktype;
++	net_kset->kobj.parent = &parent->kobj;
+ 	ret = kobject_set_name(&net_kset->kobj, "net");
+ 	if (ret) {
+ 		kfree(net_kset);
++		net_kset = NULL;
+ 		return ret;
+ 	}
+ 
+ 	ret = kset_register(net_kset);
+ 	if (ret) {
+ 		NPU_NOTICE("initialize npu/net/ kset failed: %d\n", ret);
+-		kfree(net_kset);
++		kset_put(net_kset);
++		net_kset = NULL;
+ 		return ret;
+ 	}
+ 
+@@ -676,6 +682,9 @@
+ 
+ void mtk_npu_sysfs_net_deinit(struct platform_device *pdev)
+ {
++	if (!net_kset)
++		return;
++
+ 	sysfs_remove_file(&net_kset->kobj, &dev_attr_ip_reasm.attr);
+ 
+ 	rate_limit_sysfs_deinit();
+@@ -683,4 +692,5 @@
+ 	adpt_fwd_sysfs_deinit();
+ 
+ 	kset_unregister(net_kset);
++	net_kset = NULL;
+ }
+--- a/ring5_test.c
++++ b/ring5_test.c
+@@ -73,7 +73,7 @@
+ {
+ 	int ret;
+ 
+-	ret = mtk_npu_misc_mod_probe(CORE_OFFLOAD_0, cmd, arg1, arg2, resp);
++	ret = mtk_npu_mod_ring5_probe(CORE_OFFLOAD_0, cmd, arg1, arg2, resp);
+ 	if (ret)
+ 		return ret;
+ 	if (resp->msg1 != NPU_MOD_MAGIC)
+@@ -184,9 +184,9 @@
+ 	if (ring5_active) {
+ 		struct mailbox_msg rst_resp = { 0 };
+ 
+-		mtk_npu_misc_mod_probe(CORE_OFFLOAD_0,
+-				       MISC_CMD_TYPE_MOD_RING5_RESET,
+-				       0, 0, &rst_resp);
++		mtk_npu_mod_ring5_probe(CORE_OFFLOAD_0,
++					MISC_CMD_TYPE_MOD_RING5_RESET,
++					0, 0, &rst_resp);
+ 		ring5_active = false;
+ 	}
+ 	if (kat_allocated)
+@@ -217,9 +217,9 @@
+ 
+ 	mutex_lock(&ring5_test_lock);
+ 	if (ring5_active && mtk_npu_mcu_alive()) {
+-		mtk_npu_misc_mod_probe(CORE_OFFLOAD_0,
+-				       MISC_CMD_TYPE_MOD_RING5_RESET,
+-				       0, 0, &resp);
++		mtk_npu_mod_ring5_probe(CORE_OFFLOAD_0,
++					MISC_CMD_TYPE_MOD_RING5_RESET,
++					0, 0, &resp);
+ 		ring5_active = false;
+ 	}
+ 	mutex_unlock(&ring5_test_lock);
+@@ -266,6 +266,7 @@
+ }
+ 
+ static const struct file_operations npu_ring5_test_fops = {
++	.owner = THIS_MODULE,
+ 	.open = simple_open,
+ 	.read = ring5_test_read,
+ 	.write = ring5_test_write,
+--- a/npu-nf_hnat/netsys.c
++++ b/npu-nf_hnat/netsys.c
+@@ -60,7 +60,7 @@
+ 	else
+ 		return PPE_DEFAULT_ENTRY_SIZE << 5; /* max entry count */
+ 
+-	tbl_entry_num = ppe_read(ppe, PPE_TBL_CFG);
++	tbl_entry_num = ppe_read(ppe, PPE_TBL_CFG) & 0x7;
+ 	if (tbl_entry_num > 5)
+ 		return PPE_DEFAULT_ENTRY_SIZE << 5;
+ 
+--- a/npu-nf_hnat/tnl-offload.c
++++ b/npu-nf_hnat/tnl-offload.c
+@@ -13,6 +13,7 @@
+ #include <net/xfrm.h>
+ 
+ #include <mtk_eth_soc.h>
++#include <mtk_eth_reset.h>
+ #include <mtk_hnat/hnat.h>
+ #include <mtk_hnat/nf_hnat_mtk.h>
+ 
+@@ -239,146 +240,31 @@
+ 	}
+ }
+ 
+-static bool mtk_npu_nf_hnat_is_tdma_tport(u32 tport_id)
+-{
+-	return tport_id == NR_TDMA_TPORT ||
+-	       tport_id == NR_TDMA_QDMA_TPORT ||
+-	       tport_id == NR_TDMA_EIP197_TPORT ||
+-	       tport_id == NR_TDMA_EIP197_QDMA_TPORT;
+-}
+-
+-static void mtk_npu_nf_hnat_flush_ppe_tnl_entry(struct foe_entry *entry, u32 tnl_idx)
+-{
+-	u32 bind_tnl_idx;
+-	u32 tops_entry;
+-	u32 tport_id;
+-
+-	if (unlikely(!entry))
+-		return;
+-
+-	switch (entry->bfib1.pkt_type) {
+-	case IPV4_HNAPT:
+-	case IPV4_HNAT:
+-		tport_id = entry->ipv4_hnapt.tport_id;
+-		tops_entry = entry->ipv4_hnapt.tops_entry;
+-		break;
+-	case IPV4_DSLITE:
+-		tport_id = entry->ipv4_dslite.tport_id;
+-		tops_entry = entry->ipv4_dslite.tops_entry;
+-		break;
+-	case IPV4_MAP_E:
+-	case IPV4_MAP_T:
+-		tport_id = entry->ipv4_mape.tport_id;
+-		tops_entry = entry->ipv4_mape.tops_entry;
+-		break;
+-	case IPV6_3T_ROUTE:
+-		tport_id = entry->ipv6_3t_route.tport_id;
+-		tops_entry = entry->ipv6_3t_route.tops_entry;
+-		break;
+-	case IPV6_5T_ROUTE:
+-		tport_id = entry->ipv6_5t_route.tport_id;
+-		tops_entry = entry->ipv6_5t_route.tops_entry;
+-		break;
+-	case IPV6_6RD:
+-		tport_id = entry->ipv6_6rd.tport_id;
+-		tops_entry = entry->ipv6_6rd.tops_entry;
+-		break;
+-	case IPV6_HNAPT:
+-	case IPV6_HNAT:
+-		tport_id = entry->ipv6_hnapt.tport_id;
+-		tops_entry = entry->ipv6_hnapt.tops_entry;
+-		break;
+-	default:
+-		return;
+-	}
+-
+-	if (!mtk_npu_nf_hnat_is_tdma_tport(tport_id) ||
+-	    tops_entry < __NPU_TUNNEL_TYPE_MAX)
+-		return;
+-
+-	bind_tnl_idx = tops_entry - __NPU_TUNNEL_TYPE_MAX;
+-	/* unexpected tunnel index */
+-	if (bind_tnl_idx >= CONFIG_NPU_TNL_NUM)
+-		return;
+-
+-	if (tnl_idx == __NPU_TUNNEL_TYPE_MAX || tnl_idx == bind_tnl_idx)
+-		memset(entry, 0, sizeof(*entry));
+-}
+-
+-void mtk_npu_tnl_info_flush_one_ppe_tnl_no_lock(struct npu_tnl_info *tnl_info)
+-{
+-	struct foe_entry *entry;
+-	u32 max_entry;
+-	u32 ppe_id;
+-	u32 eidx;
+-
+-	if (unlikely(!tnl_info))
+-		return;
+-
+-	/* tnl info's lock should be held */
+-	lockdep_assert_held(&tnl_info->lock);
+-
+-	/* clear all NPU related PPE entries */
+-	for (ppe_id = 0; ppe_id < MAX_PPE_NUM; ppe_id++) {
+-		max_entry = mtk_npu_netsys_ppe_get_max_entry_num(ppe_id);
+-		for (eidx = 0; eidx < max_entry; eidx++) {
+-			entry = hnat_get_foe_entry(ppe_id, eidx);
+-			if (IS_ERR(entry))
+-				break;
+-
+-			if (!entry_hnat_is_bound(entry))
+-				continue;
+-
+-			mtk_npu_nf_hnat_flush_ppe_tnl_entry(entry, tnl_info->tnl_idx);
+-		}
+-	}
+-
+-	hnat_cache_ebl(1);
+-
+-	/* make sure all data is written to dram PPE table */
+-	wmb();
+-}
+-
+ void mtk_npu_tnl_info_flush_one_ppe_tnl(struct npu_tnl_info *tnl_info)
+ {
+-	unsigned long flag = 0;
++	int (*flush_fn)(int tnl_idx);
+ 
+ 	if (unlikely(!tnl_info))
+ 		return;
+ 
+-	spin_lock_irqsave(&tnl_info->lock, flag);
+-
+-	mtk_npu_tnl_info_flush_one_ppe_tnl_no_lock(tnl_info);
++	flush_fn = symbol_get(hnat_flush_npu_tnl_entries);
++	if (!flush_fn)
++		return;
+ 
+-	spin_unlock_irqrestore(&tnl_info->lock, flag);
++	flush_fn((int)tnl_info->tnl_idx);
++	symbol_put(hnat_flush_npu_tnl_entries);
+ }
+ 
+ void mtk_npu_tnl_info_flush_all_ppe_tnl(void)
+ {
+-	struct foe_entry *entry;
+-	u32 max_entry;
+-	u32 ppe_id;
+-	u32 eidx;
+-
+-	/* clear all NPU related PPE entries */
+-	for (ppe_id = 0; ppe_id < MAX_PPE_NUM; ppe_id++) {
+-		max_entry = mtk_npu_netsys_ppe_get_max_entry_num(ppe_id);
+-		for (eidx = 0; eidx < max_entry; eidx++) {
+-			entry = hnat_get_foe_entry(ppe_id, eidx);
+-			if (IS_ERR(entry))
+-				break;
+-
+-			if (!entry_hnat_is_bound(entry))
+-				continue;
++	int (*flush_fn)(int tnl_idx);
+ 
+-			mtk_npu_nf_hnat_flush_ppe_tnl_entry(entry, __NPU_TUNNEL_TYPE_MAX);
+-		}
+-	}
+-
+-	hnat_cache_ebl(1);
++	flush_fn = symbol_get(hnat_flush_npu_tnl_entries);
++	if (!flush_fn)
++		return;
+ 
+-	/* make sure all data is written to dram PPE table */
+-	wmb();
++	flush_fn(-1);
++	symbol_put(hnat_flush_npu_tnl_entries);
+ }
+ 
+ static inline void mtk_npu_nf_hnat_tnl_info_preserve(struct npu_tnl_type *tnl_type,
+@@ -433,6 +319,12 @@
+ 
+ 	spin_lock(&tnl_info->lock);
+ 
++	if (tnl_info->status &
++	    (TNL_STA_DELETING | TNL_STA_DELETING_SKIP_PCE | TNL_STA_RETIRING)) {
++		spin_unlock(&tnl_info->lock);
++		return -EBUSY;
++	}
++
+ 	tnl_info->ops = &hnat_tnl_info_ops;
+ 
+ 	mtk_npu_nf_hnat_tnl_info_preserve(tnl_type, &tnl_info->cache, tnl_params);
+@@ -667,6 +559,12 @@
+ 
+ 	spin_lock_irqsave(&tnl_info->lock, flag);
+ 
++	if (tnl_info->status &
++	    (TNL_STA_DELETING | TNL_STA_DELETING_SKIP_PCE | TNL_STA_RETIRING)) {
++		spin_unlock_irqrestore(&tnl_info->lock, flag);
++		return -EBUSY;
++	}
++
+ 	ret = tnl_type->tnl_l2_param_update(&tnl_info->cache.params, eth);
+ 	/* tnl params need to be updated */
+ 	if (ret == 1) {
+@@ -778,7 +676,11 @@
+ 
+ static int mcu_init_pre_leave(struct mcu_state_notifier *notifier)
+ {
+-	mtk_npu_misc_set_ppe_num();
++	int ret;
++
++	ret = mtk_npu_misc_set_ppe_num();
++	if (ret)
++		NPU_NOTICE("set PPE num on NPU init returned %d\n", ret);
+ 
+ 	mtk_npu_tnl_info_restore_all();
+ 
+@@ -795,7 +697,7 @@
+ 
+ static struct npu_tnl_offload_ops nf_hnat_tnl_ops = {
+ 	.tnl_is_encrypted_offloadable = mtk_npu_nf_hnat_tnl_is_encrypted_offloadable,
+-	.tnl_flush_one_ppe_tnl_no_lock = mtk_npu_tnl_info_flush_one_ppe_tnl_no_lock,
++	.tnl_flush_one_ppe_tnl_no_lock = NULL,
+ };
+ 
+ int mtk_npu_nf_hnat_tnl_offload_init(void)
+@@ -835,6 +737,14 @@
+ 
+ 	synchronize_net();
+ 
++	mtk_npu_mcu_state_notifier_unregister(MCU_STATE_TYPE_NETSTOP, &mcu_netstop_notifier);
++
++	mtk_npu_mcu_state_notifier_unregister(MCU_STATE_TYPE_INIT, &mcu_init_notifier);
++
++	mtk_npu_tnl_offload_ops_unregister(&nf_hnat_tnl_ops);
++
++	mtk_npu_tnl_info_flush_all_ppe_tnl();
++
+ 	mtk_npu_gretap_deinit();
+ 
+ 	mtk_npu_l2tpv2_deinit();
+@@ -842,12 +752,6 @@
+ 	mtk_npu_pptp_deinit();
+ 
+ 	mtk_npu_vxlan_deinit();
+-
+-	mtk_npu_tnl_info_flush_all_ppe_tnl();
+-
+-	mtk_npu_mcu_state_notifier_unregister(MCU_STATE_TYPE_NETSTOP, &mcu_netstop_notifier);
+-
+-	mtk_npu_mcu_state_notifier_unregister(MCU_STATE_TYPE_INIT, &mcu_init_notifier);
+ }
+ 
+ void mtk_npu_nf_hnat_statistic_show(struct seq_file *s)
+--- a/npu-nf_hnat/inc/npu-nf_hnat/tnl-offload.h
++++ b/npu-nf_hnat/inc/npu-nf_hnat/tnl-offload.h
+@@ -12,7 +12,6 @@
+ 
+ #include "npu-nf_hnat/tnl-statistic.h"
+ 
+-void mtk_npu_tnl_info_flush_one_ppe_tnl_no_lock(struct npu_tnl_info *tnl_info);
+ void mtk_npu_tnl_info_flush_one_ppe_tnl(struct npu_tnl_info *tnl_info);
+ void mtk_npu_tnl_info_flush_all_ppe_tnl(void);
+ 
+--- a/npu-nf_hnat/net-event.c
++++ b/npu-nf_hnat/net-event.c
+@@ -73,9 +73,7 @@
+ 
+ static void mtk_npu_nf_hnat_netdev_down(struct npu_tnl_info *tnl_info)
+ {
+-	mtk_npu_tnl_info_flush_one_ppe_tnl_no_lock(tnl_info);
+-
+-	mtk_npu_tnl_info_delete_no_lock(tnl_info);
++	mtk_npu_tnl_info_flush_one_ppe_tnl(tnl_info);
+ }
+ 
+ /* TODO: update tunnel status when user change tunnel parameters */
+--- a/npu-flow/net-event.c
++++ b/npu-flow/net-event.c
+@@ -28,8 +28,6 @@
+ 	mtk_flow_offload_teardown_by_tnl(eth,
+ 					 MTK_FOE_NPU_DEL,
+ 					 tnl_info->tnl_idx + __NPU_TUNNEL_TYPE_MAX);
+-
+-	mtk_npu_tnl_info_delete_no_lock(tnl_info);
+ }
+ 
+ /* TODO: update tunnel status when user change tunnel parameters */
+--- a/npu-mcast/mcast.c
++++ b/npu-mcast/mcast.c
+@@ -23,6 +23,7 @@
+ #include <mtk_hnat/hnat_mcast.h>
+ #include <net/mtk_hnat_mcast_wifi.h>
+ 
++#include "npu/mcu.h"
+ #include "npu/netsys.h"
+ #include "npu/mbox.h"
+ #include "npu/net-core.h"
+@@ -42,6 +43,7 @@
+ #define NPU_MCAST_CLIENT_STATISTIC_OFS(cidx)	((cidx) * sizeof(struct npu_mcast_client_statistic))
+ 
+ #define NPU_MCAST_STAT_POLL_MS			(500)
++#define NPU_MCAST_SER_RETRY_MAX			(8)
+ 
+ struct npu_mcast {
+ 	struct {
+@@ -74,6 +76,9 @@
+ 	bool mac_saddr_valid;
+ 	u8 mac_saddr_cfg[ETH_ALEN];
+ 	atomic_t ser_in_progress;
++	struct delayed_work ser_replay_work;
++	u32 ser_replay_retries;
++	bool deinit;
+ 	u32 ser_recoveries;
+ };
+ 
+@@ -540,33 +545,45 @@
+ 	return ret;
+ }
+ 
+-static int mtk_npu_mcast_grp_fw_write(struct npu_mcast_grp *grp)
++static int __mtk_npu_mcast_grp_fw_write_hw(u8 id,
++					   const struct npu_mcast_grp_params *p)
+ {
+ 	struct net_cmd cmd = {
+ 		.type = NPU_NET_CMD_TYPE_MCAST,
+ 		.sub_type = NPU_MCAST_NET_CMD_PARAMS,
+ 		.arg[0] = NPU_MCAST_NET_CMD_GRP_PARAMS_UPDATE,
++		.arg[1] = id,
+ 	};
+-	struct npu_mcast_grp_params *p = &grp->params;
+-	u32 ofs = mcast.grp.tbl_ofs + NPU_MCAST_GRP_PARAMS_OFS(grp);
++	u32 ofs = mcast.grp.tbl_ofs + (id * sizeof(struct npu_mcast_grp_params));
+ 	u32 i;
+ 
+-	if (!mtk_npu_mcu_alive() || atomic_read(&mcast.ser_in_progress))
+-		return -ENODEV;
+-
+ 	if (!mtk_npu_mcast_sram_range_ok(ofs, sizeof(struct npu_mcast_grp_params)))
+ 		return -EINVAL;
+ 
+-	for (i = 0; i < sizeof(struct npu_mcast_grp_params); i += 4) {
+-		writel(*(u32 *)((uintptr_t)p + i), nmcast.base + ofs + i);
+-	}
++	for (i = 0; i < sizeof(struct npu_mcast_grp_params); i += 4)
++		writel(*(const u32 *)((uintptr_t)p + i), nmcast.base + ofs + i);
+ 	wmb();
+ 
+-	cmd.arg[1] = grp->id;
+-
+ 	return mtk_npu_net_send_cmd_all_no_wait(&cmd);
+ }
+ 
++static int mtk_npu_mcast_grp_fw_write_raw(u8 id,
++					  const struct npu_mcast_grp_params *p)
++{
++	if (!mtk_npu_mcu_freerun_ready())
++		return -EAGAIN;
++
++	return __mtk_npu_mcast_grp_fw_write_hw(id, p);
++}
++
++static int mtk_npu_mcast_grp_fw_write(struct npu_mcast_grp *grp)
++{
++	if (!mtk_npu_mcu_alive() || atomic_read(&mcast.ser_in_progress))
++		return -ENODEV;
++
++	return __mtk_npu_mcast_grp_fw_write_hw(grp->id, &grp->params);
++}
++
+ static void __mtk_npu_mcast_grp_clear_sw(struct npu_mcast_grp *grp)
+ {
+ 	struct npu_mcast_client *client;
+@@ -1437,34 +1454,49 @@
+ 	clear_bit(bss->id, mcast.bss.used);
+ }
+ 
+-static int mtk_npu_mcast_bss_params_submit(struct npu_mcast_bss_params *bss)
++static int __mtk_npu_mcast_bss_params_submit_hw(
++					const struct npu_mcast_bss_params *bss)
+ {
+ 	struct net_cmd cmd = {
+ 		.type = NPU_NET_CMD_TYPE_MCAST,
+ 		.sub_type = NPU_MCAST_NET_CMD_PARAMS,
+ 		.arg[0] = NPU_MCAST_NET_CMD_BSS_PARAMS_UPDATE,
++		.arg[1] = bss->id,
+ 	};
+-	u32 ofs;
++	u32 ofs = mcast.bss.tbl_ofs + NPU_MCAST_BSS_PARAMS_OFS(bss);
+ 	u32 i;
+ 
+-	if (unlikely(!bss))
++	if (!mtk_npu_mcast_sram_range_ok(ofs, sizeof(*bss)))
+ 		return -EINVAL;
+ 
+-	if (!mtk_npu_mcu_alive() || atomic_read(&mcast.ser_in_progress))
+-		return -ENODEV;
++	for (i = 0; i < sizeof(*bss); i += 4)
++		writel(*(const u32 *)((uintptr_t)bss + i), nmcast.base + ofs + i);
++	wmb();
+ 
+-	ofs = mcast.bss.tbl_ofs + NPU_MCAST_BSS_PARAMS_OFS(bss);
+-	if (!mtk_npu_mcast_sram_range_ok(ofs, sizeof(*bss)))
++	return mtk_npu_net_send_cmd_all_no_wait(&cmd);
++}
++
++static int mtk_npu_mcast_bss_params_submit_raw(
++					const struct npu_mcast_bss_params *bss)
++{
++	if (unlikely(!bss))
+ 		return -EINVAL;
+ 
+-	for (i = 0; i < sizeof(*bss); i += 4) {
+-		writel(*(u32 *)((uintptr_t)bss + i), nmcast.base + ofs + i);
+-	}
+-	wmb();
++	if (!mtk_npu_mcu_freerun_ready())
++		return -EAGAIN;
+ 
+-	cmd.arg[1] = bss->id;
++	return __mtk_npu_mcast_bss_params_submit_hw(bss);
++}
+ 
+-	return mtk_npu_net_send_cmd_all_no_wait(&cmd);
++static int mtk_npu_mcast_bss_params_submit(struct npu_mcast_bss_params *bss)
++{
++	if (unlikely(!bss))
++		return -EINVAL;
++
++	if (!mtk_npu_mcu_alive() || atomic_read(&mcast.ser_in_progress))
++		return -ENODEV;
++
++	return __mtk_npu_mcast_bss_params_submit_hw(bss);
+ }
+ 
+ static struct npu_mcast_bss_params *mtk_npu_mcast_bss_get_by_idx(u8 idx)
+@@ -2173,6 +2205,81 @@
+ 	return 0;
+ }
+ 
++static int mtk_npu_mcast_qos_enable_raw(bool en)
++{
++	struct net_cmd cmd = {
++		.type = NPU_NET_CMD_TYPE_MCAST,
++		.sub_type = NPU_MCAST_NET_CMD_SET,
++		.arg[0] = NPU_MCAST_NET_CMD_SET_QOS_EN,
++		.arg[1] = en,
++	};
++
++	if (!mtk_npu_mcu_freerun_ready())
++		return -EAGAIN;
++
++	return mtk_npu_net_send_cmd_all_no_wait(&cmd);
++}
++
++static int mtk_npu_mcast_tid_enable_raw(bool en)
++{
++	struct net_cmd cmd = {
++		.type = NPU_NET_CMD_TYPE_MCAST,
++		.sub_type = NPU_MCAST_NET_CMD_SET,
++		.arg[0] = NPU_MCAST_NET_CMD_SET_TID_EN,
++		.arg[1] = en,
++	};
++
++	if (!mtk_npu_mcu_freerun_ready())
++		return -EAGAIN;
++
++	return mtk_npu_net_send_cmd_all_no_wait(&cmd);
++}
++
++static int mtk_npu_mcast_mac_saddr_set_raw(u8 *mac)
++{
++	struct net_cmd cmd = {
++		.type = NPU_NET_CMD_TYPE_MCAST,
++		.sub_type = NPU_MCAST_NET_CMD_SET_MAC_SADDR,
++	};
++
++	if (!mtk_npu_mcu_freerun_ready())
++		return -EAGAIN;
++
++	mtk_npu_mcast_mac_saddr_encode(&cmd, mac);
++
++	return mtk_npu_net_send_cmd_all_no_wait(&cmd);
++}
++
++static int mtk_npu_mcast_statistic_enable_raw(bool en)
++{
++	struct net_cmd cmd = {
++		.type = NPU_NET_CMD_TYPE_MCAST,
++		.sub_type = NPU_MCAST_NET_CMD_SET,
++		.arg[0] = NPU_MCAST_NET_CMD_SET_STATISTIC_EN,
++		.arg[1] = en,
++	};
++
++	if (!mtk_npu_mcu_freerun_ready())
++		return -EAGAIN;
++
++	return mtk_npu_net_send_cmd_mgmt(&cmd);
++}
++
++static int mtk_npu_mcast_enable_raw(bool en)
++{
++	struct net_cmd cmd = {
++		.type = NPU_NET_CMD_TYPE_MCAST,
++		.sub_type = NPU_MCAST_NET_CMD_SET,
++		.arg[0] = NPU_MCAST_NET_CMD_SET_EN,
++		.arg[1] = en,
++	};
++
++	if (!mtk_npu_mcu_freerun_ready())
++		return -EAGAIN;
++
++	return mtk_npu_net_send_cmd_all_no_wait(&cmd);
++}
++
+ static int mcast_mcu_netstop_pre_enter(struct mcu_state_notifier *notifier)
+ {
+ 	unsigned long flags;
+@@ -2186,71 +2293,162 @@
+ 	}
+ 
+ 	cancel_delayed_work_sync(&mcast.stat_work);
++	cancel_delayed_work_sync(&mcast.ser_replay_work);
+ 
+ 	return 0;
+ }
+ 
+-static int mcast_mcu_init_pre_leave(struct mcu_state_notifier *notifier)
++struct mcast_grp_snap {
++	u8 id;
++	struct npu_mcast_grp_params params;
++};
++
++static void mtk_npu_mcast_ser_replay_work_fn(struct work_struct *work)
+ {
++	static const unsigned int backoff_ms[] = { 200, 500, 1000, 2000, 5000 };
++	struct npu_mcast_bss_params *bss_snap = NULL;
++	struct mcast_grp_snap *grp_snap = NULL;
++	u32 bss_cnt = 0, grp_cnt = 0, i, retries;
+ 	unsigned long flags;
+ 	u8 mac[ETH_ALEN];
+ 	bool mac_valid;
+ 	int ret;
+-	u32 i;
++
++	if (READ_ONCE(mcast.deinit) || !atomic_read(&mcast.ser_in_progress))
++		return;
++
++	if (!mtk_npu_mcu_freerun_ready()) {
++		ret = -EAGAIN;
++		goto retry;
++	}
+ 
+ 	ret = mtk_npu_mcast_tbl_ofs_init();
+ 	if (ret) {
+ 		NPU_NOTICE("SER recovery: mcast tbl_ofs re-init failed: %d\n", ret);
+-		goto out;
++		goto retry;
+ 	}
+ 
+ 	ret = mtk_npu_mcast_statistic_init();
+-	if (ret)
++	if (ret) {
+ 		NPU_NOTICE("SER recovery: mcast statistic_ofs re-init failed: %d\n", ret);
++		goto retry;
++	}
+ 
+-	spin_lock_irqsave(&mcast.stat_lock, flags);
+-	memset(mcast.prev_grp_pkts, 0, sizeof(mcast.prev_grp_pkts));
+-	memset(mcast.prev_cli_pkts, 0, sizeof(mcast.prev_cli_pkts));
+-	memset(&mcast_statistic, 0, sizeof(mcast_statistic));
+-	memcpy(mac, mcast.mac_saddr_cfg, ETH_ALEN);
+-	mac_valid = mcast.mac_saddr_valid;
+-	spin_unlock_irqrestore(&mcast.stat_lock, flags);
+-
+-	atomic_set(&mcast.ser_in_progress, 0);
++	bss_snap = kcalloc(NPU_MCAST_BSS_TBL_IDX_MAX, sizeof(*bss_snap),
++			   GFP_KERNEL);
++	grp_snap = kcalloc(NPU_MCAST_TBL_IDX_MAX, sizeof(*grp_snap),
++			   GFP_KERNEL);
++	if (!bss_snap || !grp_snap) {
++		ret = -ENOMEM;
++		goto retry;
++	}
+ 
+ 	spin_lock_irqsave(&mcast.bss.lock, flags);
+-	for_each_set_bit(i, mcast.bss.used, NPU_MCAST_BSS_TBL_IDX_MAX) {
+-		ret = mtk_npu_mcast_bss_params_submit(&mcast.bss.tbls[i]);
+-		if (ret == -ETIMEDOUT)
+-			break;
+-	}
++	for_each_set_bit(i, mcast.bss.used, NPU_MCAST_BSS_TBL_IDX_MAX)
++		bss_snap[bss_cnt++] = mcast.bss.tbls[i];
+ 	spin_unlock_irqrestore(&mcast.bss.lock, flags);
+ 
++	for (i = 0; i < bss_cnt; i++) {
++		if (READ_ONCE(mcast.deinit))
++			goto out_free;
++		ret = mtk_npu_mcast_bss_params_submit_raw(&bss_snap[i]);
++		if (ret)
++			goto retry;
++	}
++
+ 	spin_lock_irqsave(&mcast.grp.lock, flags);
+ 	for_each_set_bit(i, mcast.grp.used, NPU_MCAST_TBL_IDX_MAX) {
+ 		struct npu_mcast_grp *grp = &mcast.grp.tbls[i];
+ 
+ 		if (grp->params.client_num > 0 &&
+ 		    grp->params.client_num <= NPU_MCAST_CLIENT_MAX) {
+-			ret = mtk_npu_mcast_grp_params_submit(grp);
+-			if (ret == -ETIMEDOUT)
+-				break;
++			grp_snap[grp_cnt].id = grp->id;
++			grp_snap[grp_cnt].params = grp->params;
++			grp_cnt++;
+ 		}
+ 	}
+ 	spin_unlock_irqrestore(&mcast.grp.lock, flags);
+ 
+-	mtk_npu_mcast_qos_enable(READ_ONCE(mcast.qos_cfg));
+-	mtk_npu_mcast_tid_enable(READ_ONCE(mcast.tid_cfg));
+-	if (mac_valid)
+-		mtk_npu_mcast_mac_saddr_set(mac);
+-	mtk_npu_mcast_statistic_enable(READ_ONCE(mcast.stat_cfg));
+-	mtk_npu_mcast_enable(READ_ONCE(mcast.enabled_cfg));
++	for (i = 0; i < grp_cnt; i++) {
++		if (READ_ONCE(mcast.deinit))
++			goto out_free;
++		ret = mtk_npu_mcast_grp_fw_write_raw(grp_snap[i].id,
++						     &grp_snap[i].params);
++		if (ret)
++			goto retry;
++	}
++
++	spin_lock_irqsave(&mcast.stat_lock, flags);
++	memcpy(mac, mcast.mac_saddr_cfg, ETH_ALEN);
++	mac_valid = mcast.mac_saddr_valid;
++	spin_unlock_irqrestore(&mcast.stat_lock, flags);
++
++	ret = mtk_npu_mcast_qos_enable_raw(READ_ONCE(mcast.qos_cfg));
++	if (ret)
++		goto retry;
++	ret = mtk_npu_mcast_tid_enable_raw(READ_ONCE(mcast.tid_cfg));
++	if (ret)
++		goto retry;
++	if (mac_valid) {
++		ret = mtk_npu_mcast_mac_saddr_set_raw(mac);
++		if (ret)
++			goto retry;
++	}
++	ret = mtk_npu_mcast_statistic_enable_raw(READ_ONCE(mcast.stat_cfg));
++	if (ret)
++		goto retry;
++	ret = mtk_npu_mcast_enable_raw(READ_ONCE(mcast.enabled_cfg));
++	if (ret)
++		goto retry;
+ 
+ 	spin_lock_irqsave(&mcast.stat_lock, flags);
++	memset(mcast.prev_grp_pkts, 0, sizeof(mcast.prev_grp_pkts));
++	memset(mcast.prev_cli_pkts, 0, sizeof(mcast.prev_cli_pkts));
++	memset(&mcast_statistic, 0, sizeof(mcast_statistic));
+ 	mcast.ser_recoveries++;
++	WRITE_ONCE(mcast.ser_replay_retries, 0);
+ 	spin_unlock_irqrestore(&mcast.stat_lock, flags);
+ 
+-out:
++	atomic_set(&mcast.ser_in_progress, 0);
++
++	if (READ_ONCE(mcast.stat_cfg) && !READ_ONCE(mcast.deinit))
++		mod_delayed_work(system_wq, &mcast.stat_work,
++				 msecs_to_jiffies(NPU_MCAST_STAT_POLL_MS));
++	goto out_free;
++
++retry:
++	if (READ_ONCE(mcast.deinit))
++		goto out_free;
++
++	retries = READ_ONCE(mcast.ser_replay_retries);
++	if (retries < NPU_MCAST_SER_RETRY_MAX) {
++		unsigned int delay_ms =
++			backoff_ms[min_t(u32, retries,
++					 ARRAY_SIZE(backoff_ms) - 1)];
++
++		WRITE_ONCE(mcast.ser_replay_retries, retries + 1);
++		mod_delayed_work(system_wq, &mcast.ser_replay_work,
++				 msecs_to_jiffies(delay_ms));
++	} else {
++		NPU_ERR("mcast SER replay exhausted after %u retries (err=%d)\n",
++			retries, ret);
++	}
++
++out_free:
++	kfree(grp_snap);
++	kfree(bss_snap);
++}
++
++static int mcast_mcu_freerun_post_enter(struct mcu_state_notifier *notifier)
++{
++	if (READ_ONCE(mcast.deinit))
++		return 0;
++	if (!atomic_read(&mcast.ser_in_progress))
++		return 0;
++
++	WRITE_ONCE(mcast.ser_replay_retries, 0);
++	mod_delayed_work(system_wq, &mcast.ser_replay_work, 0);
++
+ 	return 0;
+ }
+ 
+@@ -2258,8 +2456,8 @@
+ 	.pre_enter = mcast_mcu_netstop_pre_enter,
+ };
+ 
+-static struct mcu_state_notifier mcast_mcu_init_notifier = {
+-	.pre_leave = mcast_mcu_init_pre_leave,
++static struct mcu_state_notifier mcast_mcu_freerun_notifier = {
++	.post_enter = mcast_mcu_freerun_post_enter,
+ };
+ 
+ static int mtk_npu_mcast_wifi_convert(const struct hnat_wifi_mcast_client *wc,
+@@ -2384,6 +2582,9 @@
+ 	spin_lock_init(&mcast.bss.lock);
+ 	spin_lock_init(&mcast.stat_lock);
+ 	INIT_DELAYED_WORK(&mcast.stat_work, mtk_npu_mcast_stat_work_fn);
++	INIT_DELAYED_WORK(&mcast.ser_replay_work, mtk_npu_mcast_ser_replay_work_fn);
++	WRITE_ONCE(mcast.ser_replay_retries, 0);
++	WRITE_ONCE(mcast.deinit, false);
+ 	atomic_set(&mcast.ser_in_progress, 0);
+ 
+ 	for (i = 0; i < NPU_MCAST_TBL_IDX_MAX; i++) {
+@@ -2413,10 +2614,10 @@
+ 		return ret;
+ 	}
+ 
+-	ret = mtk_npu_mcu_state_notifier_register(MCU_STATE_TYPE_INIT,
+-						  &mcast_mcu_init_notifier);
++	ret = mtk_npu_mcu_state_notifier_register(MCU_STATE_TYPE_FREERUN,
++						  &mcast_mcu_freerun_notifier);
+ 	if (ret) {
+-		NPU_NOTICE("failed to register mcu init notifier: %d\n", ret);
++		NPU_NOTICE("failed to register mcu freerun notifier: %d\n", ret);
+ 		goto err_unreg_netstop;
+ 	}
+ 
+@@ -2440,15 +2641,22 @@
+ 
+ err_disable_mcast:
+ 	WRITE_ONCE(mcast.stat_cfg, false);
++	mtk_npu_mcu_state_notifier_unregister(MCU_STATE_TYPE_FREERUN,
++					      &mcast_mcu_freerun_notifier);
++	mtk_npu_mcu_state_notifier_unregister(MCU_STATE_TYPE_NETSTOP,
++					      &mcast_mcu_netstop_notifier);
++	WRITE_ONCE(mcast.deinit, true);
++	cancel_delayed_work_sync(&mcast.ser_replay_work);
+ 	cancel_delayed_work_sync(&mcast.stat_work);
+ 	mtk_npu_mcast_statistic_enable(false);
+ 	mtk_npu_mcast_enable(false);
+ 	atomic_set(&mcast.ser_in_progress, 1);
+-	mtk_npu_mcu_state_notifier_unregister(MCU_STATE_TYPE_INIT,
+-					      &mcast_mcu_init_notifier);
++	return ret;
++
+ err_unreg_netstop:
+ 	mtk_npu_mcu_state_notifier_unregister(MCU_STATE_TYPE_NETSTOP,
+ 					      &mcast_mcu_netstop_notifier);
++	WRITE_ONCE(mcast.deinit, true);
+ 	return ret;
+ }
+ 
+@@ -2460,12 +2668,14 @@
+ 	hnat_wifi_mcast_bridge_unregister(&npu_wifi_mcast_bridge_ops);
+ 	mtk_npu_hnat_mcast_ops_unregister();
+ 
+-	mtk_npu_mcu_state_notifier_unregister(MCU_STATE_TYPE_INIT,
+-					      &mcast_mcu_init_notifier);
++	mtk_npu_mcu_state_notifier_unregister(MCU_STATE_TYPE_FREERUN,
++					      &mcast_mcu_freerun_notifier);
+ 	mtk_npu_mcu_state_notifier_unregister(MCU_STATE_TYPE_NETSTOP,
+ 					      &mcast_mcu_netstop_notifier);
+ 
++	WRITE_ONCE(mcast.deinit, true);
+ 	WRITE_ONCE(mcast.stat_cfg, false);
++	cancel_delayed_work_sync(&mcast.ser_replay_work);
+ 	cancel_delayed_work_sync(&mcast.stat_work);
+ 
+ 	if (mtk_npu_mcu_alive()) {
+--- a/npu-mcast/sysfs.c
++++ b/npu-mcast/sysfs.c
+@@ -665,28 +665,38 @@
+ 
+ int mtk_npu_mcast_sysfs_init(void)
+ {
++	struct kset *parent = READ_ONCE(npu_kset);
+ 	struct kobject *kobj;
+ 	int ret;
+ 
+-	kobj = kset_find_obj(npu_kset, "net");
++	if (!parent)
++		return -ENOENT;
++
++	kobj = kset_find_obj(parent, "net");
+ 	if (!kobj) {
+ 		NPU_NOTICE("npu/net/ sysfs is not properly installed\n");
+ 		return -ENOENT;
+ 	}
+-	kobject_put(kobj);
+ 
+ 	net_kset = to_kset(kobj);
+ 
+ 	ret = sysfs_create_group(&net_kset->kobj, &mcast_attr_group);
+ 	if (ret) {
+ 		NPU_NOTICE("create npu/net/multicast sysfs failed\n");
++		kobject_put(kobj);
++		net_kset = NULL;
+ 		return ret;
+ 	}
+ 
+-	return ret;
++	return 0;
+ }
+ 
+ void mtk_npu_mcast_sysfs_deinit(void)
+ {
++	if (!net_kset)
++		return;
++
+ 	sysfs_remove_group(&net_kset->kobj, &mcast_attr_group);
++	kobject_put(&net_kset->kobj);
++	net_kset = NULL;
+ }
+--- a/npu-mcast/procfs.c
++++ b/npu-mcast/procfs.c
+@@ -210,6 +210,9 @@
+ {
+ 	struct proc_dir_entry *entry;
+ 
++	if (!npu_proc_root)
++		return -ENOENT;
++
+ 	mcast_proc_root = proc_mkdir("multicast", npu_proc_root);
+ 	if (!mcast_proc_root)
+ 		return -ENOMEM;
+@@ -244,15 +247,21 @@
+ 
+ err_rm_mcast_dir:
+ 	remove_proc_entry("multicast", npu_proc_root);
++	mcast_proc_root = NULL;
+ 
+ 	return -ENOMEM;
+ }
+ 
+ void mtk_npu_mcast_procfs_deinit(void)
+ {
++	if (!mcast_proc_root)
++		return;
++
+ 	remove_proc_entry("summary", mcast_proc_root);
+ 	remove_proc_entry("statistic", mcast_proc_root);
+ 	remove_proc_entry("bss", mcast_proc_root);
+ 	remove_proc_entry("group", mcast_proc_root);
+-	remove_proc_entry("multicast", npu_proc_root);
++	if (npu_proc_root)
++		remove_proc_entry("multicast", npu_proc_root);
++	mcast_proc_root = NULL;
+ }
+--- a/npu-ocd.c
++++ b/npu-ocd.c
+@@ -388,7 +388,7 @@
+ 	return platform_driver_register(&mtk_npu_ocd_driver);
+ }
+ 
+-void __exit mtk_npu_ocd_exit(void)
++void mtk_npu_ocd_exit(void)
+ {
+ 	platform_driver_unregister(&mtk_npu_ocd_driver);
+ }

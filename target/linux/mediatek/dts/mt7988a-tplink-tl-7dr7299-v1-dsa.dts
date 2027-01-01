@@ -1,0 +1,158 @@
+// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
+/*
+ * Copyright (C) 2026 Tianling Shen <cnsztl@immortalwrt.org>
+ */
+
+/dts-v1/;
+#include "mt7988a-tplink-tl-7dr7299-v1.dts"
+
+/ {
+	model = "TP-Link TL-7DR7299 v1 (DSA)";
+	compatible = "tplink,tl-7dr7299-v1-dsa", "mediatek,mt7988a";
+};
+
+&switch {
+	dsa,member = <0 0>;
+};
+
+&mdio_bus {
+	/delete-node/ rtl837x-gsw@1d;
+
+	switch1: switch@1d {
+		compatible = "realtek,rtl8372n";
+		reg = <29>;
+		reset-gpios = <&pio 57 GPIO_ACTIVE_LOW>;
+		dsa,member = <1 0>;
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			port@3 {
+				reg = <3>;
+				label = "cpu";
+				ethernet = <&gmac2>;
+				dsa-tag-protocol = "rtl8_4";
+				phy-mode = "10gbase-r";
+
+				fixed-link {
+					speed = <10000>;
+					full-duplex;
+				};
+			};
+
+			port@4 {
+				reg = <4>;
+				label = "lan3";
+				phy-mode = "internal";
+				phy-handle = <&internal_phy1>;
+
+				leds {
+					#address-cells = <1>;
+					#size-cells = <0>;
+
+					led@0 {
+						reg = <0>;
+						led-pin = <3>;
+						color = <LED_COLOR_ID_GREEN>;
+						function = LED_FUNCTION_LAN;
+						default-state = "off";
+					};
+				};
+			};
+
+			port@5 {
+				reg = <5>;
+				label = "lan4";
+				phy-mode = "internal";
+				phy-handle = <&internal_phy2>;
+
+				leds {
+					#address-cells = <1>;
+					#size-cells = <0>;
+
+					led@0 {
+						reg = <0>;
+						led-pin = <6>;
+						color = <LED_COLOR_ID_GREEN>;
+						function = LED_FUNCTION_LAN;
+						default-state = "off";
+					};
+				};
+			};
+
+			port@6 {
+				reg = <6>;
+				label = "lan5";
+				phy-mode = "internal";
+				phy-handle = <&internal_phy3>;
+
+				leds {
+					#address-cells = <1>;
+					#size-cells = <0>;
+
+					led@0 {
+						reg = <0>;
+						led-pin = <10>;
+						color = <LED_COLOR_ID_GREEN>;
+						function = LED_FUNCTION_LAN;
+						default-state = "off";
+					};
+				};
+			};
+
+			port@7 {
+				reg = <7>;
+				label = "lan6";
+				phy-mode = "internal";
+				phy-handle = <&internal_phy4>;
+
+				leds {
+					#address-cells = <1>;
+					#size-cells = <0>;
+
+					led@0 {
+						reg = <0>;
+						led-pin = <18>;
+						color = <LED_COLOR_ID_GREEN>;
+						function = LED_FUNCTION_LAN;
+						default-state = "off";
+					};
+				};
+			};
+
+			port@8 {
+				reg = <8>;
+				label = "lan7";
+				sfp = <&sfp0>;
+				phy-mode = "10gbase-r";
+				managed = "in-band-status";
+			};
+		};
+
+		mdio {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			internal_phy1: phy@4 {
+				compatible = "ethernet-phy-ieee802.3-c45";
+				reg = <4>;
+			};
+
+			internal_phy2: phy@5 {
+				compatible = "ethernet-phy-ieee802.3-c45";
+				reg = <5>;
+			};
+
+			internal_phy3: phy@6 {
+				compatible = "ethernet-phy-ieee802.3-c45";
+				reg = <6>;
+			};
+
+			internal_phy4: phy@7 {
+				compatible = "ethernet-phy-ieee802.3-c45";
+				reg = <7>;
+			};
+		};
+	};
+};

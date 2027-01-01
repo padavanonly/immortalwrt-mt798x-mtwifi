@@ -1,0 +1,97 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH 11/11] rtl837x-dsa: keep VLAN_EGR_KEEP matrix symmetric under vlan_filtering
+
+Maintain VLAN_EGR_KEEP(cpu, user) == (!pvid_enabled[cpu] && !vlan_filtering[user])
+across all port transitions: clear/restore cpu->user keep bits with rollback
+in rtl8372n_port_vlan_filtering() using the CPU PVID state, and prevent
+rtl8372n_vlan_matrix_update() from re-enabling keep bits from a CPU port
+toward any user port that currently has vlan_filtering enabled.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+
+--- a/src/rtl8372n.c
++++ b/src/rtl8372n.c
+@@ -706,6 +706,14 @@
+ 
+ 	lockdep_assert_held(&priv->vlan_lock);
+ 	dsa_switch_for_each_available_port(dp, ds) {
++		bool port_enable = enable;
++
++		if (matrix->set == rtl837x_vlan_port_set_egress_vlan_keep &&
++		    dsa_is_cpu_port(ds, port) &&
++		    dsa_is_user_port(ds, dp->index) &&
++		    dsa_port_is_vlan_filtering(dp))
++			port_enable = false;
++
+ 		if (matrix->set == rtl837x_vlan_port_set_egress_vlan_keep)
+ 			ret = rtl837x_vlan_port_get_egress_vlan_keep_mbr(priv, dp->index,
+ 									&members);
+@@ -717,11 +725,11 @@
+ 
+ 		if (members & BIT(port))
+ 			matrix->previous |= BIT(dp->index);
+-		if (!!(members & BIT(port)) == enable)
++		if (!!(members & BIT(port)) == port_enable)
+ 			continue;
+ 
+ 		matrix->changed |= BIT(dp->index);
+-		ret = matrix->set(priv, port, dp->index, enable);
++		ret = matrix->set(priv, port, dp->index, port_enable);
+ 		if (ret)
+ 			return ret;
+ 	}
+@@ -1981,6 +1989,7 @@
+ 	enum rtl837x_vlan_egress_mode prev_mode, mode;
+ 	struct realtek_priv *priv = ds->priv;
+ 	struct rtl8372n *chip_data = priv->chip_data;
++	u32 cpu_keep_prev = 0, cpu_keep_changed = 0;
+ 	bool prev_filtering, pvid;
+ 	int ret;
+ 
+@@ -2021,11 +2030,46 @@
+ 		if (ret)
+ 			goto undo_keep;
+ 	}
++	if (dsa_is_user_port(ds, port)) {
++		struct dsa_port *cpu_dp;
++
++		ret = rtl837x_vlan_port_get_egress_vlan_keep_mbr(priv, port,
++								 &cpu_keep_prev);
++		if (ret)
++			goto undo_keep;
++		dsa_switch_for_each_cpu_port(cpu_dp, ds) {
++			bool want_keep = !vlan_filtering &&
++					 !chip_data->pvid_enabled[cpu_dp->index];
++
++			if (!!(cpu_keep_prev & BIT(cpu_dp->index)) == want_keep)
++				continue;
++			cpu_keep_changed |= BIT(cpu_dp->index);
++			ret = rtl837x_vlan_port_set_egress_vlan_keep(priv, cpu_dp->index,
++								     port, want_keep);
++			if (ret)
++				goto undo_cpu_keep;
++		}
++	}
+ 	ret = rtl837x_vlan_port_set_vlan_egress_mode(priv, port, mode);
+ 	if (!ret)
+ 		goto out;
+ 
+ 	rtl837x_vlan_port_set_vlan_egress_mode(priv, port, prev_mode);
++undo_cpu_keep:
++	if (cpu_keep_changed) {
++		struct dsa_port *cpu_dp;
++
++		dsa_switch_for_each_cpu_port(cpu_dp, ds) {
++			if (!(cpu_keep_changed & BIT(cpu_dp->index)))
++				continue;
++			if (rtl837x_vlan_port_set_egress_vlan_keep(
++					priv, cpu_dp->index, port,
++					!!(cpu_keep_prev & BIT(cpu_dp->index))))
++				dev_warn_ratelimited(priv->dev,
++						     "VLAN rollback failed for %d -> %d\n",
++						     cpu_dp->index, port);
++		}
++	}
+ undo_keep:
+ 	rtl8372n_vlan_matrix_restore(priv, port, &keep);
+ undo_frame:

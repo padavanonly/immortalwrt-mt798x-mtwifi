@@ -1,0 +1,205 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 16:30:00 +0800
+Subject: [PATCH] mt_wifi: harden PMK, WPS, WNM, and FT-KDP bounds
+
+Reject personal-network 4-way Msg2 PTK derivation when the configured PMK
+is all zeros (covering WPA1-PSK, WPA2-PSK, WPA2-PSK-SHA256, FT-PSK, and
+SAE), tighten AP WPS association gating to require an active WPS session
+without an RSNIE (snapshotting session state before cancelling EapolTimer
+and removing the unconditional cfg80211 bypass), add uint16 overflow and
+per-report-type length bounds in WNM event handling, and bound FT-KDP
+event payloads against buffer and signal structure capacities.
+
+Co-authored-by: padavanonly <padavanonly@github.com>
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+diff --git a/mt_wifi/embedded/ap/ap_ftkd.c b/mt_wifi/embedded/ap/ap_ftkd.c
+--- a/mt_wifi/embedded/ap/ap_ftkd.c
++++ b/mt_wifi/embedded/ap/ap_ftkd.c
+@@ -302,6 +302,13 @@ VOID TYPE_FUNC FT_KDP_EventInform(
+ 				 "ap_ftkd> Invalid ApIdx (%u)!\n", ApIdx);
+ 		return;
+ 	}
++	if (ApIdx >= MAX_MBSSID_NUM(pAd) || (EventLen && !pEvent) ||
++	    sizeof(EvtHdr) + EventLen > sizeof(pFtKdp->Content))
++		return;
++#ifdef FT_KDP_FUNC_SOCK_COMM
++	if (RT_SIGNAL_STRUC_HDR_SIZE + sizeof(EvtHdr) + EventLen + 2 > sizeof(RT_SIGNAL_STRUC))
++		return;
++#endif
+ 
+ #ifndef FT_KDP_FUNC_SOCK_COMM
+ 	if (CHECK_PID_LEGALITY(pObj->IappPid)) {
+diff --git a/mt_wifi/embedded/common/wnm.c b/mt_wifi/embedded/common/wnm.c
+--- a/mt_wifi/embedded/common/wnm.c
++++ b/mt_wifi/embedded/common/wnm.c
+@@ -51,7 +51,8 @@ void wext_send_btm_query_event_newapi(PNET_DEV net_dev, const char *peer_mac_add
+ 
+ 	if (!net_dev || !peer_mac_addr ||
+ 	    (!btm_query && btm_query_len > 0) ||
+-	    btm_query_len > MAX_MGMT_PKT_LEN)
++	    btm_query_len > MAX_MGMT_PKT_LEN ||
++	    btm_query_len > 0xffff - (sizeof(struct wnm_event) + sizeof(struct btm_query_data)))
+ 		return;
+ 
+ 	buflen = sizeof(struct wnm_event) + sizeof(struct btm_query_data) + btm_query_len;
+@@ -93,7 +94,8 @@ void wext_send_btm_query_event(PNET_DEV net_dev, const char *peer_mac_addr,
+ 
+ 	if (!net_dev || !peer_mac_addr ||
+ 	    (!btm_query && btm_query_len > 0) ||
+-	    btm_query_len > MAX_MGMT_PKT_LEN)
++	    btm_query_len > MAX_MGMT_PKT_LEN ||
++	    btm_query_len > 0xffff - sizeof(*query_data))
+ 		return;
+ 
+ 	buflen = sizeof(*query_data) + btm_query_len;
+@@ -148,7 +150,8 @@ void SendWNMNotifyEvent(PNET_DEV net_dev, const char *peer_mac_addr,
+ 
+ 	if (!net_dev || !peer_mac_addr ||
+ 	    (!wnm_req && wnm_req_len > 0) ||
+-	    wnm_req_len > MAX_MGMT_PKT_LEN)
++	    wnm_req_len > MAX_MGMT_PKT_LEN ||
++	    wnm_req_len > 0xffff - sizeof(*req_data))
+ 		return;
+ 
+ 	buflen = sizeof(*req_data) + wnm_req_len;
+@@ -182,7 +185,8 @@ void wext_send_btm_cfm_event_newapi(PNET_DEV net_dev, const char *peer_mac_addr,
+ 
+ 	if (!net_dev || !peer_mac_addr ||
+ 	    (!btm_rsp && btm_rsp_len > 0) ||
+-	    btm_rsp_len > MAX_MGMT_PKT_LEN)
++	    btm_rsp_len > MAX_MGMT_PKT_LEN ||
++	    btm_rsp_len > 0xffff - (sizeof(struct wnm_event) + sizeof(*rsp_data)))
+ 		return;
+ 
+ 	buflen = sizeof(struct wnm_event) + sizeof(*rsp_data) + btm_rsp_len;
+@@ -221,7 +225,8 @@ void wext_send_btm_cfm_event(PNET_DEV net_dev, const char *peer_mac_addr,
+ 
+ 	if (!net_dev || !peer_mac_addr ||
+ 	    (!btm_rsp && btm_rsp_len > 0) ||
+-	    btm_rsp_len > MAX_MGMT_PKT_LEN)
++	    btm_rsp_len > MAX_MGMT_PKT_LEN ||
++	    btm_rsp_len > 0xffff - sizeof(*rsp_data))
+ 		return;
+ 
+ 	buflen = sizeof(*rsp_data) + btm_rsp_len;
+@@ -1502,6 +1507,11 @@ static BOOLEAN receive_event_report(IN PRTMP_ADAPTER pAd, IN MLME_QUEUE_ELEM * E
+ {
+ 	struct _FRAME_WNM_EVT_REPORT *frame = (struct _FRAME_WNM_EVT_REPORT *)Elem->Msg;
+ 
++	if (!Elem || !Elem->wdev ||
++	    Elem->MsgLen < offsetof(struct _FRAME_WNM_EVT_REPORT, TSF))
++		return FALSE;
++	if (offsetof(struct _FRAME_WNM_EVT_REPORT, EvtToken) + frame->Length > Elem->MsgLen)
++		return FALSE;
+ 	if (parse_measurement_ie(frame->Length) == FALSE) {
+ 		MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_WNM, DBG_LVL_ERROR,
+ 				"Event Report length incorrect. Abort parsing\n");
+@@ -1513,11 +1523,15 @@ static BOOLEAN receive_event_report(IN PRTMP_ADAPTER pAd, IN MLME_QUEUE_ELEM * E
+ 		if (frame->EvtToken == 0) { /* sent autonomously */
+ #ifdef DOT11_HE_AX
+ 			if (frame->EvtStatus == STATUS_SUCCESSFUL) {
+-				if (frame->EvtType == BSS_COLOR_COLLISION) {
++				if (frame->EvtType == BSS_COLOR_COLLISION &&
++				    offsetof(struct _FRAME_WNM_EVT_REPORT, EvtToken) + frame->Length >=
++				    sizeof(*frame)) {
+ 					bss_color_parse_collision_report(Elem->wdev, frame->EvtReport);
+ 				}
+ 
+-				if (frame->EvtType == BSS_COLOR_INUSE) {
++				if (frame->EvtType == BSS_COLOR_INUSE &&
++				    offsetof(struct _FRAME_WNM_EVT_REPORT, EvtToken) + frame->Length >=
++				    offsetof(struct _FRAME_WNM_EVT_REPORT, EvtReport) + 1) {
+ 					bss_color_parse_inuse_report(Elem->wdev, frame->EvtReport);
+ 				}
+ 			}
+@@ -2921,7 +2935,11 @@ enum BTM_STATE BTMPeerCurrentState(
+ void PeerWNMAction(IN PRTMP_ADAPTER pAd,
+ 				   IN MLME_QUEUE_ELEM * Elem)
+ {
+-	UCHAR Action = Elem->Msg[LENGTH_802_11 + 1];
++	UCHAR Action;
++
++	if (!Elem || Elem->MsgLen < LENGTH_802_11 + 2)
++		return;
++	Action = Elem->Msg[LENGTH_802_11 + 1];
+ 
+ 	switch (Action) {
+ #ifdef CONFIG_AP_SUPPORT
+diff --git a/mt_wifi/embedded/fsm/ap_mgmt_assoc.c b/mt_wifi/embedded/fsm/ap_mgmt_assoc.c
+--- a/mt_wifi/embedded/fsm/ap_mgmt_assoc.c
++++ b/mt_wifi/embedded/fsm/ap_mgmt_assoc.c
+@@ -736,7 +736,8 @@ static USHORT APBuildAssociation
+ 		{
+ #ifdef WSC_AP_SUPPORT
+ 
+-			if (pEntry->bWscCapable == FALSE)
++			if (!pEntry->bWscCapable || ie_list->RSNIE_Len ||
++			    !ap_wps_assoc_session_active(&wdev->WscControl))
+ #endif /* WSC_AP_SUPPORT */
+ 			{
+ 				/* check the validity of the received RSNIE */
+@@ -1267,11 +1268,9 @@ static BOOLEAN PeerAssocReqCmmSanity
+ 
+ 			if ((eid_ptr->Len >= 4) && NdisEqualMemory(eid_ptr->Octet, WPS_OUI, 4)) {
+ #ifdef WSC_AP_SUPPORT
+-				if (ap_wps_assoc_session_active(&pAd->ApCfg.MBSSID[pEntry->func_tb_idx].wdev.WscControl))
++				if (pEntry && pEntry->func_tb_idx < pAd->ApCfg.BssidNum &&
++				    ap_wps_assoc_session_active(&pAd->ApCfg.MBSSID[pEntry->func_tb_idx].wdev.WscControl))
+ 					ie_lists->bWscCapable = TRUE;
+-#ifdef RT_CFG80211_SUPPORT
+-				ie_lists->bWscCapable = TRUE;
+-#endif
+ #endif /* WSC_AP_SUPPORT */
+ 				break;
+ 			}
+@@ -2145,6 +2144,8 @@ static VOID ap_cmm_peer_assoc_req_action(
+ 	else
+ #endif /* WSC_V2_SUPPORT */
+ 	{
++		BOOLEAN wps_active = ap_wps_assoc_session_active(wsc_ctrl);
++
+ 		if (pEntry->func_tb_idx < pAd->ApCfg.BssidNum) {
+ 			if (MAC_ADDR_EQUAL(pEntry->Addr, wsc_ctrl->EntryAddr)) {
+ 				BOOLEAN Cancelled;
+@@ -2157,8 +2158,14 @@ static VOID ap_cmm_peer_assoc_req_action(
+ 
+ 		if ((ie_list->RSNIE_Len == 0) &&
+ 			(IS_AKM_WPA_CAPABILITY_Entry(wdev)) &&
+-			ap_wps_assoc_session_active(wsc_ctrl))
++			wps_active)
+ 			pEntry->bWscCapable = TRUE;
++
++		/* An RSN association must always follow normal security negotiation. */
++		if (ie_list->RSNIE_Len || !wps_active) {
++			ie_list->bWscCapable = FALSE;
++			pEntry->bWscCapable = FALSE;
++		}
+ 	}
+ 
+ #endif /* WSC_AP_SUPPORT */
+diff --git a/mt_wifi/embedded/security/cmm_wpa.c b/mt_wifi/embedded/security/cmm_wpa.c
+--- a/mt_wifi/embedded/security/cmm_wpa.c
++++ b/mt_wifi/embedded/security/cmm_wpa.c
+@@ -6420,6 +6420,21 @@ VOID PeerPairMsg2Action(
+ 	}
+ #endif /* OCE_FILS_SUPPORT */
+ 
++	/* Never derive a personal-network PTK from an empty PMK slot. */
++	if (IS_AKM_WPA1PSK(pSecConfig->AKMMap) ||
++	    IS_AKM_WPA2PSK(pSecConfig->AKMMap) ||
++	    IS_AKM_WPA2PSK_SHA256(pSecConfig->AKMMap) ||
++	    IS_AKM_FT_WPA2PSK(pSecConfig->AKMMap) ||
++	    IS_AKM_SAE(pSecConfig->AKMMap)) {
++		UINT n;
++		UCHAR present = 0;
++
++		for (n = 0; n < LEN_PMK; n++)
++			present |= pSecConfig->PMK[n];
++		if (!present)
++			return;
++	}
++
+ 	/* Store SNonce*/
+ 	NdisMoveMemory(pHandshake4Way->SNonce, pReceiveEapol->KeyDesc.KeyNonce, LEN_KEY_DESC_NONCE);
+ 

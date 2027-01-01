@@ -1,0 +1,1397 @@
+--- a/inc/npu/misc.h
++++ b/inc/npu/misc.h
+@@ -10,6 +10,7 @@
+ 
+ #include <linux/platform_device.h>
+ 
++#include "mtk_eth_reset.h"
+ #include "npu/npu.h"
+ 
+ #define DFS_SCALE_MIN			(1)
+@@ -28,6 +29,15 @@
+ #define NPU_MOD_FLAG_ACK_PRIO		BIT(0)
+ #define NPU_MOD_FLAG_ANTIFLOOD		BIT(1)
+ #define NPU_MOD_FLAG_RING5_ACTIVE	BIT(2)
++#define NPU_MOD_FLAG_RTL84_PROBE	BIT(3)
++#define NPU_MOD_FLAG_RTL84_TX		BIT(4)
++#define NPU_MOD_FLAG_RTL84_RX		BIT(5)
++#define NPU_MOD_FLAG_RTL84_ANY		(NPU_MOD_FLAG_RTL84_PROBE | \
++					 NPU_MOD_FLAG_RTL84_TX | \
++					 NPU_MOD_FLAG_RTL84_RX)
++#define NPU_MOD_FLAG_POLICY_MASK	(NPU_MOD_FLAG_ACK_PRIO | \
++					 NPU_MOD_FLAG_ANTIFLOOD | \
++					 NPU_MOD_FLAG_RTL84_ANY)
+ 
+ enum misc_cmd_type {
+ 	MISC_CMD_TYPE_NULL,
+@@ -58,9 +68,26 @@
+ int mtk_npu_misc_set_fw_log_level(enum npu_fw_log_level level);
+ enum npu_fw_log_level mtk_npu_misc_get_fw_log_level(enum core_id core);
+ struct mailbox_msg;
++
+ int mtk_npu_misc_mod_probe(enum core_id core, u32 cmd, u32 arg1, u32 arg2,
+ 			   struct mailbox_msg *resp);
++int mtk_npu_mod_ring5_probe(enum core_id core, u32 cmd, u32 arg1, u32 arg2,
++			    struct mailbox_msg *resp);
+ int mtk_npu_mod_sync_flag(u32 flag_bit, u32 param_val, bool enable);
++int mtk_npu_mod_update_flags(u32 mask, u32 value, u32 *confirmed);
++int mtk_npu_mod_update_flags_epoch(u32 provider_id, u32 reset_epoch,
++				   u32 mask, u32 value, u32 *confirmed,
++				   bool require_ready);
++void mtk_npu_mod_get_sync_state(bool *applied_valid, int *last_sync_err,
++				int *last_rb_err);
++int mtk_npu_mod_get_snapshot(struct mtk_npu_mod_snapshot *out);
++int mtk_npu_mod_get_rtl84_err_stats(u32 *disabled, u32 *bad_buf,
++				    u32 *headroom, u32 *length);
++int mtk_npu_mod_get_rtl84_err_stats_v2(u32 *disabled, u32 *bad_buf,
++				       u32 *headroom, u32 *length,
++				       u32 *valid_mask);
++int mtk_npu_rtl84_register_event_cb(void (*cb)(enum mtk_npu_rtl84_event ev));
++void mtk_npu_rtl84_unregister_event_cb(void (*cb)(enum mtk_npu_rtl84_event ev));
+ int mtk_npu_misc_init(struct platform_device *pdev);
+ void mtk_npu_misc_deinit(struct platform_device *pdev);
+ #endif /* _NPU_MISC_H_ */
+--- a/misc.c
++++ b/misc.c
+@@ -5,8 +5,10 @@
+  * Author: Alvin Kuo <alvin.kuo@mediatek.com>
+  */
+ 
++#include <linux/atomic.h>
+ #include <linux/errno.h>
+ #include <linux/mutex.h>
++#include <linux/spinlock.h>
+ #include <linux/string.h>
+ 
+ #include "npu/internal.h"
+@@ -24,6 +26,34 @@
+ 		[CORE_OFFLOAD_3] = MBOX_SEND_OFFLOAD_DEV(3, MISC),
+ };
+ 
++static DEFINE_MUTEX(mod_sync_lock);
++/* Leaf lock strictly protecting lifecycle, epoch, ABI cache, and status fields. */
++static DEFINE_SPINLOCK(mod_sync_state_lock);
++static atomic_t mod_sync_provider_seq = ATOMIC_INIT(0);
++
++static u32 mod_sync_provider_id;
++static u32 mod_sync_reset_epoch;
++static u32 mod_sync_fw_abi_ver;
++static bool mod_sync_deinit = true;
++static bool mod_sync_ready;
++static bool mod_sync_need_ready_event;
++static bool mod_sync_applied_valid;
++static int mod_sync_last_sync_err;
++static int mod_sync_last_rb_err;
++static bool mod_sync_rtl84_allowed;
++static bool mod_sync_rtl84_dirty;
++static bool mod_sync_need_replay;
++
++static u32 mod_sync_desired_flags;
++static u32 mod_sync_applied_flags;
++static u32 mod_sync_desired_ack_qid = 13;
++static u32 mod_sync_desired_antiflood_pps = 1000;
++static bool mod_sync_touched;
++
++static DEFINE_SPINLOCK(rtl84_event_cb_lock);
++static void (*rtl84_event_cb)(enum mtk_npu_rtl84_event ev);
++static mtk_npu_rtl84_event_cb_t rtl84_event_cb_v2;
++
+ int mtk_npu_misc_set_dfs_scale(u8 dfs_scale)
+ {
+ 	struct mailbox_msg msg = {
+@@ -31,27 +61,34 @@
+ 		.msg2 = dfs_scale
+ 	};
+ 	enum core_id core;
+-	int ret;
++	int ret, first_err = 0;
+ 
+ 	if (dfs_scale > DFS_SCALE_MAX || dfs_scale < DFS_SCALE_MIN)
+ 		return -EINVAL;
++	if (READ_ONCE(mod_sync_deinit))
++		return -ENODEV;
++	if (!mtk_npu_mcu_alive())
++		return -EAGAIN;
+ 
+ 	/* send to core mgmt */
+ 	ret = mbox_send_msg_no_wait(&mgmt_send_mbox_dev, &msg);
+-	/* TODO: error handle? */
+-	if (ret)
++	if (ret) {
+ 		NPU_ERR("core mgmt DFS control failed: %d\n", ret);
++		first_err = ret;
++	}
+ 
+ 	/* send to core offload */
+ 	for (core = CORE_OFFLOAD_0; core < CORE_OFFLOAD_NUM; core++) {
+ 		ret = mbox_send_msg_no_wait(&offload_send_mbox_dev[core], &msg);
+-		/* TODO: error handle? */
+-		if (ret)
++		if (ret) {
+ 			NPU_ERR("core offload%u DFS control failed: %d\n",
+ 				 core, ret);
++			if (!first_err)
++				first_err = ret;
++		}
+ 	}
+ 
+-	return ret;
++	return first_err;
+ }
+ 
+ int mtk_npu_misc_set_ppe_num(void)
+@@ -61,17 +98,27 @@
+ 		.msg2 = mtk_npu_netsys_ppe_get_num(),
+ 	};
+ 	enum core_id core;
+-	int ret;
++	int ret, first_err = 0;
++
++	if (READ_ONCE(mod_sync_deinit))
++		return -ENODEV;
++	if (!mtk_npu_mcu_alive())
++		return -EAGAIN;
+ 
+ 	for (core = CORE_OFFLOAD_0; core < CORE_OFFLOAD_NUM; core++) {
++		/* Note: stock SET_PPE_NUM uses no-wait mailbox send; enqueue
++		 * success confirms submission only, not firmware readback.
++		 */
+ 		ret = mbox_send_msg_no_wait(&offload_send_mbox_dev[core], &msg);
+-		/* TODO: error handle? */
+-		if (ret)
++		if (ret) {
+ 			NPU_ERR("core offload%u set PPE num failed: %d\n",
+ 				 core, ret);
++			if (!first_err)
++				first_err = ret;
++		}
+ 	}
+ 
+-	return ret;
++	return first_err;
+ }
+ EXPORT_SYMBOL(mtk_npu_misc_set_ppe_num);
+ 
+@@ -82,29 +129,42 @@
+ 		.msg2 = level,
+ 	};
+ 	enum core_id core;
+-	int ret;
++	int ret, first_err = 0;
+ 
+ 	if (level >= __NPU_FW_LOG_LEVEL_MAX)
+ 		return -EINVAL;
++	if (READ_ONCE(mod_sync_deinit))
++		return -ENODEV;
++	if (!mtk_npu_mcu_alive())
++		return -EAGAIN;
+ 
+ 	ret = mbox_send_msg_no_wait(&mgmt_send_mbox_dev, &msg);
+-	if (ret)
++	if (ret) {
+ 		NPU_ERR("core mgmt configure log level failed: %d\n", ret);
++		first_err = ret;
++	}
+ 
+ 	for (core = CORE_OFFLOAD_0; core < CORE_OFFLOAD_NUM; core++) {
+ 		ret = mbox_send_msg_no_wait(&offload_send_mbox_dev[core], &msg);
+-		if (ret)
++		if (ret) {
+ 			NPU_ERR("core offload%u configure log level failed: %d\n", core, ret);
++			if (!first_err)
++				first_err = ret;
++		}
+ 	}
+ 
+-	return ret;
++	return first_err;
+ }
+ 
+ static void mtk_npu_fw_log_level_mbox_callback(void *priv, struct mailbox_msg *msg)
+ {
+ 	enum npu_fw_log_level *level = priv;
+ 
+-	*level = msg->msg1;
++	if (!level || !msg)
++		return;
++
++	*level = (msg->msg1 < __NPU_FW_LOG_LEVEL_MAX) ?
++		 msg->msg1 : NPU_FW_LOG_LEVEL_NONE;
+ }
+ 
+ enum npu_fw_log_level mtk_npu_misc_get_fw_log_level(enum core_id core)
+@@ -117,6 +177,8 @@
+ 
+ 	if (core >= CORE_MAX)
+ 		return NPU_FW_LOG_LEVEL_NONE;
++	if (READ_ONCE(mod_sync_deinit) || !mtk_npu_mcu_alive())
++		return NPU_FW_LOG_LEVEL_NONE;
+ 
+ 	if (core == CORE_MGMT)
+ 		ret = mbox_send_msg(&mgmt_send_mbox_dev, &msg,
+@@ -185,8 +247,10 @@
+ 		return -EACCES;
+ 	}
+ 
+-	if (!mtk_npu_mcu_alive())
++	if (READ_ONCE(mod_sync_deinit))
+ 		return -ENODEV;
++	if (!mtk_npu_mcu_alive())
++		return -EAGAIN;
+ 
+ 	memset(resp, 0, sizeof(*resp));
+ 
+@@ -201,11 +265,189 @@
+ 	return -EINVAL;
+ }
+ 
+-static DEFINE_MUTEX(mod_sync_lock);
+-static u32 mod_sync_desired_flags;
+-static u32 mod_sync_desired_ack_qid = 13;
+-static u32 mod_sync_desired_antiflood_pps = 1000;
+-static bool mod_sync_touched;
++int mtk_npu_mod_ring5_probe(enum core_id core, u32 cmd, u32 arg1, u32 arg2,
++			    struct mailbox_msg *resp)
++{
++	unsigned long flags;
++	bool deinit;
++	int ret;
++
++	if (cmd < MISC_CMD_TYPE_MOD_RING5_INIT ||
++	    cmd > MISC_CMD_TYPE_MOD_RING5_RESET)
++		return -EINVAL;
++
++	mutex_lock(&mod_sync_lock);
++	spin_lock_irqsave(&mod_sync_state_lock, flags);
++	deinit = mod_sync_deinit;
++	spin_unlock_irqrestore(&mod_sync_state_lock, flags);
++	if (deinit) {
++		mutex_unlock(&mod_sync_lock);
++		return -ENODEV;
++	}
++
++	ret = mtk_npu_misc_mod_probe(core, cmd, arg1, arg2, resp);
++	mutex_unlock(&mod_sync_lock);
++
++	return ret;
++}
++
++static void mtk_npu_rtl84_emit_event(enum mtk_npu_rtl84_event ev,
++				     u32 provider_id, u32 reset_epoch)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&rtl84_event_cb_lock, flags);
++	if (rtl84_event_cb_v2)
++		rtl84_event_cb_v2(ev, provider_id, reset_epoch);
++	if (rtl84_event_cb)
++		rtl84_event_cb(ev);
++	spin_unlock_irqrestore(&rtl84_event_cb_lock, flags);
++}
++
++static int mtk_npu_rtl84_reg_event_cb_v2(mtk_npu_rtl84_event_cb_t cb)
++{
++	unsigned long flags;
++
++	if (!cb)
++		return -EINVAL;
++	spin_lock_irqsave(&rtl84_event_cb_lock, flags);
++	rtl84_event_cb_v2 = cb;
++	spin_unlock_irqrestore(&rtl84_event_cb_lock, flags);
++	return 0;
++}
++
++static void mtk_npu_rtl84_unreg_event_cb_v2(mtk_npu_rtl84_event_cb_t cb)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&rtl84_event_cb_lock, flags);
++	if (!cb || rtl84_event_cb_v2 == cb)
++		rtl84_event_cb_v2 = NULL;
++	spin_unlock_irqrestore(&rtl84_event_cb_lock, flags);
++}
++
++int mtk_npu_rtl84_register_event_cb(void (*cb)(enum mtk_npu_rtl84_event ev))
++{
++	unsigned long flags;
++
++	if (!cb)
++		return -EINVAL;
++	spin_lock_irqsave(&rtl84_event_cb_lock, flags);
++	rtl84_event_cb = cb;
++	spin_unlock_irqrestore(&rtl84_event_cb_lock, flags);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(mtk_npu_rtl84_register_event_cb);
++
++void mtk_npu_rtl84_unregister_event_cb(void (*cb)(enum mtk_npu_rtl84_event ev))
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&rtl84_event_cb_lock, flags);
++	if (!cb || rtl84_event_cb == cb)
++		rtl84_event_cb = NULL;
++	spin_unlock_irqrestore(&rtl84_event_cb_lock, flags);
++}
++EXPORT_SYMBOL_GPL(mtk_npu_rtl84_unregister_event_cb);
++
++void mtk_npu_mod_get_sync_state(bool *applied_valid, int *last_sync_err,
++				int *last_rb_err)
++{
++	unsigned long flags;
++	bool valid;
++	int sync_err, rb_err;
++
++	spin_lock_irqsave(&mod_sync_state_lock, flags);
++	valid = mod_sync_applied_valid;
++	sync_err = mod_sync_last_sync_err;
++	rb_err = mod_sync_last_rb_err;
++	spin_unlock_irqrestore(&mod_sync_state_lock, flags);
++
++	if (applied_valid)
++		*applied_valid = valid;
++	if (last_sync_err)
++		*last_sync_err = sync_err;
++	if (last_rb_err)
++		*last_rb_err = rb_err;
++}
++EXPORT_SYMBOL_GPL(mtk_npu_mod_get_sync_state);
++
++int mtk_npu_mod_get_snapshot(struct mtk_npu_mod_snapshot *out)
++{
++	unsigned long flags;
++
++	if (!out || out->struct_size < sizeof(*out))
++		return -EINVAL;
++
++	spin_lock_irqsave(&mod_sync_state_lock, flags);
++	out->struct_size = sizeof(*out);
++	out->provider_id = mod_sync_provider_id;
++	out->reset_epoch = mod_sync_reset_epoch;
++	out->fw_abi_ver = mod_sync_fw_abi_ver;
++	out->ready = mod_sync_ready && !mod_sync_deinit && mtk_npu_mcu_alive();
++	out->applied_valid = mod_sync_applied_valid;
++	out->last_sync_err = mod_sync_last_sync_err;
++	out->last_rb_err = mod_sync_last_rb_err;
++	out->deinit = mod_sync_deinit;
++	spin_unlock_irqrestore(&mod_sync_state_lock, flags);
++
++	return 0;
++}
++EXPORT_SYMBOL_GPL(mtk_npu_mod_get_snapshot);
++
++static int mod_sync_check_epoch(u32 start_pid, u32 start_epoch,
++				bool require_ready)
++{
++	unsigned long flags;
++	int ret = 0;
++
++	spin_lock_irqsave(&mod_sync_state_lock, flags);
++	if (mod_sync_deinit)
++		ret = -ENODEV;
++	else if (mod_sync_provider_id != start_pid ||
++		 mod_sync_reset_epoch != start_epoch ||
++		 (require_ready && !mod_sync_ready))
++		ret = -EAGAIN;
++	spin_unlock_irqrestore(&mod_sync_state_lock, flags);
++
++	return ret;
++}
++
++static int mtk_npu_mod_query_fw_abi_locked(u32 start_pid, u32 start_epoch,
++					   bool require_ready, u32 *out_abi)
++{
++	struct mailbox_msg resp = { 0 };
++	unsigned long flags;
++	bool matched;
++	int ret;
++
++	ret = mod_sync_check_epoch(start_pid, start_epoch, require_ready);
++	if (ret)
++		return ret;
++
++	ret = mtk_npu_misc_mod_probe(CORE_OFFLOAD_0, MISC_CMD_TYPE_MOD_STATS,
++				     9, 0, &resp);
++	if (ret)
++		return ret;
++	if (resp.msg1 != 0x4d4f4431u)
++		return -EIO;
++
++	spin_lock_irqsave(&mod_sync_state_lock, flags);
++	matched = !mod_sync_deinit &&
++		  mod_sync_provider_id == start_pid &&
++		  mod_sync_reset_epoch == start_epoch;
++	if (matched)
++		mod_sync_fw_abi_ver = resp.msg3;
++	spin_unlock_irqrestore(&mod_sync_state_lock, flags);
++
++	if (!matched)
++		return -EAGAIN;
++
++	if (out_abi)
++		*out_abi = resp.msg3;
++
++	return 0;
++}
+ 
+ static int mtk_npu_mod_send_cfg(enum core_id core, u32 sub, u32 val)
+ {
+@@ -217,77 +459,789 @@
+ 		return ret;
+ 	if (resp.msg1 != 0x4d4f4431u)
+ 		return -EIO;
++	if (sub == 0 &&
++	    (resp.msg3 & NPU_MOD_FLAG_POLICY_MASK) !=
++	    (val & NPU_MOD_FLAG_POLICY_MASK))
++		return -EOPNOTSUPP;
++	if ((sub == 1 || sub == 2) && resp.msg2 != val)
++		return -EIO;
+ 	return 0;
+ }
+ 
+-static int mtk_npu_mod_sync_push_locked(void)
++static void mod_sync_record_mutated(u32 sub, int ret, u32 *mutated_mask)
++{
++	if (!mutated_mask)
++		return;
++	if (!ret ||
++	    (ret != -EOPNOTSUPP && ret != -ENODEV &&
++	     ret != -EINVAL && ret != -EAGAIN))
++		*mutated_mask |= BIT(sub);
++}
++
++static int mtk_npu_mod_sync_push_flags_locked(u32 start_pid, u32 start_epoch,
++					      u32 push_flags,
++					      u32 prev_applied_push_flags,
++					      u32 change_mask,
++					      bool set_ack_qid,
++					      bool set_antiflood_pps,
++					      bool force_all,
++					      bool force_sub0,
++					      bool require_ready,
++					      u32 *mutated_mask)
+ {
++	bool send_ppe = (force_all || (change_mask & NPU_MOD_FLAG_RTL84_ANY)) &&
++			!!(push_flags & NPU_MOD_FLAG_RTL84_ANY);
++	bool send_sub1 = force_all || set_ack_qid;
++	bool send_sub2 = force_all || set_antiflood_pps;
++	bool send_sub0 = force_all || force_sub0 ||
++			 (push_flags != prev_applied_push_flags);
+ 	enum core_id core;
+ 	int ret;
+ 
++	if (mutated_mask)
++		*mutated_mask = 0;
++
++	ret = mod_sync_check_epoch(start_pid, start_epoch, require_ready);
++	if (ret)
++		return ret;
++
+ 	if (!mtk_npu_mcu_alive())
+ 		return -EAGAIN;
+ 
+ 	if (!mtk_npu_mod_fw_active(NPU_ROLE_TYPE_CLUSTER))
+ 		return -EOPNOTSUPP;
+ 
+-	for (core = CORE_OFFLOAD_0; core < CORE_OFFLOAD_NUM; core++) {
+-		ret = mtk_npu_mod_send_cfg(core, 1, mod_sync_desired_ack_qid);
+-		if (ret)
+-			return ret;
+-		ret = mtk_npu_mod_send_cfg(core, 2, mod_sync_desired_antiflood_pps);
++	if (send_ppe) {
++		ret = mod_sync_check_epoch(start_pid, start_epoch, require_ready);
+ 		if (ret)
+ 			return ret;
+-		ret = mtk_npu_mod_send_cfg(core, 0, mod_sync_desired_flags);
++		ret = mtk_npu_misc_set_ppe_num();
+ 		if (ret)
+ 			return ret;
+ 	}
+ 
++	for (core = CORE_OFFLOAD_0; core < CORE_OFFLOAD_NUM; core++) {
++		if (send_sub1) {
++			ret = mod_sync_check_epoch(start_pid, start_epoch,
++						   require_ready);
++			if (ret)
++				return ret;
++			ret = mtk_npu_mod_send_cfg(core, 1,
++						   mod_sync_desired_ack_qid);
++			mod_sync_record_mutated(1, ret, mutated_mask);
++			if (ret)
++				return ret;
++		}
++		if (send_sub2) {
++			ret = mod_sync_check_epoch(start_pid, start_epoch,
++						   require_ready);
++			if (ret)
++				return ret;
++			ret = mtk_npu_mod_send_cfg(core, 2,
++						   mod_sync_desired_antiflood_pps);
++			mod_sync_record_mutated(2, ret, mutated_mask);
++			if (ret)
++				return ret;
++		}
++		if (send_sub0) {
++			ret = mod_sync_check_epoch(start_pid, start_epoch,
++						   require_ready);
++			if (ret)
++				return ret;
++			ret = mtk_npu_mod_send_cfg(core, 0, push_flags);
++			mod_sync_record_mutated(0, ret, mutated_mask);
++			if (ret)
++				return ret;
++		}
++	}
++
+ 	return 0;
+ }
+ 
+-int mtk_npu_mod_sync_flag(u32 flag_bit, u32 param_val, bool enable)
++static int mtk_npu_mod_apply_policy(bool has_epoch, u32 req_pid, u32 req_epoch,
++				    u32 mask, u32 value,
++				    bool set_ack_qid, u32 ack_qid,
++				    bool set_antiflood_pps, u32 antiflood_pps,
++				    u32 *confirmed, bool require_ready)
+ {
++	u32 prev_desired, prev_applied, prev_ack_qid, prev_antiflood_pps;
++	u32 target_desired, push_flags, cur_pid, cur_epoch, fw_abi_ver;
++	u32 mutated_mask = 0, emit_pid = 0, emit_epoch = 0;
++	bool prev_touched, prev_allowed, prev_valid, prev_dirty;
++	bool clearing_rtl84, arming_rtl84, eff_require_ready, next_allowed;
++	bool force_all, force_sub0, deinit, cur_ready, emit_invalid = false;
++	unsigned long flags;
+ 	int ret;
+ 
+-	if (flag_bit & ~(NPU_MOD_FLAG_ACK_PRIO | NPU_MOD_FLAG_ANTIFLOOD))
++	mutex_lock(&mod_sync_lock);
++
++	spin_lock_irqsave(&mod_sync_state_lock, flags);
++	deinit = mod_sync_deinit;
++	cur_pid = mod_sync_provider_id;
++	cur_epoch = mod_sync_reset_epoch;
++	cur_ready = mod_sync_ready;
++	prev_valid = mod_sync_applied_valid;
++	prev_dirty = mod_sync_rtl84_dirty;
++	prev_allowed = mod_sync_rtl84_allowed;
++	fw_abi_ver = mod_sync_fw_abi_ver;
++	spin_unlock_irqrestore(&mod_sync_state_lock, flags);
++
++	if (deinit) {
++		mutex_unlock(&mod_sync_lock);
++		return -ENODEV;
++	}
++	if (has_epoch && (cur_pid != req_pid || cur_epoch != req_epoch)) {
++		mutex_unlock(&mod_sync_lock);
++		return -EAGAIN;
++	}
++
++	prev_desired = mod_sync_desired_flags;
++	prev_applied = mod_sync_applied_flags;
++	prev_ack_qid = mod_sync_desired_ack_qid;
++	prev_antiflood_pps = mod_sync_desired_antiflood_pps;
++	prev_touched = mod_sync_touched;
++
++	target_desired = (prev_desired & ~mask) | (value & mask);
++	clearing_rtl84 = !!(mask & NPU_MOD_FLAG_RTL84_ANY) &&
++			 !(target_desired & NPU_MOD_FLAG_RTL84_ANY);
++	arming_rtl84 = !!(mask & NPU_MOD_FLAG_RTL84_ANY) &&
++		       !!(target_desired & NPU_MOD_FLAG_RTL84_ANY);
++	eff_require_ready = (clearing_rtl84 || mask == 0) ? false : require_ready;
++
++	if (eff_require_ready && !cur_ready) {
++		mutex_unlock(&mod_sync_lock);
++		return -EAGAIN;
++	}
++	if (!mtk_npu_mcu_alive()) {
++		mutex_unlock(&mod_sync_lock);
++		return -EAGAIN;
++	}
++	if (!mtk_npu_mod_fw_active(NPU_ROLE_TYPE_CLUSTER)) {
++		mutex_unlock(&mod_sync_lock);
++		return -EOPNOTSUPP;
++	}
++
++	/* Keep FW TX intact while RTL8_4 policy is unknown/pending cleanup,
++	 * and refuse RTL8_4 enablement until policy state is valid again.
++	 * Non-RTL8_4 updates on non-RTL8_4 platforms can self-heal via full push.
++	 */
++	if (!prev_valid && !clearing_rtl84 &&
++	    (prev_dirty || (mask & NPU_MOD_FLAG_RTL84_ANY))) {
++		mutex_unlock(&mod_sync_lock);
++		return -EBUSY;
++	}
++
++	if (arming_rtl84) {
++		if (!fw_abi_ver) {
++			ret = mtk_npu_mod_query_fw_abi_locked(cur_pid,
++							      cur_epoch,
++							      eff_require_ready,
++							      &fw_abi_ver);
++			if (ret) {
++				mutex_unlock(&mod_sync_lock);
++				return ret;
++			}
++		}
++		if (fw_abi_ver < NPU_MOD_RTL84_MIN_ABI_VERSION) {
++			mutex_unlock(&mod_sync_lock);
++			return -EPROTONOSUPPORT;
++		}
++	}
++
++	if (set_ack_qid)
++		mod_sync_desired_ack_qid = ack_qid;
++	if (set_antiflood_pps && antiflood_pps > 0)
++		mod_sync_desired_antiflood_pps = antiflood_pps;
++
++	mod_sync_desired_flags = target_desired;
++	next_allowed = (mask & NPU_MOD_FLAG_RTL84_ANY) ?
++		       !!(target_desired & NPU_MOD_FLAG_RTL84_ANY) : prev_allowed;
++
++	spin_lock_irqsave(&mod_sync_state_lock, flags);
++	if (mod_sync_deinit || mod_sync_provider_id != cur_pid ||
++	    mod_sync_reset_epoch != cur_epoch ||
++	    (eff_require_ready && !mod_sync_ready)) {
++		ret = mod_sync_deinit ? -ENODEV : -EAGAIN;
++		mod_sync_desired_flags = clearing_rtl84 ?
++			(prev_desired & ~NPU_MOD_FLAG_RTL84_ANY) : prev_desired;
++		mod_sync_desired_ack_qid = prev_ack_qid;
++		mod_sync_desired_antiflood_pps = prev_antiflood_pps;
++		spin_unlock_irqrestore(&mod_sync_state_lock, flags);
++		mutex_unlock(&mod_sync_lock);
++		return ret;
++	}
++	mod_sync_rtl84_allowed = next_allowed;
++	spin_unlock_irqrestore(&mod_sync_state_lock, flags);
++
++	/* Never let ACK/Anti-flood updates re-enable RTL8_4 before recovery. */
++	push_flags = next_allowed ?
++		     target_desired : (target_desired & ~NPU_MOD_FLAG_RTL84_ANY);
++	force_all = !prev_valid;
++	force_sub0 = !prev_valid || clearing_rtl84 ||
++		     !!(mask & NPU_MOD_FLAG_RTL84_ANY);
++
++	ret = mtk_npu_mod_sync_push_flags_locked(cur_pid, cur_epoch,
++						 push_flags, prev_applied,
++						 mask, set_ack_qid,
++						 set_antiflood_pps,
++						 force_all, force_sub0,
++						 eff_require_ready,
++						 &mutated_mask);
++	if (!ret) {
++		spin_lock_irqsave(&mod_sync_state_lock, flags);
++		if (mod_sync_deinit || mod_sync_provider_id != cur_pid ||
++		    mod_sync_reset_epoch != cur_epoch) {
++			mod_sync_desired_flags = clearing_rtl84 ?
++				(prev_desired & ~NPU_MOD_FLAG_RTL84_ANY) : prev_desired;
++			mod_sync_desired_ack_qid = prev_ack_qid;
++			mod_sync_desired_antiflood_pps = prev_antiflood_pps;
++			mod_sync_touched = prev_touched;
++			mod_sync_rtl84_allowed = false;
++			mod_sync_applied_flags = 0;
++			mod_sync_applied_valid = false;
++			ret = mod_sync_deinit ? -ENODEV : -EAGAIN;
++			if (confirmed)
++				*confirmed = 0;
++		} else {
++			mod_sync_touched = true;
++			mod_sync_applied_flags = push_flags;
++			mod_sync_applied_valid = true;
++			if (clearing_rtl84 || !prev_dirty)
++				mod_sync_rtl84_dirty = false;
++			mod_sync_last_sync_err = 0;
++			mod_sync_last_rb_err = 0;
++			if (confirmed)
++				*confirmed = push_flags;
++		}
++		spin_unlock_irqrestore(&mod_sync_state_lock, flags);
++	} else {
++		spin_lock_irqsave(&mod_sync_state_lock, flags);
++		if (mod_sync_deinit || mod_sync_provider_id != cur_pid ||
++		    mod_sync_reset_epoch != cur_epoch) {
++			mod_sync_desired_flags = clearing_rtl84 ?
++				(prev_desired & ~NPU_MOD_FLAG_RTL84_ANY) : prev_desired;
++			mod_sync_desired_ack_qid = prev_ack_qid;
++			mod_sync_desired_antiflood_pps = prev_antiflood_pps;
++			mod_sync_touched = prev_touched;
++			mod_sync_rtl84_allowed = false;
++			mod_sync_applied_flags = 0;
++			mod_sync_applied_valid = false;
++			spin_unlock_irqrestore(&mod_sync_state_lock, flags);
++		} else {
++			mod_sync_desired_flags = prev_desired;
++			mod_sync_desired_ack_qid = prev_ack_qid;
++			mod_sync_desired_antiflood_pps = prev_antiflood_pps;
++			mod_sync_touched = prev_touched;
++			mod_sync_rtl84_allowed = prev_allowed;
++
++			if (!mutated_mask) {
++				spin_unlock_irqrestore(&mod_sync_state_lock, flags);
++			} else if (prev_valid && mtk_npu_mcu_alive() &&
++				   mtk_npu_mod_fw_active(NPU_ROLE_TYPE_CLUSTER)) {
++				u32 rb_flags = prev_allowed ?
++					       prev_applied :
++					       (prev_applied & ~NPU_MOD_FLAG_RTL84_ANY);
++				int rb_ret;
++
++				spin_unlock_irqrestore(&mod_sync_state_lock, flags);
++
++				rb_ret = mtk_npu_mod_sync_push_flags_locked(
++					cur_pid, cur_epoch,
++					rb_flags, push_flags,
++					0,
++					!!(mutated_mask & BIT(1)),
++					!!(mutated_mask & BIT(2)),
++					false,
++					!!(mutated_mask & BIT(0)),
++					false, NULL);
++
++				spin_lock_irqsave(&mod_sync_state_lock, flags);
++				if (mod_sync_deinit ||
++				    mod_sync_provider_id != cur_pid ||
++				    mod_sync_reset_epoch != cur_epoch) {
++					if (clearing_rtl84)
++						mod_sync_desired_flags =
++							prev_desired & ~NPU_MOD_FLAG_RTL84_ANY;
++					mod_sync_rtl84_allowed = false;
++					mod_sync_applied_flags = 0;
++					mod_sync_applied_valid = false;
++				} else if (!rb_ret) {
++					mod_sync_applied_flags = rb_flags;
++					mod_sync_applied_valid = true;
++					mod_sync_last_sync_err = ret;
++					mod_sync_last_rb_err = 0;
++				} else {
++					bool rtl84_touched =
++						!!(mask & NPU_MOD_FLAG_RTL84_ANY) ||
++						!!(mutated_mask & BIT(0));
++
++					NPU_ERR("NPU policy rollback failed: %d (orig %d)\n",
++						rb_ret, ret);
++					mod_sync_applied_valid = false;
++					if (((prev_desired | prev_applied | mask) &
++					     NPU_MOD_FLAG_RTL84_ANY) &&
++					    rtl84_touched)
++						mod_sync_rtl84_dirty = true;
++					mod_sync_last_sync_err = ret;
++					mod_sync_last_rb_err = rb_ret;
++					mod_sync_rtl84_allowed = false;
++					mod_sync_applied_flags = 0;
++					emit_invalid = prev_valid &&
++						       !!((prev_desired |
++							   prev_applied | mask) &
++							  NPU_MOD_FLAG_RTL84_ANY) &&
++						       rtl84_touched;
++					emit_pid = mod_sync_provider_id;
++					emit_epoch = mod_sync_reset_epoch;
++					ret = -EIO;
++				}
++				spin_unlock_irqrestore(&mod_sync_state_lock, flags);
++			} else {
++				bool rtl84_touched =
++					!!(mask & NPU_MOD_FLAG_RTL84_ANY) ||
++					!!(mutated_mask & BIT(0));
++
++				NPU_ERR("NPU policy state invalid after partial update (orig %d, prev_valid=%d)\n",
++					ret, prev_valid ? 1 : 0);
++				mod_sync_applied_valid = false;
++				if (((prev_desired | prev_applied | mask) &
++				     NPU_MOD_FLAG_RTL84_ANY) &&
++				    rtl84_touched)
++					mod_sync_rtl84_dirty = true;
++				mod_sync_last_sync_err = ret;
++				mod_sync_last_rb_err = -EAGAIN;
++				mod_sync_rtl84_allowed = false;
++				mod_sync_applied_flags = 0;
++				emit_invalid = prev_valid &&
++					       !!((prev_desired |
++						   prev_applied | mask) &
++						  NPU_MOD_FLAG_RTL84_ANY) &&
++					       rtl84_touched;
++				emit_pid = mod_sync_provider_id;
++				emit_epoch = mod_sync_reset_epoch;
++				ret = -EIO;
++				spin_unlock_irqrestore(&mod_sync_state_lock, flags);
++			}
++		}
++	}
++
++	mutex_unlock(&mod_sync_lock);
++
++	if (emit_invalid)
++		mtk_npu_rtl84_emit_event(MTK_NPU_RTL84_POLICY_INVALID,
++					 emit_pid, emit_epoch);
++
++	return ret;
++}
++
++int mtk_npu_mod_update_flags(u32 mask, u32 value, u32 *confirmed)
++{
++	if ((mask & ~NPU_MOD_FLAG_POLICY_MASK) || (value & ~mask))
+ 		return -EINVAL;
+ 
+-	if ((flag_bit & NPU_MOD_FLAG_ACK_PRIO) &&
+-	    (param_val > 63 || param_val == 14 || param_val == 15))
++	return mtk_npu_mod_apply_policy(false, 0, 0, mask, value,
++					false, 0, false, 0, confirmed, true);
++}
++EXPORT_SYMBOL_GPL(mtk_npu_mod_update_flags);
++
++int mtk_npu_mod_update_flags_epoch(u32 provider_id, u32 reset_epoch,
++				   u32 mask, u32 value, u32 *confirmed,
++				   bool require_ready)
++{
++	if (!provider_id || (mask & ~NPU_MOD_FLAG_POLICY_MASK) || (value & ~mask))
+ 		return -EINVAL;
+ 
++	return mtk_npu_mod_apply_policy(true, provider_id, reset_epoch,
++					mask, value, false, 0, false, 0,
++					confirmed, require_ready);
++}
++EXPORT_SYMBOL_GPL(mtk_npu_mod_update_flags_epoch);
++
++int mtk_npu_mod_get_rtl84_err_stats(u32 *disabled, u32 *bad_buf,
++				    u32 *headroom, u32 *length)
++{
++	struct mailbox_msg resp = { 0 };
++	u32 d = 0, b = 0, h = 0, l = 0;
++	unsigned long flags;
++	bool deinit, ready;
++	int ret;
++
+ 	mutex_lock(&mod_sync_lock);
+-	if (flag_bit & NPU_MOD_FLAG_ACK_PRIO)
+-		mod_sync_desired_ack_qid = param_val;
+-	if ((flag_bit & NPU_MOD_FLAG_ANTIFLOOD) && param_val > 0)
+-		mod_sync_desired_antiflood_pps = param_val;
+-
+-	if (enable)
+-		mod_sync_desired_flags |= flag_bit;
+-	else
+-		mod_sync_desired_flags &= ~flag_bit;
+ 
+-	mod_sync_touched = true;
+-	ret = mtk_npu_mod_sync_push_locked();
+-	mutex_unlock(&mod_sync_lock);
++	spin_lock_irqsave(&mod_sync_state_lock, flags);
++	deinit = mod_sync_deinit;
++	ready = mod_sync_ready;
++	spin_unlock_irqrestore(&mod_sync_state_lock, flags);
++
++	if (deinit) {
++		ret = -ENODEV;
++		goto out_unlock;
++	}
++	if (!ready || !mtk_npu_mcu_alive()) {
++		ret = -EAGAIN;
++		goto out_unlock;
++	}
++	if (!mtk_npu_mod_fw_active(NPU_ROLE_TYPE_CLUSTER)) {
++		ret = -EOPNOTSUPP;
++		goto out_unlock;
++	}
+ 
++	/* Cluster offload state is shared in L2SRAM and summed across per_core[4]
++	 * by firmware npu_mod_sum_field(), so query CORE_OFFLOAD_0 once.
++	 */
++	ret = mtk_npu_misc_mod_probe(CORE_OFFLOAD_0, MISC_CMD_TYPE_MOD_STATS, 8, 0, &resp);
++	if (ret)
++		goto out_unlock;
++	if (resp.msg1 != 0x4d4f4431u) {
++		ret = -EIO;
++		goto out_unlock;
++	}
++	b = resp.msg2;
++	h = resp.msg3;
++	l = resp.msg4;
++
++	ret = mtk_npu_misc_mod_probe(CORE_OFFLOAD_0, MISC_CMD_TYPE_MOD_STATS, 9, 0, &resp);
++	if (ret)
++		goto out_unlock;
++	if (resp.msg1 != 0x4d4f4431u) {
++		ret = -EIO;
++		goto out_unlock;
++	}
++	d = resp.msg2;
++
++	if (disabled)
++		*disabled = d;
++	if (bad_buf)
++		*bad_buf = b;
++	if (headroom)
++		*headroom = h;
++	if (length)
++		*length = l;
++	ret = 0;
++
++out_unlock:
++	mutex_unlock(&mod_sync_lock);
+ 	return ret;
+ }
++EXPORT_SYMBOL_GPL(mtk_npu_mod_get_rtl84_err_stats);
++
++int mtk_npu_mod_get_rtl84_err_stats_v2(u32 *disabled, u32 *bad_buf,
++				       u32 *headroom, u32 *length,
++				       u32 *valid_mask)
++{
++	struct mailbox_msg resp = { 0 };
++	u32 vmask = 0;
++	unsigned long flags;
++	bool deinit, ready;
++	int ret, first_err = 0;
++
++	if (valid_mask)
++		*valid_mask = 0;
++
++	mutex_lock(&mod_sync_lock);
++
++	spin_lock_irqsave(&mod_sync_state_lock, flags);
++	deinit = mod_sync_deinit;
++	ready = mod_sync_ready;
++	spin_unlock_irqrestore(&mod_sync_state_lock, flags);
++
++	if (deinit) {
++		mutex_unlock(&mod_sync_lock);
++		return -ENODEV;
++	}
++	if (!ready || !mtk_npu_mcu_alive()) {
++		mutex_unlock(&mod_sync_lock);
++		return -EAGAIN;
++	}
++	if (!mtk_npu_mod_fw_active(NPU_ROLE_TYPE_CLUSTER)) {
++		mutex_unlock(&mod_sync_lock);
++		return -EOPNOTSUPP;
++	}
++
++	ret = mtk_npu_misc_mod_probe(CORE_OFFLOAD_0, MISC_CMD_TYPE_MOD_STATS, 8, 0, &resp);
++	if (!ret && resp.msg1 == 0x4d4f4431u) {
++		if (bad_buf)
++			*bad_buf = resp.msg2;
++		if (headroom)
++			*headroom = resp.msg3;
++		if (length)
++			*length = resp.msg4;
++		vmask |= BIT(0);
++	} else {
++		first_err = ret ? ret : -EIO;
++	}
++
++	if (first_err != -ENODEV) {
++		ret = mtk_npu_misc_mod_probe(CORE_OFFLOAD_0,
++					     MISC_CMD_TYPE_MOD_STATS, 9, 0,
++					     &resp);
++		if (!ret && resp.msg1 == 0x4d4f4431u) {
++			if (disabled)
++				*disabled = resp.msg2;
++			vmask |= BIT(1);
++		} else if (!first_err) {
++			first_err = ret ? ret : -EIO;
++		}
++	}
++
++	mutex_unlock(&mod_sync_lock);
++
++	if (valid_mask)
++		*valid_mask = vmask;
++
++	return vmask ? 0 : (first_err ? first_err : -EIO);
++}
++EXPORT_SYMBOL_GPL(mtk_npu_mod_get_rtl84_err_stats_v2);
++
++int mtk_npu_mod_sync_flag(u32 flag_bit, u32 param_val, bool enable)
++{
++	bool set_ack = !!(flag_bit & NPU_MOD_FLAG_ACK_PRIO);
++	bool set_af = !!(flag_bit & NPU_MOD_FLAG_ANTIFLOOD);
++
++	if (flag_bit & ~NPU_MOD_FLAG_POLICY_MASK)
++		return -EINVAL;
++
++	if (set_ack && (param_val > 63 || param_val == 14 || param_val == 15))
++		return -EINVAL;
++
++	return mtk_npu_mod_apply_policy(false, 0, 0,
++					flag_bit, enable ? flag_bit : 0,
++					set_ack, param_val,
++					set_af, param_val, NULL, true);
++}
+ EXPORT_SYMBOL_GPL(mtk_npu_mod_sync_flag);
+ 
+-static int mtk_npu_misc_init_pre_leave(struct mcu_state_notifier *notifier)
++static void mtk_npu_mod_replay_non_rtl84(bool from_init)
+ {
++	u32 prev_desired, prev_applied, init_flags, start_pid, start_epoch;
++	u32 prev_abi, mutated_mask = 0, emit_pid = 0, emit_epoch = 0;
++	bool emit_invalid = false;
++	unsigned long flags;
+ 	int ret = 0;
+ 
+ 	mutex_lock(&mod_sync_lock);
+-	if (mod_sync_touched || mod_sync_desired_flags)
+-		ret = mtk_npu_mod_sync_push_locked();
++
++	spin_lock_irqsave(&mod_sync_state_lock, flags);
++	if (mod_sync_deinit) {
++		spin_unlock_irqrestore(&mod_sync_state_lock, flags);
++		mutex_unlock(&mod_sync_lock);
++		return;
++	}
++	start_pid = mod_sync_provider_id;
++	start_epoch = mod_sync_reset_epoch;
++	prev_abi = mod_sync_fw_abi_ver;
++	mod_sync_rtl84_allowed = false;
++	mod_sync_applied_valid = false;
++	if (!mtk_npu_mcu_alive()) {
++		spin_unlock_irqrestore(&mod_sync_state_lock, flags);
++		mod_sync_applied_flags = 0;
++		mutex_unlock(&mod_sync_lock);
++		return;
++	}
++	spin_unlock_irqrestore(&mod_sync_state_lock, flags);
++
++	prev_desired = mod_sync_desired_flags;
++	prev_applied = mod_sync_applied_flags;
++	/* Single ownership: HNAT recovery_work replays RTL8_4 after FREERUN. */
++	mod_sync_desired_flags &= ~NPU_MOD_FLAG_RTL84_ANY;
++	mod_sync_applied_flags = 0;
++	init_flags = mod_sync_desired_flags;
++
++	if (!prev_abi && mtk_npu_mod_fw_active(NPU_ROLE_TYPE_CLUSTER)) {
++		int abi_ret;
++
++		abi_ret = mtk_npu_mod_query_fw_abi_locked(start_pid,
++							  start_epoch,
++							  false, NULL);
++		if (abi_ret && abi_ret != -EOPNOTSUPP) {
++			ret = abi_ret;
++			goto publish;
++		}
++	}
++
++	if (mod_sync_touched || init_flags)
++		ret = mtk_npu_mod_sync_push_flags_locked(start_pid,
++							 start_epoch,
++							 init_flags, 0, 0,
++							 true, true, true, true,
++							 false, &mutated_mask);
++
++publish:
++	spin_lock_irqsave(&mod_sync_state_lock, flags);
++	if (mod_sync_deinit || mod_sync_provider_id != start_pid ||
++	    mod_sync_reset_epoch != start_epoch) {
++		mod_sync_applied_valid = false;
++		mod_sync_applied_flags = 0;
++	} else if (ret == -EAGAIN && !mutated_mask) {
++		mod_sync_applied_valid = false;
++		mod_sync_need_replay = true;
++	} else if (ret && ret != -EOPNOTSUPP) {
++		mod_sync_applied_valid = false;
++		mod_sync_last_sync_err = ret;
++		mod_sync_last_rb_err = 0;
++		if (from_init) {
++			mod_sync_need_replay = true;
++		} else {
++			mod_sync_need_replay = false;
++			if (mutated_mask &&
++			    ((prev_desired | prev_applied | init_flags) &
++			     NPU_MOD_FLAG_RTL84_ANY)) {
++				mod_sync_rtl84_dirty = true;
++				emit_invalid = true;
++				emit_pid = mod_sync_provider_id;
++				emit_epoch = mod_sync_reset_epoch;
++			}
++		}
++	} else {
++		mod_sync_applied_flags = (ret == -EOPNOTSUPP) ? 0 : init_flags;
++		mod_sync_applied_valid = true;
++		mod_sync_rtl84_dirty = false;
++		mod_sync_need_replay = false;
++		mod_sync_last_sync_err = 0;
++		mod_sync_last_rb_err = 0;
++	}
++	spin_unlock_irqrestore(&mod_sync_state_lock, flags);
++
+ 	mutex_unlock(&mod_sync_lock);
+ 
++	if (emit_invalid)
++		mtk_npu_rtl84_emit_event(MTK_NPU_RTL84_POLICY_INVALID,
++					 emit_pid, emit_epoch);
++
+ 	if (ret && ret != -EOPNOTSUPP)
+ 		NPU_NOTICE("mod_sync replay on NPU init returned %d\n", ret);
++}
++
++static void mod_sync_invalidate_epoch_locked(bool *prev_ready, bool *prev_valid,
++					     u32 *emit_pid, u32 *emit_epoch)
++{
++	if (prev_ready)
++		*prev_ready = mod_sync_ready;
++	if (prev_valid)
++		*prev_valid = mod_sync_applied_valid;
++
++	mod_sync_reset_epoch++;
++	mod_sync_fw_abi_ver = 0;
++	mod_sync_ready = false;
++	mod_sync_rtl84_allowed = false;
++	mod_sync_applied_valid = false;
++	mod_sync_rtl84_dirty = false;
++	mod_sync_need_replay = true;
++	mod_sync_need_ready_event = true;
++	mod_sync_last_sync_err = 0;
++	mod_sync_last_rb_err = 0;
++
++	if (emit_pid)
++		*emit_pid = mod_sync_provider_id;
++	if (emit_epoch)
++		*emit_epoch = mod_sync_reset_epoch;
++}
++
++static int mtk_npu_misc_init_pre_leave(struct mcu_state_notifier *notifier)
++{
++	mtk_npu_mod_replay_non_rtl84(true);
++	return 0;
++}
++
++static int mtk_npu_misc_stall_pre_enter(struct mcu_state_notifier *notifier)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&mod_sync_state_lock, flags);
++	mod_sync_ready = false;
++	spin_unlock_irqrestore(&mod_sync_state_lock, flags);
++	return 0;
++}
++
++static int mtk_npu_misc_netstop_pre_enter(struct mcu_state_notifier *notifier)
++{
++	u32 emit_pid, emit_epoch;
++	unsigned long flags;
++
++	spin_lock_irqsave(&mod_sync_state_lock, flags);
++	mod_sync_invalidate_epoch_locked(NULL, NULL, &emit_pid, &emit_epoch);
++	spin_unlock_irqrestore(&mod_sync_state_lock, flags);
++
++	mtk_npu_rtl84_emit_event(MTK_NPU_RTL84_NETSTOP, emit_pid, emit_epoch);
++	return 0;
++}
++
++static int mtk_npu_misc_reset_pre_enter(struct mcu_state_notifier *notifier)
++{
++	bool prev_ready, prev_valid, emit_netstop;
++	u32 emit_pid, emit_epoch;
++	unsigned long flags;
++
++	spin_lock_irqsave(&mod_sync_state_lock, flags);
++	mod_sync_invalidate_epoch_locked(&prev_ready, &prev_valid,
++					 &emit_pid, &emit_epoch);
++	emit_netstop = prev_ready || prev_valid;
++	spin_unlock_irqrestore(&mod_sync_state_lock, flags);
++
++	if (emit_netstop)
++		mtk_npu_rtl84_emit_event(MTK_NPU_RTL84_NETSTOP,
++					 emit_pid, emit_epoch);
++	return 0;
++}
++
++static int mtk_npu_misc_shutdown_pre_enter(struct mcu_state_notifier *notifier)
++{
++	bool prev_ready, prev_valid, emit_netstop;
++	u32 emit_pid, emit_epoch;
++	unsigned long flags;
++
++	spin_lock_irqsave(&mod_sync_state_lock, flags);
++	mod_sync_invalidate_epoch_locked(&prev_ready, &prev_valid,
++					 &emit_pid, &emit_epoch);
++	emit_netstop = prev_ready || prev_valid;
++	spin_unlock_irqrestore(&mod_sync_state_lock, flags);
++
++	if (emit_netstop)
++		mtk_npu_rtl84_emit_event(MTK_NPU_RTL84_NETSTOP,
++					 emit_pid, emit_epoch);
++	return 0;
++}
++
++static int mtk_npu_misc_freerun_post_enter(struct mcu_state_notifier *notifier)
++{
++	u32 emit_pid, emit_epoch;
++	bool need_replay, emit_ready;
++	unsigned long flags;
++
++	spin_lock_irqsave(&mod_sync_state_lock, flags);
++	need_replay = mod_sync_need_replay;
++	spin_unlock_irqrestore(&mod_sync_state_lock, flags);
++
++	if (need_replay)
++		mtk_npu_mod_replay_non_rtl84(false);
++
++	spin_lock_irqsave(&mod_sync_state_lock, flags);
++	mod_sync_ready = !mod_sync_deinit && mtk_npu_mcu_alive() &&
++			 !mod_sync_need_replay;
++	emit_ready = mod_sync_ready && mod_sync_applied_valid &&
++		     mod_sync_need_ready_event;
++	if (mod_sync_ready && !mod_sync_need_replay)
++		mod_sync_need_ready_event = false;
++	emit_pid = mod_sync_provider_id;
++	emit_epoch = mod_sync_reset_epoch;
++	spin_unlock_irqrestore(&mod_sync_state_lock, flags);
++
++	if (emit_ready)
++		mtk_npu_rtl84_emit_event(MTK_NPU_RTL84_READY,
++					 emit_pid, emit_epoch);
++	return 0;
++}
++
++static int mtk_npu_misc_abnormal_post_enter(struct mcu_state_notifier *notifier)
++{
++	u32 emit_pid, emit_epoch;
++	unsigned long flags;
+ 
++	spin_lock_irqsave(&mod_sync_state_lock, flags);
++	mod_sync_invalidate_epoch_locked(NULL, NULL, &emit_pid, &emit_epoch);
++	spin_unlock_irqrestore(&mod_sync_state_lock, flags);
++
++	mtk_npu_rtl84_emit_event(MTK_NPU_RTL84_FAILED, emit_pid, emit_epoch);
+ 	return 0;
+ }
+ 
+@@ -295,9 +1249,42 @@
+ 	.pre_leave = mtk_npu_misc_init_pre_leave,
+ };
+ 
++static struct mcu_state_notifier mtk_npu_misc_stall_notifier = {
++	.pre_enter = mtk_npu_misc_stall_pre_enter,
++};
++
++static struct mcu_state_notifier mtk_npu_misc_netstop_notifier = {
++	.pre_enter = mtk_npu_misc_netstop_pre_enter,
++};
++
++static struct mcu_state_notifier mtk_npu_misc_reset_notifier = {
++	.pre_enter = mtk_npu_misc_reset_pre_enter,
++};
++
++static struct mcu_state_notifier mtk_npu_misc_shutdown_notifier = {
++	.pre_enter = mtk_npu_misc_shutdown_pre_enter,
++};
++
++static struct mcu_state_notifier mtk_npu_misc_freerun_notifier = {
++	.post_enter = mtk_npu_misc_freerun_post_enter,
++};
++
++static struct mcu_state_notifier mtk_npu_misc_abnormal_notifier = {
++	.post_enter = mtk_npu_misc_abnormal_post_enter,
++};
++
++static const struct mtk_npu_rtl84_provider_ops npu_rtl84_ops = {
++	.struct_size = sizeof(struct mtk_npu_rtl84_provider_ops),
++	.register_event_cb = mtk_npu_rtl84_reg_event_cb_v2,
++	.unregister_event_cb = mtk_npu_rtl84_unreg_event_cb_v2,
++	.get_snapshot = mtk_npu_mod_get_snapshot,
++};
++
+ int mtk_npu_misc_init(struct platform_device *pdev)
+ {
++	unsigned long flags;
+ 	enum core_id core;
++	u32 pid;
+ 	int ret;
+ 
+ 	ret = register_mbox_dev(MBOX_SEND, &mgmt_send_mbox_dev);
+@@ -310,10 +1297,48 @@
+ 			goto err_out;
+ 	}
+ 
++	mutex_lock(&mod_sync_lock);
++	spin_lock_irqsave(&mod_sync_state_lock, flags);
++	pid = (u32)atomic_inc_return(&mod_sync_provider_seq);
++	if (!pid)
++		pid = (u32)atomic_inc_return(&mod_sync_provider_seq);
++	mod_sync_provider_id = pid;
++	mod_sync_reset_epoch++;
++	mod_sync_fw_abi_ver = 0;
++	mod_sync_deinit = false;
++	mod_sync_ready = false;
++	mod_sync_applied_valid = false;
++	mod_sync_applied_flags = 0;
++	mod_sync_rtl84_allowed = false;
++	mod_sync_rtl84_dirty = false;
++	mod_sync_last_sync_err = 0;
++	mod_sync_last_rb_err = 0;
++	mod_sync_need_replay = true;
++	mod_sync_need_ready_event = true;
++	mod_sync_desired_flags &= ~NPU_MOD_FLAG_RTL84_ANY;
++	spin_unlock_irqrestore(&mod_sync_state_lock, flags);
++	mutex_unlock(&mod_sync_lock);
++
+ 	mtk_npu_mcu_state_notifier_register(MCU_STATE_TYPE_INIT,
+ 					     &mtk_npu_misc_init_notifier);
++	mtk_npu_mcu_state_notifier_register(MCU_STATE_TYPE_STALL,
++					     &mtk_npu_misc_stall_notifier);
++	mtk_npu_mcu_state_notifier_register(MCU_STATE_TYPE_NETSTOP,
++					     &mtk_npu_misc_netstop_notifier);
++	mtk_npu_mcu_state_notifier_register(MCU_STATE_TYPE_RESET,
++					     &mtk_npu_misc_reset_notifier);
++	mtk_npu_mcu_state_notifier_register(MCU_STATE_TYPE_SHUTDOWN,
++					     &mtk_npu_misc_shutdown_notifier);
++	mtk_npu_mcu_state_notifier_register(MCU_STATE_TYPE_ABNORMAL,
++					     &mtk_npu_misc_abnormal_notifier);
++	mtk_npu_mcu_state_notifier_register(MCU_STATE_TYPE_FREERUN,
++					     &mtk_npu_misc_freerun_notifier);
+ 
+-	return ret;
++	ret = mtk_eth_notify_npu_rtl84_provider(true, &npu_rtl84_ops);
++	if (ret)
++		NPU_ERR("notify eth RTL8_4 provider online failed: %d\n", ret);
++
++	return 0;
+ 
+ err_out:
+ 	for (; core > 0; core--)
+@@ -326,8 +1351,49 @@
+ 
+ void mtk_npu_misc_deinit(struct platform_device *pdev)
+ {
++	unsigned long flags;
+ 	enum core_id core;
+ 
++	spin_lock_irqsave(&mod_sync_state_lock, flags);
++	mod_sync_deinit = true;
++	mod_sync_ready = false;
++	mod_sync_provider_id = 0;
++	mod_sync_reset_epoch++;
++	mod_sync_fw_abi_ver = 0;
++	mod_sync_rtl84_allowed = false;
++	mod_sync_applied_valid = false;
++	mod_sync_rtl84_dirty = false;
++	mod_sync_need_replay = false;
++	mod_sync_need_ready_event = false;
++	mod_sync_last_sync_err = 0;
++	mod_sync_last_rb_err = 0;
++	spin_unlock_irqrestore(&mod_sync_state_lock, flags);
++
++	mutex_lock(&mod_sync_lock);
++	mod_sync_applied_flags = 0;
++	mutex_unlock(&mod_sync_lock);
++
++	mtk_eth_notify_npu_rtl84_provider(false, NULL);
++
++	spin_lock_irqsave(&rtl84_event_cb_lock, flags);
++	if (rtl84_event_cb)
++		rtl84_event_cb(MTK_NPU_RTL84_NETSTOP);
++	rtl84_event_cb = NULL;
++	rtl84_event_cb_v2 = NULL;
++	spin_unlock_irqrestore(&rtl84_event_cb_lock, flags);
++
++	mtk_npu_mcu_state_notifier_unregister(MCU_STATE_TYPE_FREERUN,
++					       &mtk_npu_misc_freerun_notifier);
++	mtk_npu_mcu_state_notifier_unregister(MCU_STATE_TYPE_ABNORMAL,
++					       &mtk_npu_misc_abnormal_notifier);
++	mtk_npu_mcu_state_notifier_unregister(MCU_STATE_TYPE_SHUTDOWN,
++					       &mtk_npu_misc_shutdown_notifier);
++	mtk_npu_mcu_state_notifier_unregister(MCU_STATE_TYPE_RESET,
++					       &mtk_npu_misc_reset_notifier);
++	mtk_npu_mcu_state_notifier_unregister(MCU_STATE_TYPE_NETSTOP,
++					       &mtk_npu_misc_netstop_notifier);
++	mtk_npu_mcu_state_notifier_unregister(MCU_STATE_TYPE_STALL,
++					       &mtk_npu_misc_stall_notifier);
+ 	mtk_npu_mcu_state_notifier_unregister(MCU_STATE_TYPE_INIT,
+ 					       &mtk_npu_misc_init_notifier);
+ 

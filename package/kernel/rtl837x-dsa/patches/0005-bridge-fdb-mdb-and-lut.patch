@@ -1,0 +1,814 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH 5/8] rtl837x-dsa: bridge fdb mdb and lut
+
+Keep bridge-scoped replay, serialize LUT operations and report replicated
+static bridge addresses only once per FDB walk.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+diff --git a/src/rtl8372n.c b/src/rtl8372n.c
+--- a/src/rtl8372n.c
++++ b/src/rtl8372n.c
+@@ -148,6 +148,12 @@
+ #define    RTL837X_SVLAN_CTRL_UNTAG_ACTION_DROP                    0
+ #define    RTL837X_SVLAN_CTRL_UNTAG_ACTION_TRAP                    1
+ #define    RTL837X_SVLAN_CTRL_UNTAG_ACTION_ASSIGN                  2
++
++#define RTL837X_IGMP_CTRL_REG					0x5290
++#define   RTL837X_IGMP_BYPASS_LOCAL_MASK			GENMASK(25, 22)
++
++#define RTL837X_L2_CTRL_REG					0x5350
++#define   RTL837X_L2_CTRL_LUT_IPMC_HASH_MASK			BIT(3)
+ 
+ #define RTL837X_SVLAN_PORT_DFLT_SVID_REG(_p)	\
+ 	(0x57CC + (((_p) >> 1) << 2))
+@@ -439,7 +445,17 @@
+ 	unsigned int neg_mode;
+ };
+ 
++struct rtl837x_bridge_l2_entry {
++	struct list_head list;
++	unsigned int bridge_num;
++	int port;
++	bool is_mdb;
++	bool dumped; /* Per FDB walk, protected by lut_lock */
++	u8 addr[ETH_ALEN];
++};
++
+ struct rtl8372n {
++	struct list_head bridge_l2_entries;
+ 	netdev_features_t tx_features_backup;
+ 	bool tx_features_saved;
+ 	bool tag_proto_invalid;
+@@ -1675,6 +1691,9 @@
+ static int rtl8372n_port_add_isolation(struct realtek_priv *priv, int port,
+ 				       u32 mask)
+ {
++	if (!mask)
++		return 0;
++
+ 	return rtl837x_reg_bits_write(priv, RTL837X_PORT_ISOLATION_REG(port),
+ 				  mask, 0xffffffff);
+ }
+@@ -1682,6 +1701,9 @@
+ static int rtl8372n_port_remove_isolation(struct realtek_priv *priv, int port,
+ 					  u32 mask)
+ {
++	if (!mask)
++		return 0;
++
+ 	return rtl837x_reg_bits_write(priv, RTL837X_PORT_ISOLATION_REG(port),
+ 				  mask, 0);
+ }
+@@ -2083,6 +2105,155 @@
+ 	return 0;
+ }
+ 
++static int rtl8372n_port_fdb_static_add_locked(struct realtek_priv *priv, int port,
++					     const unsigned char *addr, u16 vid);
++static int rtl8372n_port_fdb_static_del_locked(struct realtek_priv *priv,
++					     const unsigned char *addr, u16 vid);
++static int rtl8372n_port_mdb_add_vid_locked(struct realtek_priv *priv, int port,
++					  const u8 *addr, u16 vid);
++static int rtl8372n_port_mdb_del_vid_locked(struct realtek_priv *priv, int port,
++					  const u8 *addr, u16 vid);
++
++static struct rtl837x_bridge_l2_entry *
++rtl8372n_bridge_l2_find_locked(struct rtl8372n *chip_data,
++			       unsigned int bridge_num, bool is_mdb,
++			       int port, const u8 *addr)
++{
++	struct rtl837x_bridge_l2_entry *ent;
++
++	list_for_each_entry(ent, &chip_data->bridge_l2_entries, list) {
++		if (ent->bridge_num == bridge_num && ent->is_mdb == is_mdb &&
++		    (!is_mdb || ent->port == port) &&
++		    ether_addr_equal(ent->addr, addr))
++			return ent;
++	}
++	return NULL;
++}
++
++static void rtl8372n_bridge_l2_free_all(struct realtek_priv *priv)
++{
++	struct rtl8372n *chip_data = priv->chip_data;
++	struct rtl837x_bridge_l2_entry *ent, *tmp;
++
++	if (!chip_data || !chip_data->bridge_l2_entries.next)
++		return;
++
++	mutex_lock(&priv->lut_lock);
++	list_for_each_entry_safe(ent, tmp, &chip_data->bridge_l2_entries, list) {
++		list_del(&ent->list);
++		kfree(ent);
++	}
++	mutex_unlock(&priv->lut_lock);
++}
++
++static int
++rtl8372n_bridge_l2_replay_port(struct dsa_switch *ds, int port,
++			       struct dsa_bridge bridge)
++{
++	struct realtek_priv *priv = ds->priv;
++	struct rtl8372n *chip_data = priv->chip_data;
++	struct rtl837x_bridge_l2_entry *ent;
++	u16 join_vid = dsa_tag_8021q_standalone_vid(dsa_to_port(ds, port));
++	int ret = 0;
++
++	mutex_lock(&priv->lut_lock);
++	list_for_each_entry(ent, &chip_data->bridge_l2_entries, list) {
++		if (ent->bridge_num != bridge.num)
++			continue;
++		if (ent->is_mdb)
++			ret = rtl8372n_port_mdb_add_vid_locked(priv, ent->port,
++							       ent->addr, join_vid);
++		else
++			ret = rtl8372n_port_fdb_static_add_locked(priv, ent->port,
++								  ent->addr, join_vid);
++		if (ret) {
++			struct rtl837x_bridge_l2_entry *undo = ent;
++
++			list_for_each_entry_continue_reverse(undo,
++							     &chip_data->bridge_l2_entries,
++							     list) {
++				if (undo->bridge_num != bridge.num)
++					continue;
++				if (undo->is_mdb)
++					(void)rtl8372n_port_mdb_del_vid_locked(priv, undo->port,
++										undo->addr, join_vid);
++				else
++					(void)rtl8372n_port_fdb_static_del_locked(priv, undo->addr,
++										  join_vid);
++			}
++			break;
++		}
++	}
++	mutex_unlock(&priv->lut_lock);
++	return ret;
++}
++
++static void
++rtl8372n_bridge_l2_purge_port(struct dsa_switch *ds, int port,
++			      struct dsa_bridge bridge)
++{
++	struct realtek_priv *priv = ds->priv;
++	struct rtl8372n *chip_data = priv->chip_data;
++	struct rtl837x_bridge_l2_entry *ent, *tmp;
++	struct dsa_port *dp;
++	bool has_other_ports = false;
++	u16 leave_vid = dsa_tag_8021q_standalone_vid(dsa_to_port(ds, port));
++	int ret;
++
++	/* Exclude the leaving port because port_bridge_join rollback still has dp->bridge set. */
++	dsa_switch_for_each_user_port(dp, ds) {
++		if (dp->index != port && dsa_port_offloads_bridge(dp, &bridge)) {
++			has_other_ports = true;
++			break;
++		}
++	}
++
++	mutex_lock(&priv->lut_lock);
++	list_for_each_entry_safe(ent, tmp, &chip_data->bridge_l2_entries, list) {
++		if (ent->bridge_num != bridge.num)
++			continue;
++		if (ent->is_mdb)
++			ret = rtl8372n_port_mdb_del_vid_locked(priv, ent->port,
++							       ent->addr, leave_vid);
++		else
++			ret = rtl8372n_port_fdb_static_del_locked(priv, ent->addr,
++								  leave_vid);
++		if (ret)
++			dev_warn(priv->dev,
++				 "failed to purge bridge %u %s %pM on port %d vid %u: %d\n",
++				 bridge.num, ent->is_mdb ? "mdb" : "fdb",
++				 ent->addr, port, leave_vid, ret);
++
++		if (!has_other_ports) {
++			list_del(&ent->list);
++			kfree(ent);
++		} else if (ent->port == port) {
++			dsa_switch_for_each_user_port(dp, ds) {
++				u16 other_vid;
++
++				if (dp->index == port ||
++				    !dsa_port_offloads_bridge(dp, &bridge))
++					continue;
++				other_vid = dsa_tag_8021q_standalone_vid(dp);
++				if (ent->is_mdb)
++					ret = rtl8372n_port_mdb_del_vid_locked(priv, port,
++									       ent->addr, other_vid);
++				else
++					ret = rtl8372n_port_fdb_static_del_locked(priv, ent->addr,
++										  other_vid);
++				if (ret)
++					dev_warn(priv->dev,
++						 "failed to purge bridge %u %s %pM for port %d on port %d vid %u: %d\n",
++						 bridge.num, ent->is_mdb ? "mdb" : "fdb",
++						 ent->addr, port, dp->index, other_vid, ret);
++			}
++			list_del(&ent->list);
++			kfree(ent);
++		}
++	}
++	mutex_unlock(&priv->lut_lock);
++}
++
+ static int
+ rtl8372n_port_bridge_join(struct dsa_switch *ds, int port,
+ 			  struct dsa_bridge bridge,
+@@ -2128,6 +2299,14 @@
+ 	ret = rtl837x_lut_port_set_learning(priv, port, true);
+ 	if (ret)
+ 		goto fail_rollback;
++
++	if (is_8021q_tag(priv->tag_proto)) {
++		ret = rtl8372n_bridge_l2_replay_port(ds, port, bridge);
++		if (ret) {
++			(void)rtl837x_lut_port_set_learning(priv, port, false);
++			goto fail_rollback;
++		}
++	}
+ 
+ 	return 0;
+ 
+@@ -2199,6 +2378,9 @@
+ 		dev_err(priv->dev,
+ 			"failed to disable learning on port %d: %pe\n",
+ 			port, ERR_PTR(ret));
++
++	if (is_8021q_tag(priv->tag_proto))
++		rtl8372n_bridge_l2_purge_port(ds, port, bridge);
+ }
+ 
+ static int rtl8372n_set_mac_eee(struct dsa_switch *ds, int port, struct ethtool_keee *eee)
+@@ -2242,12 +2424,13 @@
+ #endif
+ 
+ static int
+-rtl8372n_port_fdb_static_add(struct realtek_priv *priv, int port,
+-			     const unsigned char *addr, u16 vid)
++rtl8372n_port_fdb_static_add_locked(struct realtek_priv *priv, int port,
++				    const unsigned char *addr, u16 vid)
+ {
+ 	struct rtl837x_lut_entry entry = {0};
+ 	int ret;
+ 
++	lockdep_assert_held(&priv->lut_lock);
+ 	memcpy(entry.uc.key.mac_addr, addr, ETH_ALEN);
+ 	entry.type = RTL837X_LUT_TYPE_L2_UC;
+ 	entry.uc.key.vid_fid = vid;
+@@ -2271,12 +2454,25 @@
+ }
+ 
+ static int
+-rtl8372n_port_fdb_static_del(struct realtek_priv *priv,
++rtl8372n_port_fdb_static_add(struct realtek_priv *priv, int port,
+ 			     const unsigned char *addr, u16 vid)
+ {
++	int ret;
++
++	mutex_lock(&priv->lut_lock);
++	ret = rtl8372n_port_fdb_static_add_locked(priv, port, addr, vid);
++	mutex_unlock(&priv->lut_lock);
++	return ret;
++}
++
++static int
++rtl8372n_port_fdb_static_del_locked(struct realtek_priv *priv,
++				    const unsigned char *addr, u16 vid)
++{
+ 	struct rtl837x_lut_entry entry = {0};
+ 	int ret;
+ 
++	lockdep_assert_held(&priv->lut_lock);
+ 	memcpy(entry.uc.key.mac_addr, addr, ETH_ALEN);
+ 	entry.type = RTL837X_LUT_TYPE_L2_UC;
+ 	entry.uc.key.vid_fid = vid;
+@@ -2297,6 +2493,18 @@
+ 	dev_dbg(priv->dev, "[%s]:deleted mac:%pM vid:%04d addr: %04d\n",
+ 		__func__, addr, vid, entry.addr);
+ 	return rtl837x_lut_del(priv, entry.addr);
++}
++
++static int
++rtl8372n_port_fdb_static_del(struct realtek_priv *priv,
++			     const unsigned char *addr, u16 vid)
++{
++	int ret;
++
++	mutex_lock(&priv->lut_lock);
++	ret = rtl8372n_port_fdb_static_del_locked(priv, addr, vid);
++	mutex_unlock(&priv->lut_lock);
++	return ret;
+ }
+ 
+ static int
+@@ -2322,17 +2530,63 @@
+ 		 * We need add the correct fdb entry
+ 		 */
+ 		if (!vid) {
++			struct rtl8372n *chip_data = priv->chip_data;
++			struct rtl837x_bridge_l2_entry *ent, *existing;
++			bool had_existing;
++			int old_port;
++			u32 added_ports = 0;
+ 			struct dsa_port *dp;
+ 
++			ent = kzalloc(sizeof(*ent), GFP_KERNEL);
++			if (!ent)
++				return -ENOMEM;
++
++			mutex_lock(&priv->lut_lock);
++			existing = rtl8372n_bridge_l2_find_locked(chip_data, db.bridge.num,
++							  false, port, addr);
++			had_existing = (existing != NULL);
++			old_port = existing ? existing->port : -1;
+ 			dsa_switch_for_each_user_port(dp, ds) {
+-				/* Add static fdb entry */
+-				vid = dsa_tag_8021q_standalone_vid(dp);
+-				ret = rtl8372n_port_fdb_static_add(priv, port,
+-								   addr, vid);
++				u16 standalone_vid;
++
++				if (!dsa_port_offloads_bridge(dp, &db.bridge))
++					continue;
++
++				standalone_vid = dsa_tag_8021q_standalone_vid(dp);
++				ret = rtl8372n_port_fdb_static_add_locked(priv, port,
++									  addr, standalone_vid);
+ 				if (ret)
+-					return ret;
++					goto rollback_fdb;
++				added_ports |= BIT(dp->index);
+ 			}
++			if (!existing) {
++				ent->bridge_num = db.bridge.num;
++				ent->port = port;
++				ent->is_mdb = false;
++				ether_addr_copy(ent->addr, addr);
++				list_add_tail(&ent->list, &chip_data->bridge_l2_entries);
++			} else {
++				existing->port = port;
++				kfree(ent);
++			}
++			mutex_unlock(&priv->lut_lock);
+ 			return 0;
++
++rollback_fdb:
++			dsa_switch_for_each_user_port(dp, ds) {
++				if (added_ports & BIT(dp->index)) {
++					u16 svid = dsa_tag_8021q_standalone_vid(dp);
++
++					if (had_existing)
++						(void)rtl8372n_port_fdb_static_add_locked(priv, old_port,
++										  addr, svid);
++					else
++						(void)rtl8372n_port_fdb_static_del_locked(priv, addr, svid);
++				}
++			}
++			mutex_unlock(&priv->lut_lock);
++			kfree(ent);
++			return ret;
+ 		}
+ 	}
+ 
+@@ -2355,23 +2609,43 @@
+ 	if (db.type != DSA_DB_PORT && db.type != DSA_DB_BRIDGE)
+ 		return -EOPNOTSUPP;
+ 
+-	if (dsa_port_is_cpu(dsa_to_port(ds, port)) &&
++	if (dsa_is_cpu_port(ds, port) &&
++	    !(is_8021q_tag(priv->tag_proto) && !vid) &&
+ 	    dsa_fdb_present_in_other_db(ds, port, addr, vid, db))
+ 		return 0;
+ 
+ 	if (db.type == DSA_DB_BRIDGE && is_8021q_tag(priv->tag_proto)) {
+ 		if (!vid) {
++			struct rtl8372n *chip_data = priv->chip_data;
++			struct rtl837x_bridge_l2_entry *ent;
+ 			struct dsa_port *dp;
+-
++			int err = 0;
++
++			mutex_lock(&priv->lut_lock);
++			ent = rtl8372n_bridge_l2_find_locked(chip_data, db.bridge.num,
++							   false, port, addr);
++			if (ent && ent->port != port) {
++				mutex_unlock(&priv->lut_lock);
++				return 0;
++			}
+ 			dsa_switch_for_each_user_port(dp, ds) {
+-				/* Del static fdb entry */
+-				vid = dsa_tag_8021q_standalone_vid(dp);
+-				ret = rtl8372n_port_fdb_static_del(priv, addr,
+-								   vid);
+-				if (ret)
+-					return ret;
++				u16 standalone_vid;
++
++				if (!dsa_port_offloads_bridge(dp, &db.bridge))
++					continue;
++
++				standalone_vid = dsa_tag_8021q_standalone_vid(dp);
++				ret = rtl8372n_port_fdb_static_del_locked(priv, addr,
++									  standalone_vid);
++				if (ret && !err)
++					err = ret;
+ 			}
+-			return 0;
++			if (!err && ent) {
++				list_del(&ent->list);
++				kfree(ent);
++			}
++			mutex_unlock(&priv->lut_lock);
++			return err;
+ 		}
+ 	}
+ 
+@@ -2389,7 +2663,13 @@
+ {
+ 	struct rtl837x_lut_entry entry = {0};
+ 	struct realtek_priv *priv = ds->priv;
+-	int ret;
++	struct rtl8372n *chip_data = priv->chip_data;
++	struct rtl837x_bridge_l2_entry *ent;
++	int ret;
++
++	guard(mutex)(&priv->lut_lock);
++	list_for_each_entry(ent, &chip_data->bridge_l2_entries, list)
++		ent->dumped = false;
+ 
+ 	for (int i = 0; i < RTL837X_LUT_MAX; i++) {
+ 		entry.addr = i;
+@@ -2403,29 +2683,40 @@
+ 		if (entry.addr < i)
+ 			break;
+ 		/* We need to hide the dsa_8021q VLANs from the user. */
+-		if (vid_is_dsa_8021q(entry.uc.key.vid_fid) && is_8021q_tag(priv->tag_proto))
++		if (vid_is_dsa_8021q(entry.uc.key.vid_fid) && is_8021q_tag(priv->tag_proto)) {
++			/* Report replicated bridge entries only once per destination. */
++			if (entry.uc.is_static) {
++				list_for_each_entry(ent, &chip_data->bridge_l2_entries, list) {
++					if (ent->is_mdb || ent->port != port ||
++					    !ether_addr_equal(ent->addr, entry.uc.key.mac_addr))
++						continue;
++					if (ent->dumped)
++						goto next;
++					ent->dumped = true;
++					break;
++				}
++			}
+ 			entry.uc.key.vid_fid = 0;
++		}
+ 		ret = cb(entry.uc.key.mac_addr, entry.uc.key.vid_fid, entry.uc.is_static,
+ 			 data);
+ 		/* Pass errors on: -EMSGSIZE makes DSA continue in a new message */
+ 		if (ret)
+ 			return ret;
++next:
+ 		i = entry.addr;
+ 	}
+ 	return 0;
+ }
+ 
+ static int
+-rtl8372n_port_mdb_add(struct dsa_switch *ds, int port,
+-		      const struct switchdev_obj_port_mdb *mdb,
+-		    struct dsa_db db)
++rtl8372n_port_mdb_add_vid_locked(struct realtek_priv *priv, int port,
++				 const u8 *addr, u16 vid)
+ {
+ 	struct rtl837x_lut_entry entry = {0};
+-	struct realtek_priv *priv = ds->priv;
+-	const u8 *addr = mdb->addr;
+-	u16 vid = mdb->vid;
+-	int ret;
+-
++	int ret;
++
++	lockdep_assert_held(&priv->lut_lock);
+ 	memcpy(entry.mc.key.mac_addr, addr, ETH_ALEN);
+ 	entry.type = RTL837X_LUT_TYPE_L2_MC;
+ 	entry.mc.key.vid_fid = vid;
+@@ -2460,16 +2751,25 @@
+ }
+ 
+ static int
+-rtl8372n_port_mdb_del(struct dsa_switch *ds, int port,
+-		      const struct switchdev_obj_port_mdb *mdb,
+-		    struct dsa_db db)
++rtl8372n_port_mdb_add_vid(struct realtek_priv *priv, int port,
++			  const u8 *addr, u16 vid)
++{
++	int ret;
++
++	mutex_lock(&priv->lut_lock);
++	ret = rtl8372n_port_mdb_add_vid_locked(priv, port, addr, vid);
++	mutex_unlock(&priv->lut_lock);
++	return ret;
++}
++
++static int
++rtl8372n_port_mdb_del_vid_locked(struct realtek_priv *priv, int port,
++				 const u8 *addr, u16 vid)
+ {
+ 	struct rtl837x_lut_entry entry = {0};
+-	struct realtek_priv *priv = ds->priv;
+-	const u8 *addr = mdb->addr;
+-	u16 vid = mdb->vid;
+-	int ret;
+-
++	int ret;
++
++	lockdep_assert_held(&priv->lut_lock);
+ 	dev_dbg(priv->dev, "[%s]:mac:%pM port:%d vid:%04d\n",
+ 		__func__, addr, port, vid);
+ 
+@@ -2509,6 +2809,132 @@
+ 	dev_dbg(priv->dev, "[%s]:delsucceed mac:%pM port:%d vid:%04d addr: %04d\n",
+ 		__func__, addr, port, vid, entry.addr);
+ 	return ret;
++}
++
++static int
++rtl8372n_port_mdb_del_vid(struct realtek_priv *priv, int port,
++			  const u8 *addr, u16 vid)
++{
++	int ret;
++
++	mutex_lock(&priv->lut_lock);
++	ret = rtl8372n_port_mdb_del_vid_locked(priv, port, addr, vid);
++	mutex_unlock(&priv->lut_lock);
++	return ret;
++}
++
++static int
++rtl8372n_port_mdb_add(struct dsa_switch *ds, int port,
++		      const struct switchdev_obj_port_mdb *mdb,
++		      struct dsa_db db)
++{
++	struct realtek_priv *priv = ds->priv;
++	struct dsa_port *dp;
++	u32 added_ports = 0;
++	int ret;
++
++	if (is_8021q_tag(priv->tag_proto) && !mdb->vid) {
++		if (db.type == DSA_DB_BRIDGE) {
++			struct rtl8372n *chip_data = priv->chip_data;
++			struct rtl837x_bridge_l2_entry *ent;
++			bool had_existing;
++
++			ent = kzalloc(sizeof(*ent), GFP_KERNEL);
++			if (!ent)
++				return -ENOMEM;
++
++			mutex_lock(&priv->lut_lock);
++			had_existing = rtl8372n_bridge_l2_find_locked(chip_data, db.bridge.num,
++								       true, port, mdb->addr) != NULL;
++			dsa_switch_for_each_user_port(dp, ds) {
++				if (!dsa_port_offloads_bridge(dp, &db.bridge))
++					continue;
++
++				ret = rtl8372n_port_mdb_add_vid_locked(priv, port, mdb->addr,
++							dsa_tag_8021q_standalone_vid(dp));
++				if (ret)
++					goto rollback;
++				added_ports |= BIT(dp->index);
++			}
++			if (!had_existing) {
++				ent->bridge_num = db.bridge.num;
++				ent->port = port;
++				ent->is_mdb = true;
++				ether_addr_copy(ent->addr, mdb->addr);
++				list_add_tail(&ent->list, &chip_data->bridge_l2_entries);
++			} else {
++				kfree(ent);
++			}
++			mutex_unlock(&priv->lut_lock);
++			return 0;
++
++rollback:
++			if (!had_existing) {
++				dsa_switch_for_each_user_port(dp, ds) {
++					if (added_ports & BIT(dp->index))
++						(void)rtl8372n_port_mdb_del_vid_locked(priv, port, mdb->addr,
++							dsa_tag_8021q_standalone_vid(dp));
++				}
++			}
++			mutex_unlock(&priv->lut_lock);
++			kfree(ent);
++			return ret;
++		}
++		if (db.type == DSA_DB_PORT)
++			return rtl8372n_port_mdb_add_vid(priv, port, mdb->addr,
++							 dsa_tag_8021q_standalone_vid(db.dp));
++		return -EOPNOTSUPP;
++	}
++
++	return rtl8372n_port_mdb_add_vid(priv, port, mdb->addr, mdb->vid);
++}
++
++static int
++rtl8372n_port_mdb_del(struct dsa_switch *ds, int port,
++		      const struct switchdev_obj_port_mdb *mdb,
++		      struct dsa_db db)
++{
++	struct realtek_priv *priv = ds->priv;
++	struct dsa_port *dp;
++	int ret;
++
++	if (dsa_is_cpu_port(ds, port) &&
++	    !(is_8021q_tag(priv->tag_proto) && !mdb->vid) &&
++	    dsa_mdb_present_in_other_db(ds, port, mdb, db))
++		return 0;
++
++	if (is_8021q_tag(priv->tag_proto) && !mdb->vid) {
++		if (db.type == DSA_DB_BRIDGE) {
++			struct rtl8372n *chip_data = priv->chip_data;
++			struct rtl837x_bridge_l2_entry *ent;
++			int err = 0;
++
++			mutex_lock(&priv->lut_lock);
++			ent = rtl8372n_bridge_l2_find_locked(chip_data, db.bridge.num,
++							   true, port, mdb->addr);
++			dsa_switch_for_each_user_port(dp, ds) {
++				if (!dsa_port_offloads_bridge(dp, &db.bridge))
++					continue;
++
++				ret = rtl8372n_port_mdb_del_vid_locked(priv, port, mdb->addr,
++							dsa_tag_8021q_standalone_vid(dp));
++				if (ret && !err)
++					err = ret;
++			}
++			if (!err && ent) {
++				list_del(&ent->list);
++				kfree(ent);
++			}
++			mutex_unlock(&priv->lut_lock);
++			return err;
++		}
++		if (db.type == DSA_DB_PORT)
++			return rtl8372n_port_mdb_del_vid(priv, port, mdb->addr,
++							 dsa_tag_8021q_standalone_vid(db.dp));
++		return -EOPNOTSUPP;
++	}
++
++	return rtl8372n_port_mdb_del_vid(priv, port, mdb->addr, mdb->vid);
+ }
+ 
+ static void rtl8372n_port_fast_age(struct dsa_switch *ds, int port)
+@@ -3233,9 +3659,12 @@
+ static int rtl8372n_setup(struct dsa_switch *ds)
+ {
+ 	struct realtek_priv *priv = ds->priv;
++	struct rtl8372n *chip_data = priv->chip_data;
+ 	u32 tmp;
+ 	struct dsa_port *dp;
+ 	int ret;
++
++	INIT_LIST_HEAD(&chip_data->bridge_l2_entries);
+ 
+ 	dsa_switch_for_each_port(dp, ds) {
+ 		if (dsa_port_is_dsa(dp)) {
+@@ -3293,6 +3722,7 @@
+ 	}
+ 
+ 	ds->fdb_isolation = true;
++	ds->max_num_bridges = RTL837X_NUM_PORTS;
+ 	ds->assisted_learning_on_cpu_port = true;
+ 
+ 	// Reset vlan table
+@@ -3304,6 +3734,17 @@
+ 	ret = regmap_read_poll_timeout(priv->map, RTL837X_VLAN_CTRL_REG, tmp,
+ 				       !(tmp & RTL837X_VLAN_CTRL_TABLE_RST_MASK),
+ 				       100, 100000);
++	if (ret)
++		return ret;
++
++	/* Use L2 MAC lookup for multicast entries and bypass local link multicast */
++	ret = rtl837x_reg_bits_write(priv, RTL837X_L2_CTRL_REG,
++				     RTL837X_L2_CTRL_LUT_IPMC_HASH_MASK, 0);
++	if (ret)
++		return ret;
++
++	ret = rtl837x_reg_bits_write(priv, RTL837X_IGMP_CTRL_REG,
++				     RTL837X_IGMP_BYPASS_LOCAL_MASK, 0xf);
+ 	if (ret)
+ 		return ret;
+ 
+diff --git a/src/rtl837x.h b/src/rtl837x.h
+--- a/src/rtl837x.h
++++ b/src/rtl837x.h
+@@ -61,6 +61,7 @@
+ 
+ 	const struct rtl837x_mib_counter *mib_counters;
+ 	unsigned int num_mib_counters;
++	struct mutex lut_lock;		/* Serializes LUT/MDB/FDB RMW (outer to map_lock) */
+ 	struct mutex vlan_lock; /* Serialize port VLAN updates, outside map_lock */
+ 	bool stopping;
+ 	struct mutex mib_lock;		/* Protects MIB counter reads */
+diff --git a/src/rtl837x_l2.c b/src/rtl837x_l2.c
+--- a/src/rtl837x_l2.c
++++ b/src/rtl837x_l2.c
+@@ -8,7 +8,7 @@
+ #include "rtl837x_table.h"
+ 
+ #define RTL837X_LUT_TABLE_SIZE     3
+-#define RTL837X_LEARN_LIMIT_MAX    2112
++#define RTL837X_LEARN_LIMIT_MAX    4160
+ 
+ /* Maximum number of MAC entries a port may learn */
+ #define RTL837X_LUT_PORT_LEARN_LIMIT_REG(port)   (0x5384 + (((port) << 2))) /* port: 0-9 */
+@@ -365,12 +365,14 @@
+ 	int ret;
+ 	u32 tmp;
+ 
++	mutex_lock(&priv->lut_lock);
++
+ 	/* wait busy flag */
+ 	ret = regmap_read_poll_timeout(priv->map, RTL837X_L2_FLUSH_CMD_REG, tmp,
+ 				       ((tmp & RTL837X_L2_FLUSH_CMD_BUSY_MASK) == 0),
+ 		  20, 5000);
+ 	if (ret)
+-		return ret;
++		goto unlock;
+ 
+ 	/* Configure flushing mode; only flush dynamic entries */
+ 	ret = rtl837x_reg_write(priv, RTL837X_L2_FLUSH_CTRL_REG,
+@@ -378,47 +380,50 @@
+ 		   FIELD_PREP(RTL837X_L2_FLUSH_CTRL_TYPE_MASK, RTL837X_L2_FLUSH_CTRL_TYPE_DYNAMIC)
+ 		);
+ 	if (ret)
+-		return ret;
++		goto unlock;
+ 
+ 	ret = rtl837x_reg_write(priv, RTL837X_L2_FLUSH_XID_REG,
+ 				FIELD_PREP(RTL837X_L2_FLUSH_XID_FID_MASK, fid) |
+ 		   FIELD_PREP(RTL837X_L2_FLUSH_XID_VID_MASK, vid)
+ 		);
+ 	if (ret)
+-		return ret;
++		goto unlock;
+ 
+ 	ret = rtl837x_reg_write(priv, RTL837X_L2_FLUSH_CMD_REG,
+ 				FIELD_PREP(RTL837X_L2_FLUSH_CMD_ACT_MASK, 1) |
+ 		   FIELD_PREP(RTL837X_L2_FLUSH_CMD_PORT_MASK, BIT(port))
+ 		);
+ 	if (ret)
+-		return ret;
++		goto unlock;
+ 
+ 	// check busy
+ 	ret = regmap_read_poll_timeout(priv->map, RTL837X_L2_FLUSH_CMD_REG, tmp,
+ 				       ((tmp & RTL837X_L2_FLUSH_CMD_BUSY_MASK) == 0),
+ 		  10, 10000);
+-	if (ret)
+-		return ret;
+-
+-	return 0;
++
++unlock:
++	mutex_unlock(&priv->lut_lock);
++	return ret;
+ }
+ 
+ int rtl837x_lut_l2_flush_all(struct realtek_priv *priv)
+ {
+ 	int ret;
+ 	u32 tmp;
++
++	mutex_lock(&priv->lut_lock);
+ 
+ 	ret = rtl837x_reg_write(priv, RTL837X_L2_FLUSH_ALL_REG,
+ 				FIELD_PREP(RTL837X_L2_FLUSH_ALL_MASK, 1)
+ 		);
+ 	if (ret)
+-		return ret;
++		goto unlock;
+ 
+ 	ret = regmap_read_poll_timeout(priv->map, RTL837X_L2_FLUSH_ALL_REG, tmp,
+ 				       ((tmp & RTL837X_L2_FLUSH_ALL_MASK) == 0),
+ 		  10, 10000);
+-	if (ret)
+-		return ret;
+-	return 0;
+-}
++
++unlock:
++	mutex_unlock(&priv->lut_lock);
++	return ret;
++}
+diff --git a/src/rtl837x_mdio.c b/src/rtl837x_mdio.c
+--- a/src/rtl837x_mdio.c
++++ b/src/rtl837x_mdio.c
+@@ -161,6 +161,10 @@
+ 	if (ret)
+ 		return ret;
+ 
++	ret = devm_mutex_init(dev, &priv->lut_lock);
++	if (ret)
++		return ret;
++
+ 	ret = devm_mutex_init(dev, &priv->vlan_lock);
+ 	if (ret)
+ 		return ret;

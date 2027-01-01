@@ -1,0 +1,504 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 16:00:00 +0800
+Subject: [PATCH] net: ethernet: mtk_ppe: consolidate roaming teardown and offload fixes
+
+Consolidate mtk_ppe unbound flow teardown by MAC on roaming, stats sync,
+and mtk_ppe_offload lifecycle updates.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+diff --git a/drivers/net/ethernet/mediatek/mtk_ppe.c b/drivers/net/ethernet/mediatek/mtk_ppe.c
+--- a/drivers/net/ethernet/mediatek/mtk_ppe.c
++++ b/drivers/net/ethernet/mediatek/mtk_ppe.c
+@@ -543,8 +543,9 @@ int mtk_foe_entry_set_dsa(struct mtk_eth *eth, struct mtk_foe_entry *entry,
+ #if IS_ENABLED(CONFIG_NET_DSA)
+ 	struct mtk_foe_mac_info *l2;
+ 
+-	if (proto == DSA_TAG_PROTO_MXL862_8021Q) {
+-		mtk_foe_entry_set_vlan(eth, entry, port + GENMASK(11, 10));
++	if (proto == DSA_TAG_PROTO_MXL862_8021Q ||
++	    proto == DSA_TAG_PROTO_RTL837X_8021Q) {
++		return mtk_foe_entry_set_vlan(eth, entry, port + GENMASK(11, 10));
+ 	} else {
+ 		l2 = mtk_foe_entry_l2(eth, entry);
+ 		l2->etype = BIT(port);
+@@ -711,28 +712,6 @@ bool mtk_flow_entry_match(struct mtk_eth *eth, struct mtk_flow_entry *entry,
+ 	return !memcmp(&entry->data.data, &data->data, len - 4);
+ }
+ 
+-static bool mtk_foe_mac_match(struct mtk_foe_entry *entry, u8 *mac)
+-{
+-	int type;
+-
+-	type = FIELD_GET(MTK_FOE_IB1_PACKET_TYPE, entry->ib1);
+-	if (type > MTK_PPE_PKT_TYPE_IPV4_DSLITE) {
+-		if(((swab32(entry->ipv6.l2.dest_mac_hi) == *(u32 *)mac) &&
+-		    (swab16(entry->ipv6.l2.dest_mac_lo) == *(u16 *)&mac[4])) ||
+-		   ((swab32(entry->ipv6.l2.src_mac_hi) == *(u32 *)mac) &&
+-		    (swab16(entry->ipv6.l2.src_mac_lo) == *(u16 *)&mac[4])))
+-			return true;
+-	} else {
+-		if(((swab32(entry->ipv4.l2.dest_mac_hi) == *(u32 *)mac) &&
+-		    (swab16(entry->ipv4.l2.dest_mac_lo) == *(u16 *)&mac[4])) ||
+-		   ((swab32(entry->ipv4.l2.src_mac_hi) == *(u32 *)mac) &&
+-		    (swab16(entry->ipv4.l2.src_mac_lo) == *(u16 *)&mac[4])))
+-			return true;
+-	}
+-
+-	return false;
+-}
+-
+ static void
+ __mtk_foe_entry_clear(struct mtk_ppe *ppe, struct mtk_flow_entry *entry,
+ 		      bool set_state)
+@@ -856,7 +835,7 @@ mtk_flow_entry_update_l2(struct mtk_ppe *ppe, struct mtk_flow_entry *entry)
+ 		if (!mtk_flow_entry_update(ppe, cur, packets, bytes)) {
+ 			entry->prev_packets += cur->prev_packets;
+ 			entry->prev_bytes += cur->prev_bytes;
+-			__mtk_foe_entry_clear(ppe, entry, false);
++			__mtk_foe_entry_clear(ppe, cur, false);
+ 			continue;
+ 		}
+ 
+@@ -954,7 +933,8 @@ void mtk_foe_entry_clear(struct mtk_ppe *ppe, struct mtk_flow_entry *entry)
+ {
+ 	spin_lock_bh(&ppe_lock);
+ 	__mtk_foe_entry_clear(ppe, entry, true);
+-	hlist_del_init(&entry->list);
++	if (entry->type != MTK_FLOW_TYPE_L2)
++		hlist_del_init(&entry->list);
+ 	spin_unlock_bh(&ppe_lock);
+ }
+ 
+@@ -1213,12 +1193,19 @@ void mtk_ppe_deinit(struct mtk_eth *eth)
+ {
+ 	int i;
+ 
++	mtk_ppe_roaming_stop(eth);
++
+ 	for (i = 0; i < ARRAY_SIZE(eth->ppe); i++) {
+ 		if (!eth->ppe[i])
+-			return;
++			continue;
+ 		rhashtable_destroy(&eth->ppe[i]->l2_flows);
++		eth->ppe[i] = NULL;
++	}
++
++	if (eth->flow_table_initialized) {
++		rhashtable_destroy(&eth->flow_table);
++		eth->flow_table_initialized = false;
+ 	}
+-	rhashtable_destroy(&eth->flow_table);
+ }
+ 
+ static void mtk_ppe_init_foe_table(struct mtk_ppe *ppe)
+@@ -1415,79 +1402,6 @@ int mtk_ppe_stop(struct mtk_ppe *ppe)
+ 	return 0;
+ }
+ 
+-static int
+-mtk_ppe_check_wdma_path(struct mtk_eth *eth, struct mtk_foe_entry *foe)
+-{
+-	u32 sp, winfo;
+-	u32 *ib2;
+-
+-	ib2 = mtk_foe_entry_ib2(eth, foe);
+-	sp = mtk_get_ib1_sp(eth, foe);
+-	winfo = FIELD_GET(MTK_FOE_IB2_WDMA_WINFO, *ib2);
+-
+-	if (winfo || (sp == PSE_WDMA0_PORT ||
+-		      sp == PSE_WDMA1_PORT ||
+-		      sp == PSE_WDMA2_PORT))
+-		return 1;
+-
+-	return 0;
+-}
+-
+-static int
+-mtk_flow_offload_teardown_by_roaming(struct mtk_ppe *ppe, u8 *mac)
+-{
+-	int i, j, count = 0;
+-
+-	if (!ppe)
+-		return 0;
+-
+-	for (i = 0; i < MTK_PPE_ENTRIES; i++) {
+-		struct mtk_foe_entry *entry = mtk_foe_get_entry(ppe, i);
+-		struct flow_offload_tuple tuple;
+-		int type, state;
+-
+-		state = FIELD_GET(MTK_FOE_IB1_STATE, entry->ib1);
+-		if (state != MTK_FOE_STATE_BIND || !mtk_foe_mac_match(entry, mac) ||
+-		    !mtk_ppe_check_wdma_path(ppe->eth, entry))
+-			continue;
+-
+-		memset(&tuple, 0, sizeof(tuple));
+-
+-		if (entry->ib1 & MTK_FOE_IB1_UDP)
+-			tuple.l4proto = IPPROTO_UDP;
+-		else
+-			tuple.l4proto = IPPROTO_TCP;
+-
+-		type = FIELD_GET(MTK_FOE_IB1_PACKET_TYPE, entry->ib1);
+-		if (type > MTK_PPE_PKT_TYPE_IPV4_DSLITE) {
+-			tuple.l3proto = NFPROTO_IPV6;
+-			tuple.src_port = htons(entry->ipv6.src_port);
+-			tuple.dst_port = htons(entry->ipv6.src_port);
+-			for (j = 0; j < 4; j ++) {
+-				tuple.src_v6.s6_addr32[j] = htonl(entry->ipv6.src_ip[j]);
+-				tuple.dst_v6.s6_addr32[j] = htonl(entry->ipv6.dest_ip[j]);
+-			}
+-		} else {
+-			tuple.l3proto = NFPROTO_IPV4;
+-			tuple.src_port = htons(entry->ipv4.orig.src_port);
+-			tuple.dst_port = htons(entry->ipv4.orig.dest_port);
+-			tuple.src_v4.s_addr = htonl(entry->ipv4.orig.src_ip);
+-			tuple.dst_v4.s_addr = htonl(entry->ipv4.orig.dest_ip);
+-		}
+-
+-		flow_offload_teardown_by_tuple(&tuple);
+-		count++;
+-
+-		pr_info("mtk_ppe: the roamiing entry (%x) has been deleted\n", i);
+-	}
+-
+-	if (!count && ppe->eth->debug_level >= 4)
+-		pr_warn("mtk_ppe: the roaming entry was not found in the PPE(%d)\n",
+-			ppe->index);
+-
+-	return count;
+-}
+-
+ static void mtk_ppe_roam_handler(struct work_struct *work)
+ {
+ 	struct mtk_eth *eth = container_of(work, struct mtk_eth, ppe_roam_work);
+@@ -1497,7 +1411,7 @@ static void mtk_ppe_roam_handler(struct work_struct *work)
+ 	struct nlmsghdr *nlh;
+ 	struct ndmsg *ndm;
+ 	struct nlattr *nla;
+-	int len, ifindex, i;
++	int len, ifindex;
+ 	u8 mac[ETH_ALEN];
+ 
+ 	if (!eth->ppe_roam_sock)
+@@ -1516,7 +1430,9 @@ static void mtk_ppe_roam_handler(struct work_struct *work)
+ 	if (!NLMSG_OK(nlh, len) || nlh->nlmsg_type != RTM_NEWNEIGH)
+ 		goto out;
+ 
+-	len = nlh->nlmsg_len - NLMSG_HDRLEN;
++	if (nlh->nlmsg_len < NLMSG_LENGTH(sizeof(*ndm)))
++		goto out;
++
+ 	ndm = (struct ndmsg *)NLMSG_DATA(nlh);
+ 	if (ndm->ndm_family != PF_BRIDGE)
+ 		goto out;
+@@ -1526,16 +1442,15 @@ static void mtk_ppe_roam_handler(struct work_struct *work)
+ 	if (!dev)
+ 		goto out;
+ 
+-	if (!dev->ieee80211_ptr)
++	if (!mtk_dev_is_wireless(dev))
+ 		goto out;
+ 
+ 	nla = (struct nlattr *)((unsigned char *)ndm + sizeof(struct ndmsg));
+-	len -= NLMSG_LENGTH(sizeof(struct ndmsg));
++	len = nlh->nlmsg_len - NLMSG_LENGTH(sizeof(*ndm));
+ 	while (nla_ok(nla, len)) {
+-		if (nla_type(nla) == NDA_LLADDR) {
++		if (nla_type(nla) == NDA_LLADDR && nla_len(nla) == ETH_ALEN) {
+ 			memcpy(mac, nla_data(nla), ETH_ALEN);
+-			for (i = 0; i < ARRAY_SIZE(eth->ppe); i++)
+-				mtk_flow_offload_teardown_by_roaming(eth->ppe[i], mac);
++			flow_offload_teardown_by_mac(mac);
+ 			if (eth->debug_level >= 6)
+ 				pr_info("mtk_ppe: the neighbor (%pM) has been updated\n", mac);
+ 		}
+@@ -1545,7 +1460,7 @@ static void mtk_ppe_roam_handler(struct work_struct *work)
+ out:
+ 	if (dev)
+ 		dev_put(dev);
+-	if (!work_pending(&eth->ppe_roam_work))
++	if (eth->ppe_roam_sock && !work_pending(&eth->ppe_roam_work))
+ 		schedule_work(&eth->ppe_roam_work);
+ }
+ 
+@@ -1591,12 +1506,14 @@ out:
+ 
+ int mtk_ppe_roaming_stop(struct mtk_eth *eth)
+ {
+-	if (!eth->ppe_roam_sock)
++	struct socket *sock = eth->ppe_roam_sock;
++
++	if (!sock)
+ 		return -ENOENT;
+ 
+-	cancel_work_sync(&eth->ppe_roam_work);
+-	sock_release(eth->ppe_roam_sock);
+ 	eth->ppe_roam_sock = NULL;
++	cancel_work_sync(&eth->ppe_roam_work);
++	sock_release(sock);
+ 
+ 	pr_info("mtk_ppe: roaming work has been deactivated\n");
+ 
+diff --git a/drivers/net/ethernet/mediatek/mtk_ppe_offload.c b/drivers/net/ethernet/mediatek/mtk_ppe_offload.c
+--- a/drivers/net/ethernet/mediatek/mtk_ppe_offload.c
++++ b/drivers/net/ethernet/mediatek/mtk_ppe_offload.c
+@@ -12,6 +12,9 @@
+ #include <net/netfilter/nf_conntrack_acct.h>
+ #include <net/netfilter/nf_flow_table.h>
+ #include <net/dsa.h>
++#if IS_ENABLED(CONFIG_NET_DSA)
++#include <linux/dsa/8021q.h>
++#endif
+ #include <net/cfg80211.h>
+ #include "mtk_eth_soc.h"
+ #include "mtk_wed.h"
+@@ -96,6 +99,7 @@ mtk_flow_get_wdma_info(struct net_device *dev, const u8 *addr, struct mtk_wdma_i
+ {
+ 	struct net_device_path_ctx ctx = {};
+ 	struct net_device_path path = {};
++	int err;
+ 
+ 	if (!dev)
+ 		return -ENODEV;
+@@ -112,7 +116,10 @@ mtk_flow_get_wdma_info(struct net_device *dev, const u8 *addr, struct mtk_wdma_i
+ 
+ 	path.mtk_wdma.tid = info->tid;
+ 
+-	if (dev->netdev_ops->ndo_fill_forward_path(&ctx, &path))
++	rcu_read_lock();
++	err = dev->netdev_ops->ndo_fill_forward_path(&ctx, &path);
++	rcu_read_unlock();
++	if (err)
+ 		return -1;
+ 
+ 	if (path.type != DEV_PATH_MTK_WDMA)
+@@ -170,23 +177,40 @@ mtk_flow_mangle_ipv4(const struct flow_action_entry *act,
+ }
+ 
+ static int
+-mtk_flow_get_dsa_port(struct net_device **dev, int *proto)
++mtk_flow_get_dsa_info(struct net_device **dev, int *proto, u16 *tag_vid)
+ {
+ #if IS_ENABLED(CONFIG_NET_DSA)
+ 	struct dsa_port *dp;
++	int tag_proto;
++
++	if (!dev || !*dev)
++		return -ENODEV;
+ 
+ 	dp = dsa_port_from_netdev(*dev);
+ 	if (IS_ERR(dp))
+ 		return -ENODEV;
+ 
+-	if (dp->cpu_dp->tag_ops->proto != DSA_TAG_PROTO_MTK &&
+-	    dp->cpu_dp->tag_ops->proto != DSA_TAG_PROTO_MXL862_8021Q)
++	if (!dp->cpu_dp || !dp->cpu_dp->tag_ops)
++		return -ENODEV;
++
++	tag_proto = dp->cpu_dp->tag_ops->proto;
++	if (tag_proto != DSA_TAG_PROTO_MTK &&
++	    tag_proto != DSA_TAG_PROTO_MXL862_8021Q &&
++	    tag_proto != DSA_TAG_PROTO_RTL837X_8021Q)
+ 		return -ENODEV;
+ 
+ 	*dev = dsa_port_to_master(dp);
+ 
+ 	if (proto)
+-		*proto = dp->cpu_dp->tag_ops->proto;
++		*proto = tag_proto;
++
++	if (tag_vid) {
++		if (tag_proto == DSA_TAG_PROTO_RTL837X_8021Q ||
++		    tag_proto == DSA_TAG_PROTO_MXL862_8021Q)
++			*tag_vid = dsa_tag_8021q_standalone_vid(dp);
++		else
++			*tag_vid = 0;
++	}
+ 
+ 	return dp->index;
+ #else
+@@ -194,6 +218,12 @@ mtk_flow_get_dsa_port(struct net_device **dev, int *proto)
+ #endif
+ }
+ 
++static int
++mtk_flow_get_dsa_port(struct net_device **dev, int *proto)
++{
++	return mtk_flow_get_dsa_info(dev, proto, NULL);
++}
++
+ static int
+ mtk_flow_get_ct_dir(struct mtk_eth *eth, struct mtk_foe_entry *foe,
+ 		    struct nf_conn *ct)
+@@ -292,6 +322,16 @@ mtk_flow_is_tcp_ack(struct mtk_eth *eth, struct mtk_foe_entry *foe,
+ 	return (avg[dir] <= 64 && avg[dir] < avg[!dir]);
+ }
+ 
++/* nf_conn::mark is optional when conntrack mark support is disabled. */
++static inline u32 mtk_flow_get_ct_mark(const struct nf_conn *ct)
++{
++#if IS_ENABLED(CONFIG_NF_CONNTRACK_MARK)
++	return READ_ONCE(ct->mark);
++#else
++	return 0;
++#endif
++}
++
+ static int
+ mtk_flow_set_output_device(struct mtk_eth *eth, struct mtk_foe_entry *foe,
+ 			   struct net_device *idev, struct net_device *odev,
+@@ -302,7 +342,8 @@ mtk_flow_set_output_device(struct mtk_eth *eth, struct mtk_foe_entry *foe,
+ 	struct nf_conn *ct = NULL;
+ 	struct mtk_mac *mac;
+ 	u32 ct_mark = 0;
+-	int pse_port, dsa_port, dsa_proto, queue;
++	u16 dsa_tag_vid = 0;
++	int pse_port, dsa_port, dsa_proto = 0, queue, err;
+ 
+ 	info.tid = dscp;
+ 
+@@ -330,7 +371,7 @@ mtk_flow_set_output_device(struct mtk_eth *eth, struct mtk_foe_entry *foe,
+ 		goto out;
+ 	}
+ 
+-	dsa_port = mtk_flow_get_dsa_port(&odev, &dsa_proto);
++	dsa_port = mtk_flow_get_dsa_info(&odev, &dsa_proto, &dsa_tag_vid);
+ 
+ 	if (odev == eth->netdev[0]) {
+ 		mac = eth->mac[0];
+@@ -345,7 +386,16 @@ mtk_flow_set_output_device(struct mtk_eth *eth, struct mtk_foe_entry *foe,
+ 		return -EOPNOTSUPP;
+ 
+ 	if (dsa_port >= 0) {
+-		mtk_foe_entry_set_dsa(eth, foe, dsa_proto, dsa_port);
++		if (dsa_proto == DSA_TAG_PROTO_RTL837X_8021Q ||
++		    dsa_proto == DSA_TAG_PROTO_MXL862_8021Q)
++			err = mtk_foe_entry_set_vlan(eth, foe, dsa_tag_vid);
++		else
++			err = mtk_foe_entry_set_dsa(eth, foe, dsa_proto, dsa_port);
++		if (err)
++			return err;
++		if (mac->id >= MTK_MAX_DEVS ||
++		    dsa_port >= ARRAY_SIZE(mac->dsa_user_idx))
++			return -EOPNOTSUPP;
+ 		queue = MTK_MAX_DEVS + eth->pppq_ofs[mac->id] + mac->dsa_user_idx[dsa_port];
+ 	} else {
+ 		queue = (pse_port == PSE_GDM3_PORT) ? 2 : pse_port - 1;
+@@ -353,7 +403,7 @@ mtk_flow_set_output_device(struct mtk_eth *eth, struct mtk_foe_entry *foe,
+ 
+ 	if (f->flow && f->flow->ct) {
+ 		ct = f->flow->ct;
+-		ct_mark = ct->mark;
++		ct_mark = mtk_flow_get_ct_mark(ct);
+ 	}
+ 
+ 	if ((eth->qos_toggle == 2 || eth->qos_toggle == 3) && mtk_ppe_check_pppq_path(mac, idev, dsa_port)) {
+@@ -389,6 +439,25 @@ out:
+ 	return 0;
+ }
+ 
++static bool mtk_ppe_occupancy_over_watermark(struct mtk_ppe *ppe)
++{
++	u32 i, bound = 0, total = MTK_PPE_ENTRIES;
++
++	if (!ppe || !ppe->foe_table || !total)
++		return false;
++
++	for (i = 0; i < total; i++) {
++		struct mtk_foe_entry *hwe = mtk_foe_get_entry(ppe, i);
++
++		if (FIELD_GET(MTK_FOE_IB1_STATE, READ_ONCE(hwe->ib1)) ==
++		    MTK_FOE_STATE_BIND)
++			bound++;
++	}
++
++	return (u64)bound * 1000ULL >=
++	       (u64)total * MTK_PPE_OCCUPANCY_WATERMARK_PERMILLE;
++}
++
+ static int
+ mtk_flow_offload_replace(struct mtk_eth *eth, struct flow_cls_offload *f,
+ 			 int ppe_index)
+@@ -430,6 +499,12 @@ mtk_flow_offload_replace(struct mtk_eth *eth, struct flow_cls_offload *f,
+ 		return -EOPNOTSUPP;
+ 	}
+ 
++	if (ppe_index < 0 || ppe_index >= ARRAY_SIZE(eth->ppe) ||
++	    mtk_ppe_occupancy_over_watermark(eth->ppe[ppe_index])) {
++		nf_flow_multitier_inc_watermark_defer();
++		return -ENOSPC;
++	}
++
+ 	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_CONTROL)) {
+ 		struct flow_match_control match;
+ 
+@@ -614,21 +689,27 @@ mtk_flow_offload_replace(struct mtk_eth *eth, struct flow_cls_offload *f,
+ 	if (err)
+ 		return err;
+ 
+-	if (wed_index >= 0 && (err = mtk_wed_flow_add(wed_index)) < 0)
+-		return err;
+-
+ 	if (offload_type == MTK_PPE_PKT_TYPE_BRIDGE)
+ 		foe.bridge.vlan = data.vlan_in;
+ 
+-	for (i = 0; i < data.vlan.num; i++)
+-		mtk_foe_entry_set_vlan(eth, &foe, data.vlan.vlans[i].id);
++	for (i = 0; i < data.vlan.num; i++) {
++		err = mtk_foe_entry_set_vlan(eth, &foe, data.vlan.vlans[i].id);
++		if (err)
++			return err;
++	}
+ 
+ 	if (data.pppoe.num == 1)
+ 		mtk_foe_entry_set_pppoe(eth, &foe, data.pppoe.sid);
+ 
++	if (wed_index >= 0 && (err = mtk_wed_flow_add(wed_index)) < 0)
++		return err;
++
+ 	entry = kzalloc(sizeof(*entry), GFP_KERNEL);
+-	if (!entry)
++	if (!entry) {
++		if (wed_index >= 0)
++			mtk_wed_flow_remove(wed_index);
+ 		return -ENOMEM;
++	}
+ 
+ 	entry->cookie = f->cookie;
+ 	memcpy(&entry->data, &foe, sizeof(entry->data));
+@@ -705,6 +786,11 @@ int mtk_flow_offload_cmd(struct mtk_eth *eth, struct flow_cls_offload *cls,
+ 	int err;
+ 
+ 	mutex_lock(&mtk_flow_offload_mutex);
++	if (!mtk_native_ppe_ready(eth, ppe_index)) {
++		mutex_unlock(&mtk_flow_offload_mutex);
++		return -EOPNOTSUPP;
++	}
++
+ 	switch (cls->command) {
+ 	case FLOW_CLS_REPLACE:
+ 		err = mtk_flow_offload_replace(eth, cls, ppe_index);
+@@ -764,6 +850,9 @@ mtk_eth_setup_tc_block(struct net_device *dev, struct flow_block_offload *f)
+ 
+ 	switch (f->command) {
+ 	case FLOW_BLOCK_BIND:
++		if (!mtk_native_ppe_ready(eth, 0))
++			return -EOPNOTSUPP;
++
+ 		block_cb = flow_block_cb_lookup(f->block, cb, dev);
+ 		if (block_cb) {
+ 			flow_block_cb_incref(block_cb);
+@@ -806,5 +895,11 @@ int mtk_eth_setup_tc(struct net_device *dev, enum tc_setup_type type,
+ 
+ int mtk_eth_offload_init(struct mtk_eth *eth)
+ {
+-	return rhashtable_init(&eth->flow_table, &mtk_flow_ht_params);
++	int err;
++
++	err = rhashtable_init(&eth->flow_table, &mtk_flow_ht_params);
++	if (!err)
++		eth->flow_table_initialized = true;
++
++	return err;
+ }

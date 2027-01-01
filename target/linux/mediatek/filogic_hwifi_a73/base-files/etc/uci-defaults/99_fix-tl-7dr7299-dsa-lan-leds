@@ -1,0 +1,49 @@
+#!/bin/sh
+
+. /lib/functions.sh
+
+_led_exists_for_sysfs() {
+	local cfg="$1"
+	local target_sysfs="$2"
+	local cur_sysfs=""
+
+	config_get cur_sysfs "$cfg" sysfs
+	[ "$cur_sysfs" = "$target_sysfs" ] && _led_found=1
+}
+
+_ensure_dsa_lan_led() {
+	local idx="$1"
+	local mdio="$2"
+	local sec="led_lan${idx}"
+	local name="LAN${idx}"
+	local sysfs="mdio-bus:0${mdio}:00:green:lan"
+	local dev="lan${idx}"
+
+	[ -n "$(uci -q get "system.${sec}")" ] && return 0
+
+	_led_found=0
+	config_foreach _led_exists_for_sysfs led "$sysfs"
+	[ "$_led_found" -eq 1 ] && return 0
+
+	uci set "system.${sec}=led"
+	uci set "system.${sec}.name=${name}"
+	uci set "system.${sec}.sysfs=${sysfs}"
+	uci set "system.${sec}.trigger=netdev"
+	uci set "system.${sec}.dev=${dev}"
+	uci set "system.${sec}.mode=link tx rx"
+	changed=1
+}
+
+case "$(board_name)" in
+tplink,tl-7dr7299-v1-dsa)
+	config_load system
+	changed=0
+	_ensure_dsa_lan_led 3 4
+	_ensure_dsa_lan_led 4 5
+	_ensure_dsa_lan_led 5 6
+	_ensure_dsa_lan_led 6 7
+	[ "$changed" -eq 1 ] && uci commit system
+	;;
+esac
+
+exit 0

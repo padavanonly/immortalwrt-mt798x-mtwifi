@@ -1,0 +1,14 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 16:00:00 +0800
+Subject: [PATCH] patches-v2: warp fix out of tree include paths
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/Makefile
++++ b/Makefile
+@@ -1,4 +1,4 @@
+-ccflags-y += $(MODULE_FLAGS) -Inet/nat -I$(PKG_BUILD_DIR)../warp -I$(PKG_BUILD_DIR)../warp/mcu -DCONFIG_WARP_VERSION=$(CONFIG_WARP_VERSION)
++ccflags-y += $(MODULE_FLAGS) -Inet/nat -I$(src) -I$(src)/mcu -DCONFIG_WARP_VERSION=$(CONFIG_WARP_VERSION)
+ 
+ ifeq ($(CONFIG_WARP_ATC_SUPPORT), y)
+ ccflags-y += -DCONFIG_WARP_ATC_SUPPORT

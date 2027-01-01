@@ -1,0 +1,427 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 16:00:00 +0800
+Subject: [PATCH] arm64: dts: mediatek: add vendor netsys, NPU, HNAT, and WED DT updates
+
+Consolidate vendor DTS updates for MT7981, MT7986A, MT7987, and MT7988A
+covering NPU/HNAT bindings, WED ring depths, and netsys properties.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+diff --git a/arch/arm64/boot/dts/mediatek/mt7981.dtsi b/arch/arm64/boot/dts/mediatek/mt7981.dtsi
+--- a/arch/arm64/boot/dts/mediatek/mt7981.dtsi
++++ b/arch/arm64/boot/dts/mediatek/mt7981.dtsi
+@@ -101,18 +101,23 @@
+ 		};
+ 
+ 		wmcpu_emi: wmcpu-reserved@47c80000 {
++			compatible = "mediatek,wmcpu-reserved";
+ 			reg = <0 0x47c80000 0 0x100000>;
+ 			no-map;
+ 		};
+ 
+ 		wo_emi0: wo-emi@47d80000 {
++			compatible = "mediatek,wocpu0_emi";
+ 			reg = <0 0x47d80000 0 0x40000>;
+ 			no-map;
++			shared = <0>;
+ 		};
+ 
+ 		wo_data: wo-data@47dc0000 {
++			compatible = "mediatek,wocpu_data";
+ 			reg = <0 0x47dc0000 0 0x240000>;
+ 			no-map;
++			shared = <1>;
+ 		};
+ 	};
+ 
+@@ -135,6 +140,9 @@
+ 		consys: consys@10000000 {
+ 			compatible = "mediatek,mt7981-consys";
+ 			reg = <0 0x10000000 0 0x8600000>;
++			clocks = <&topckgen CLK_TOP_NETSYS_MCU_SEL>,
++				 <&topckgen CLK_TOP_AP2CNN_HOST_SEL>;
++			clock-names = "mcu", "ap2conn";
+ 			memory-region = <&wmcpu_emi>;
+ 		};
+ 
+@@ -594,10 +602,25 @@
+ 			#size-cells = <1>;
+ 		};
+ 
++		hnat: hnat@15000000 {
++			compatible = "mediatek,mtk-hnat_v4";
++			reg = <0 0x15100000 0 0x80000>;
++			resets = <&ethsys 0>;
++			reset-names = "mtketh";
++			mtketh-wan = "eth1";
++			mtketh-lan = "eth0";
++			mtketh-max-gmac = <2>;
++			mtketh-ppe-num = <2>;
++			ext-devices-prefix = "usb","wwan","qmimux","rmnet","mhi_","eth2","eth3","eth4";
++		};
++
+ 		wed: wed@15010000 {
+-			compatible = "mediatek,mt7981-wed",
++			compatible = "mediatek,wed",
++				     "mediatek,mt7981-wed",
+ 				     "mediatek,mt7986-wed",
+ 				     "syscon";
++			wed_num = <1>;
++			pci_slot_map = <0>, <1>;
+ 			reg = <0 0x15010000 0 0x1000>;
+ 			interrupt-parent = <&gic>;
+ 			interrupts = <GIC_SPI 205 IRQ_TYPE_LEVEL_HIGH>;
+@@ -612,7 +635,11 @@
+ 		eth: ethernet@15100000 {
+ 			compatible = "mediatek,mt7981-eth";
+ 			reg = <0 0x15100000 0 0x80000>;
+-			interrupts = <GIC_SPI 196 IRQ_TYPE_LEVEL_HIGH>,
++			interrupts = <GIC_SPI 189 IRQ_TYPE_LEVEL_HIGH>,
++					<GIC_SPI 190 IRQ_TYPE_LEVEL_HIGH>,
++					<GIC_SPI 191 IRQ_TYPE_LEVEL_HIGH>,
++					<GIC_SPI 192 IRQ_TYPE_LEVEL_HIGH>,
++					<GIC_SPI 196 IRQ_TYPE_LEVEL_HIGH>,
+ 					<GIC_SPI 197 IRQ_TYPE_LEVEL_HIGH>,
+ 					<GIC_SPI 198 IRQ_TYPE_LEVEL_HIGH>,
+ 					<GIC_SPI 199 IRQ_TYPE_LEVEL_HIGH>;
+@@ -689,7 +716,7 @@
+ 		};
+ 
+ 		wo_cpuboot: syscon@15194000 {
+-			compatible = "mediatek,mt7986-wo-cpuboot", "syscon";
++			compatible = "mediatek,wocpu_boot", "mediatek,mt7986-wo-cpuboot", "syscon";
+ 			reg = <0 0x15194000 0 0x1000>;
+ 		};
+ 
+@@ -710,12 +737,12 @@
+ 		};
+ 
+ 		wo_ilm0: syscon@151e0000 {
+-			compatible = "mediatek,mt7986-wo-ilm", "syscon";
++			compatible = "mediatek,wocpu0_ilm", "mediatek,mt7986-wo-ilm", "syscon";
+ 			reg = <0 0x151e0000 0 0x8000>;
+ 		};
+ 
+ 		wo_dlm0: syscon@151e8000 {
+-			compatible = "mediatek,mt7986-wo-dlm", "syscon";
++			compatible = "mediatek,wocpu_dlm", "mediatek,mt7986-wo-dlm", "syscon";
+ 			reg = <0 0x151e8000 0 0x2000>;
+ 		};
+ 
+@@ -738,6 +765,16 @@
+ 			memory-region = <&wmcpu_emi>;
+ 			status = "disabled";
+ 		};
++
++		wbsys: wbsys@18000000 {
++			compatible = "mediatek,wbsys";
++			reg = <0 0x18000000 0 0x1000000>;
++			interrupts = <GIC_SPI 213 IRQ_TYPE_LEVEL_HIGH>,
++				     <GIC_SPI 214 IRQ_TYPE_LEVEL_HIGH>,
++				     <GIC_SPI 215 IRQ_TYPE_LEVEL_HIGH>,
++				     <GIC_SPI 216 IRQ_TYPE_LEVEL_HIGH>;
++			chip_id = <0x7981>;
++		};
+ 	};
+ 
+ 	thermal-zones {
+diff --git a/arch/arm64/boot/dts/mediatek/mt7986a.dtsi b/arch/arm64/boot/dts/mediatek/mt7986a.dtsi
+--- a/arch/arm64/boot/dts/mediatek/mt7986a.dtsi
++++ b/arch/arm64/boot/dts/mediatek/mt7986a.dtsi
+@@ -89,23 +89,30 @@
+ 		};
+ 
+ 		wmcpu_emi: wmcpu-reserved@4fc00000 {
++			compatible = "mediatek,wmcpu-reserved";
+ 			no-map;
+ 			reg = <0 0x4fc00000 0 0x00100000>;
+ 		};
+ 
+ 		wo_emi0: wo-emi@4fd00000 {
++			compatible = "mediatek,wocpu0_emi";
+ 			reg = <0 0x4fd00000 0 0x40000>;
+ 			no-map;
++			shared = <0>;
+ 		};
+ 
+ 		wo_emi1: wo-emi@4fd40000 {
++			compatible = "mediatek,wocpu1_emi";
+ 			reg = <0 0x4fd40000 0 0x40000>;
+ 			no-map;
++			shared = <0>;
+ 		};
+ 
+ 		wo_data: wo-data@4fd80000 {
++			compatible = "mediatek,wocpu_data";
+ 			reg = <0 0x4fd80000 0 0x240000>;
+ 			no-map;
++			shared = <1>;
+ 		};
+ 	};
+ 
+@@ -135,8 +142,18 @@
+ 			#reset-cells = <1>;
+ 		};
+ 
++		consys: consys@10000000 {
++			compatible = "mediatek,mt7986-consys";
++			reg = <0 0x10000000 0 0x8600000>;
++			clocks = <&topckgen CLK_TOP_CONN_MCUSYS_SEL>,
++				 <&topckgen CLK_TOP_AP2CNN_HOST_SEL>;
++			clock-names = "mcu", "ap2conn";
++			memory-region = <&wmcpu_emi>;
++		};
++
+ 		wed_pcie: wed-pcie@10003000 {
+-			compatible = "mediatek,mt7986-wed-pcie",
++			compatible = "mediatek,wed_pcie",
++				     "mediatek,mt7986-wed-pcie",
+ 				     "syscon";
+ 			reg = <0 0x10003000 0 0x10>;
+ 		};
+@@ -506,9 +523,30 @@
+ 			 #reset-cells = <1>;
+ 		};
+ 
++		hnat: hnat@15000000 {
++			compatible = "mediatek,mtk-hnat_v4";
++			reg = <0 0x15100000 0 0x80000>;
++			resets = <&ethsys 0>;
++			reset-names = "mtketh";
++			mtketh-wan = "eth1";
++			mtketh-lan = "eth0";
++			mtketh-max-gmac = <2>;
++			mtketh-ppe-num = <2>;
++			ext-devices-prefix = "usb","wwan","qmimux","rmnet","mhi_","eth2","eth3","eth4";
++		};
++
++		wdma: wdma@15104800 {
++			compatible = "mediatek,wed-wdma";
++			reg = <0 0x15104800 0 0x400>,
++			      <0 0x15104c00 0 0x400>;
++		};
++
+ 		wed0: wed@15010000 {
+-			compatible = "mediatek,mt7986-wed",
++			compatible = "mediatek,wed",
++				     "mediatek,mt7986-wed",
+ 				     "syscon";
++			wed_num = <2>;
++			pci_slot_map = <0>, <1>;
+ 			reg = <0 0x15010000 0 0x1000>;
+ 			interrupt-parent = <&gic>;
+ 			interrupts = <GIC_SPI 205 IRQ_TYPE_LEVEL_HIGH>;
+@@ -521,8 +559,10 @@
+ 		};
+ 
+ 		wed1: wed@15011000 {
+-			compatible = "mediatek,mt7986-wed",
++			compatible = "mediatek,wed2",
++				     "mediatek,mt7986-wed",
+ 				     "syscon";
++			wed_num = <2>;
+ 			reg = <0 0x15011000 0 0x1000>;
+ 			interrupt-parent = <&gic>;
+ 			interrupts = <GIC_SPI 206 IRQ_TYPE_LEVEL_HIGH>;
+@@ -537,7 +577,11 @@
+ 		eth: ethernet@15100000 {
+ 			compatible = "mediatek,mt7986-eth";
+ 			reg = <0 0x15100000 0 0x80000>;
+-			interrupts = <GIC_SPI 196 IRQ_TYPE_LEVEL_HIGH>,
++			interrupts = <GIC_SPI 189 IRQ_TYPE_LEVEL_HIGH>,
++				     <GIC_SPI 190 IRQ_TYPE_LEVEL_HIGH>,
++				     <GIC_SPI 191 IRQ_TYPE_LEVEL_HIGH>,
++				     <GIC_SPI 192 IRQ_TYPE_LEVEL_HIGH>,
++				     <GIC_SPI 196 IRQ_TYPE_LEVEL_HIGH>,
+ 				     <GIC_SPI 197 IRQ_TYPE_LEVEL_HIGH>,
+ 				     <GIC_SPI 198 IRQ_TYPE_LEVEL_HIGH>,
+ 				     <GIC_SPI 199 IRQ_TYPE_LEVEL_HIGH>;
+@@ -575,6 +619,15 @@
+ 			status = "disabled";
+ 		};
+ 
++		ap2woccif: ap2woccif@151a5000 {
++			compatible = "mediatek,ap2woccif";
++			reg = <0 0x151a5000 0 0x1000>,
++			      <0 0x151ad000 0 0x1000>;
++			interrupt-parent = <&gic>;
++			interrupts = <GIC_SPI 211 IRQ_TYPE_LEVEL_HIGH>,
++				     <GIC_SPI 212 IRQ_TYPE_LEVEL_HIGH>;
++		};
++
+ 		wo_ccif0: syscon@151a5000 {
+ 			compatible = "mediatek,mt7986-wo-ccif", "syscon";
+ 			reg = <0 0x151a5000 0 0x1000>;
+@@ -590,18 +643,19 @@
+ 		};
+ 
+ 		wo_ilm0: syscon@151e0000 {
+-			compatible = "mediatek,mt7986-wo-ilm", "syscon";
++			compatible = "mediatek,wocpu0_ilm", "mediatek,mt7986-wo-ilm", "syscon";
+ 			reg = <0 0x151e0000 0 0x8000>;
+ 		};
+ 
+ 		wo_ilm1: syscon@151f0000 {
+-			compatible = "mediatek,mt7986-wo-ilm", "syscon";
++			compatible = "mediatek,wocpu1_ilm", "mediatek,mt7986-wo-ilm", "syscon";
+ 			reg = <0 0x151f0000 0 0x8000>;
+ 		};
+ 
+ 		wo_dlm0: syscon@151e8000 {
+-			compatible = "mediatek,mt7986-wo-dlm", "syscon";
+-			reg = <0 0x151e8000 0 0x2000>;
++			compatible = "mediatek,wocpu_dlm", "mediatek,mt7986-wo-dlm", "syscon";
++			reg = <0 0x151e8000 0 0x2000>,
++			      <0 0x151f8000 0 0x2000>;
+ 		};
+ 
+ 		wo_dlm1: syscon@151f8000 {
+@@ -610,7 +664,7 @@
+ 		};
+ 
+ 		wo_cpuboot: syscon@15194000 {
+-			compatible = "mediatek,mt7986-wo-cpuboot", "syscon";
++			compatible = "mediatek,wocpu_boot", "mediatek,mt7986-wo-cpuboot", "syscon";
+ 			reg = <0 0x15194000 0 0x1000>;
+ 		};
+ 
+@@ -630,6 +684,16 @@
+ 				     <GIC_SPI 216 IRQ_TYPE_LEVEL_HIGH>;
+ 			memory-region = <&wmcpu_emi>;
+ 		};
++
++		wbsys: wbsys@18000000 {
++			compatible = "mediatek,wbsys";
++			reg = <0 0x18000000 0 0x1000000>;
++			interrupts = <GIC_SPI 213 IRQ_TYPE_LEVEL_HIGH>,
++				     <GIC_SPI 214 IRQ_TYPE_LEVEL_HIGH>,
++				     <GIC_SPI 215 IRQ_TYPE_LEVEL_HIGH>,
++				     <GIC_SPI 216 IRQ_TYPE_LEVEL_HIGH>;
++			chip_id = <0x7986>;
++		};
+ 	};
+ 
+ 	thermal-zones {
+diff --git a/arch/arm64/boot/dts/mediatek/mt7987-netsys.dtsi b/arch/arm64/boot/dts/mediatek/mt7987-netsys.dtsi
+--- a/arch/arm64/boot/dts/mediatek/mt7987-netsys.dtsi
++++ b/arch/arm64/boot/dts/mediatek/mt7987-netsys.dtsi
+@@ -153,7 +153,7 @@
+ 	mtketh-ppd = "hnat";
+ 	mtketh-max-gmac = <2>;
+ 	mtketh-ppe-num = <2>;
+-	ext-devices-prefix = "usb","wwan","rmnet","eth2","eth3";
++	ext-devices-prefix = "usb","wwan","rmnet","qmimux","mhi_","eth2","eth3";
+ 	status = "okay";
+ };
+ 
+diff --git a/arch/arm64/boot/dts/mediatek/mt7988a.dtsi b/arch/arm64/boot/dts/mediatek/mt7988a.dtsi
+--- a/arch/arm64/boot/dts/mediatek/mt7988a.dtsi
++++ b/arch/arm64/boot/dts/mediatek/mt7988a.dtsi
+@@ -10,6 +10,7 @@
+ #include <dt-bindings/leds/common.h>
+ #include <dt-bindings/phy/phy.h>
+ #include <dt-bindings/pinctrl/mt65xx.h>
++#include <dt-bindings/power/mt7988-power.h>
+ #include <dt-bindings/reset/mediatek,mt7988-resets.h>
+ #include <dt-bindings/thermal/thermal.h>
+ 
+@@ -218,6 +219,9 @@
+ 		interrupts = <GIC_SPI 205 IRQ_TYPE_LEVEL_HIGH>,
+ 			     <GIC_SPI 206 IRQ_TYPE_LEVEL_HIGH>,
+ 			     <GIC_SPI 270 IRQ_TYPE_LEVEL_HIGH>;
++		mediatek,wo-dlm = <&wocpu_dlm>;
++		wdma_rx_ring_depth = <1024>;
++		wdma_tx_ring_depth = <1024>;
+ 	};
+ 	wed2: wed2@15012000 {
+ 		compatible = "mediatek,wed2";
+@@ -230,6 +234,8 @@
+ 		interrupts = <GIC_SPI 205 IRQ_TYPE_LEVEL_HIGH>,
+ 			     <GIC_SPI 206 IRQ_TYPE_LEVEL_HIGH>,
+ 			     <GIC_SPI 270 IRQ_TYPE_LEVEL_HIGH>;
++		wdma_rx_ring_depth = <1024>;
++		wdma_tx_ring_depth = <1024>;
+ 	};
+ 	wed3: wed3@15014000 {
+ 		compatible = "mediatek,wed3";
+@@ -242,6 +248,8 @@
+ 		interrupts = <GIC_SPI 205 IRQ_TYPE_LEVEL_HIGH>,
+ 			     <GIC_SPI 206 IRQ_TYPE_LEVEL_HIGH>,
+ 			     <GIC_SPI 270 IRQ_TYPE_LEVEL_HIGH>;
++		wdma_rx_ring_depth = <1024>;
++		wdma_tx_ring_depth = <1024>;
+ 	};
+ 	wdma: wdma@15104800 {
+ 		compatible = "mediatek,wed-wdma";
+@@ -327,6 +335,11 @@
+ 			shared = <1>;
+ 		};
+ 
++		npu_l2sram_shadow: npu-l2sram-shadow@4e100000 {
++			reg = <0 0x4e100000 0 0x40000>;
++			no-map;
++		};
++
+ 	};
+ 
+ 	gsw: gsw@15020000 {
+@@ -726,6 +739,11 @@
+ 			status = "disabled";
+ 		};
+ 
++		pce: pce@15100000 {
++			compatible = "mediatek,pce";
++			fe_mem = <&eth>;
++		};
++
+ 		sgmiisys0: syscon@10060000 {
+ 			compatible = "mediatek,mt7988-sgmiisys",
+ 				     "mediatek,mt7988-sgmiisys0",
+@@ -1687,7 +1705,7 @@
+ 		       mtketh-lan2 = "eth2";
+ 		       mtketh-max-gmac = <3>;
+ 		       mtketh-ppe-num = <3>;
+-		       ext-devices-prefix = "usb","wwan","rmnet","eth3","eth4","phy";
++		       ext-devices-prefix = "usb","wwan","rmnet","qmimux","mhi_","eth3","eth4","phy";
+                };
+ 
+ 		
+@@ -1703,6 +1721,38 @@
+ 			interrupt-names = "global", "ring0", "ring1", "ring2", "ring3";
+ 			status = "okay";
+ 			eth = <&eth>;
++			hnat = <&hnat>;
++		};
++
++		mtk_npu: npu@09100000 {
++			compatible = "mediatek,npu";
++			reg = <0 0x09100000 0 0x01000000>;
++			reg-names = "npu-base";
++			clocks = <&topckgen CLK_TOP_BUS_TOPS_SEL>,
++				 <&topckgen CLK_TOP_TOPS_P2_26M_SEL>,
++				 <&topckgen CLK_TOP_NETSYS_TOPS_400M_SEL>,
++				 <&topckgen CLK_TOP_NPU_TOPS_SEL>,
++				 <&topckgen CLK_TOP_NPU_SEL>;
++			clock-names = "bus", "sram", "xdma", "offload", "mgmt";
++			power-domains = <&topmisc MT7988_POWER_DOMAIN_TOPS0>,
++					<&topmisc MT7988_POWER_DOMAIN_TOPS1>;
++
++			interrupt-parent = <&gic>;
++			interrupts = <GIC_SPI 196 IRQ_TYPE_LEVEL_HIGH>,
++				     <GIC_SPI 280 IRQ_TYPE_LEVEL_HIGH>,
++				     <GIC_SPI 281 IRQ_TYPE_LEVEL_HIGH>;
++			interrupt-names = "tdma-tx-pause", "mbox", "wdt";
++
++			fe_mem = <&eth>;
++			hnat = <&hnat>;
++		};
++
++		npu-ocd@0e500000 {
++			compatible = "mediatek,npu-ocd";
++			reg = <0 0x0e500000 0 0x15000>;
++			reg-names = "npu-ocd-base";
++			clocks = <&infracfg CLK_INFRA_AUD_L>;
++			clock-names = "debugsys";
+ 		};
+ 	};
+ 

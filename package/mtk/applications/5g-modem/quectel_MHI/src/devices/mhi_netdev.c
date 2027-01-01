@@ -486,8 +486,13 @@ static int mhi_netdev_ioctl_extended(struct net_device *dev, struct ifreq *ifr)
 		ext_cmd.u.data = 0;
 		break;
 	case RMNET_IOCTL_GET_DRIVER_NAME:
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 8, 0))
+		strscpy(ext_cmd.u.if_name, mhi_netdev->interface_name,
+			sizeof(ext_cmd.u.if_name));
+#else
 		strlcpy(ext_cmd.u.if_name, mhi_netdev->interface_name,
 			sizeof(ext_cmd.u.if_name));
+#endif
 		break;
 	case RMNET_IOCTL_SET_SLEEP_STATE:
 		if (ext_cmd.u.data && mhi_netdev->wake) {
@@ -559,9 +564,13 @@ static int mhi_netdev_ioctl(struct net_device *dev, struct ifreq *ifr, int cmd)
 static void mhi_netdev_get_drvinfo (struct net_device *ndev, struct ethtool_drvinfo *info)
 {
 	//struct mhi_netdev *mhi_netdev = ndev_to_mhi(ndev);
-
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 8, 0))
+	strscpy (info->driver, "pcie_mhi", sizeof info->driver);
+	strscpy (info->version, PCIE_MHI_DRIVER_VERSION, sizeof info->version);
+#else
 	strlcpy (info->driver, "pcie_mhi", sizeof info->driver);
 	strlcpy (info->version, PCIE_MHI_DRIVER_VERSION, sizeof info->version);
+#endif
 }
 
 static const struct ethtool_ops mhi_netdev_ethtool_ops = {
@@ -1060,4 +1069,3 @@ void mhi_device_netdev_exit(void)
 #endif
 	mhi_driver_unregister(&mhi_netdev_driver);
 }
-

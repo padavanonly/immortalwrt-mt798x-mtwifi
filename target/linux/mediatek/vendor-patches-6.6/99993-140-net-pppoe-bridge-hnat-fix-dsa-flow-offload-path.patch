@@ -1,0 +1,394 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] net: pppoe, bridge, mtk_hnat: fix DSA flow offload path and tristate guards
+
+Set DEV_PATH_ETHERNET in PPPoE and mtk_hnat flow-offload checks so
+dsa_flow_offload_check() succeeds for bare DSA ports and PPPoE over DSA
+or bridge VLANs. Guard br_flow_offload_check() against zero destination
+MACs, fall back to (hw_path->dev->dsa_ptr, hw_path->dsa_port) in
+hnat_dsa_resolve_dp(), and restore the DSA user netdev on egress when it
+belongs to LAN/WAN. Build hnat_stag.o for both CONFIG_NET_DSA=y and =m,
+use IS_ENABLED(CONFIG_NET_DSA) with stub helpers for =n, guard DSA
+helpers and read DT properties safely in hnat_stag.c, and balance RCU
+spans in hnat_bind_crypto_entry().
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+
+---
+diff --git a/drivers/net/ethernet/mediatek/mtk_hnat/Makefile b/drivers/net/ethernet/mediatek/mtk_hnat/Makefile
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/Makefile
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/Makefile
+@@ -1,5 +1,5 @@
+ ccflags-y=-Werror
+ obj-$(CONFIG_NET_MEDIATEK_HNAT)         += mtkhnat.o
+ mtkhnat-objs := hnat.o hnat_nf_hook.o hnat_debugfs.o hnat_mcast.o
+-mtkhnat-$(CONFIG_NET_DSA_MT7530)	+= hnat_stag.o
++mtkhnat-$(if $(filter y m,$(CONFIG_NET_DSA)),y)	+= hnat_stag.o
+ CFLAGS_hnat_debugfs.o += -Os
+diff --git a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
+@@ -1620,17 +1620,30 @@
+ 	return 0;
+ }
+ 
++#if IS_ENABLED(CONFIG_NET_DSA)
+ int hnat_dsa_fill_stag(const struct net_device *netdev,
+ 		       struct foe_entry *entry,
+ 		       struct flow_offload_hw_path *hw_path,
+ 		       u16 eth_proto, int mape);
+ int hnat_dsa_get_port(struct net_device **dev);
+-#if defined(CONFIG_NET_DSA)
+ const struct dsa_port *
+ hnat_dsa_resolve_dp(const struct net_device *netdev,
+ 		    const struct flow_offload_hw_path *hw_path,
+ 		    struct net_device **resolved_dev);
+ #else
++static inline int hnat_dsa_fill_stag(const struct net_device *netdev,
++				     struct foe_entry *entry,
++				     struct flow_offload_hw_path *hw_path,
++				     u16 eth_proto, int mape)
++{
++	return -EINVAL;
++}
++
++static inline int hnat_dsa_get_port(struct net_device **dev)
++{
++	return -ENODEV;
++}
++
+ static inline const struct dsa_port *
+ hnat_dsa_resolve_dp(const struct net_device *netdev,
+ 		    const struct flow_offload_hw_path *hw_path,
+@@ -1641,7 +1654,7 @@
+ #endif
+ static inline bool hnat_dsa_is_enable(struct mtk_hnat *priv)
+ {
+-#if defined(CONFIG_NET_DSA)
++#if IS_ENABLED(CONFIG_NET_DSA)
+ 	return (priv->wan_dsa_port != NONE_DSA_PORT);
+ #else
+ 	return false;
+diff --git a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
+@@ -57,7 +57,7 @@
+ #include <linux/if_ether.h>
+ #include <linux/if_arp.h>
+ #include <linux/if_vlan.h>
+-#if defined(CONFIG_NET_DSA)
++#if IS_ENABLED(CONFIG_NET_DSA)
+ #include <linux/dsa/8021q.h>
+ #endif
+ #define do_ge2ext_fast(dev, skb)                                               \
+@@ -462,7 +462,6 @@
+ static void foe_clear_ethdev_bind_entries(struct net_device *dev)
+ {
+ 	struct net_device *master_dev = dev;
+-	const struct dsa_port *dp;
+ 	struct foe_entry *entry;
+ 	struct mtk_mac *mac;
+ 	bool match_dev = false;
+@@ -479,21 +478,20 @@
+ 	gmac = HNAT_GMAC_FP(mac->id);
+ 	if (gmac < 0)
+ 		return;
++#if IS_ENABLED(CONFIG_NET_DSA)
+ 	if (port_id >= 0) {
+-		dp = dsa_port_from_netdev(dev);
++		const struct dsa_port *dp = dsa_port_from_netdev(dev);
++
+ 		if (IS_ERR(dp))
+ 			return;
+-#if defined(CONFIG_NET_DSA)
+ 		if (IS_DSA_TAG_PROTO_8021Q(dp)) {
+ 			use_svid = true;
+ 			dsa_tag = dsa_tag_8021q_standalone_vid(dp);
+ 		} else {
+ 			dsa_tag = BIT(port_id);
+ 		}
+-#else
+-		dsa_tag = BIT(port_id);
++	}
+ #endif
+-	}
+ 	for (i = 0; i < CFG_PPE_NUM; i++) {
+ 		if (!hnat_priv->foe_table_cpu[i] || !hnat_priv->ppe_base[i])
+ 			continue;
+@@ -5996,9 +5994,11 @@
+ 	int udp = 0;
+ 	int port_id;
+ 	struct mtk_mac *mac;
++	const struct net_device *orig_dev = dev;
+ 	struct flow_offload_hw_path hw_path = {
+ 		.dev = (struct net_device *)dev,
+ 		.virt_dev = (struct net_device *)dev,
++		.flags = BIT(DEV_PATH_ETHERNET),
+ 	};
+ 	u16 h_proto = 0, h_offset = 0;
+ 
+@@ -6040,14 +6040,36 @@
+ 		return 0;
+ 
+ 	if (dev->netdev_ops && dev->netdev_ops->ndo_flow_offload_check) {
+-		int path_ret = dev->netdev_ops->ndo_flow_offload_check(&hw_path);
+-
+-		if (hnat_flow_path_error_is_fatal(dev, &hw_path, path_ret) ||
+-		    !hnat_hw_path_vlans_valid(&hw_path))
++		int path_ret;
++
++		rcu_read_lock();
++		path_ret = dev->netdev_ops->ndo_flow_offload_check(&hw_path);
++
++		if (hnat_flow_path_error_is_fatal(orig_dev, &hw_path, path_ret) ||
++		    !hnat_hw_path_vlans_valid(&hw_path)) {
++			rcu_read_unlock();
+ 			return -1;
++		}
+ 		dev = (IS_GMAC1_MODE) ? hw_path.virt_dev : hw_path.dev;
+-		if (!dev)
++		if (!dev) {
++			rcu_read_unlock();
+ 			return -1;
++		}
++#if IS_ENABLED(CONFIG_NET_DSA)
++		if (hw_path.flags & BIT(DEV_PATH_DSA)) {
++			struct net_device *dsa_dev = NULL;
++			const struct dsa_port *dp;
++
++			dp = hnat_dsa_resolve_dp(orig_dev, &hw_path, &dsa_dev);
++			if (IS_ERR(dp) || !dsa_dev) {
++				rcu_read_unlock();
++				return -1;
++			}
++			if (IS_LAN_GRP(dsa_dev) || IS_WAN(dsa_dev))
++				dev = dsa_dev;
++		}
++#endif
++		rcu_read_unlock();
+ 		master_dev = (struct net_device *)dev;
+ 	}
+ 
+@@ -6192,8 +6214,9 @@
+ 	ppe_fill_info_blk(eth_hdr_ptr, &entry, &hw_path);
+ 
+ 	if (!IS_EXT(dev) && (IS_LAN_GRP(dev) || IS_WAN(dev))) {
++		rcu_read_lock();
+ 		port_id = hnat_dsa_get_port(&master_dev);
+-#if defined(CONFIG_NET_DSA)
++#if IS_ENABLED(CONFIG_NET_DSA)
+ 		if (port_id < 0 || (hw_path.flags & BIT(DEV_PATH_DSA))) {
+ 			struct net_device *dsa_dev = NULL;
+ 			const struct dsa_port *dp;
+@@ -6203,22 +6226,30 @@
+ 				master_dev = dsa_dev;
+ 				port_id = hnat_dsa_get_port(&master_dev);
+ 			} else if (hw_path.flags & BIT(DEV_PATH_DSA)) {
++				rcu_read_unlock();
+ 				return -1;
+ 			}
+ 		}
+-		if ((hw_path.flags & BIT(DEV_PATH_DSA)) && port_id < 0)
++		if ((hw_path.flags & BIT(DEV_PATH_DSA)) && port_id < 0) {
++			rcu_read_unlock();
+ 			return -1;
++		}
+ #endif
+ 		if (port_id >= 0) {
+-			if (hnat_dsa_fill_stag(dev, &entry, &hw_path, h_proto, 0) < 0)
++			if (hnat_dsa_fill_stag(dev, &entry, &hw_path, h_proto, 0) < 0) {
++				rcu_read_unlock();
+ 				return -1;
++			}
+ 		}
+ 		if (!master_dev || IS_BOND(master_dev) || IS_BR(master_dev) ||
+-		    IS_EXT(master_dev) || !mtk_eth_is_gmac_dev(master_dev))
++		    IS_EXT(master_dev) || !mtk_eth_is_gmac_dev(master_dev)) {
++			rcu_read_unlock();
+ 			return -1;
++		}
+ 		rate_dev = master_dev;
+ 		mac = netdev_priv(master_dev);
+ 		gmac = HNAT_GMAC_FP(mac->id);
++		rcu_read_unlock();
+ 	} else {
+ 		pr_notice("Unknown case of dp, iif=%x --> %s\n",
+ 			  skb_hnat_iface(skb), dev->name);
+@@ -6952,7 +6983,7 @@
+ 
+ 	if (!IS_EXT(dev) && (IS_LAN_GRP(dev) || IS_WAN(dev))) { /* Forward to GMAC Ports */
+ 		port_id = hnat_dsa_get_port(&master_dev);
+-#if defined(CONFIG_NET_DSA)
++#if IS_ENABLED(CONFIG_NET_DSA)
+ 		if (port_id < 0 ||
+ 		    (hw_path && (hw_path->flags & BIT(DEV_PATH_DSA)))) {
+ 			struct net_device *dsa_dev = NULL;
+@@ -8476,7 +8507,7 @@
+ 	}
+ 
+ 	port_id = hnat_dsa_get_port(&master_dev);
+-#if defined(CONFIG_NET_DSA)
++#if IS_ENABLED(CONFIG_NET_DSA)
+ 	if (port_id < 0) {
+ 		struct net_device *dsa_dev = NULL;
+ 		const struct dsa_port *dp = hnat_dsa_resolve_dp(out, NULL, &dsa_dev);
+@@ -8695,6 +8726,7 @@
+ 	struct foe_entry *entry;
+ 	struct flow_offload_hw_path hw_path = { .dev = (struct net_device*)out,
+ 						.virt_dev = (struct net_device*)out,
++						.flags = BIT(DEV_PATH_ETHERNET),
+ 						.skb_hash = skb_hnat_entry(skb) };
+ 	const struct net_device *arp_dev = out;
+ 	bool is_virt_dev = false;
+@@ -8744,6 +8776,20 @@
+ 			return 0;
+ 		}
+ 		out = (IS_GMAC1_MODE) ? hw_path.virt_dev : hw_path.dev;
++#if IS_ENABLED(CONFIG_NET_DSA)
++		if (out && (hw_path.flags & BIT(DEV_PATH_DSA))) {
++			struct net_device *dsa_dev = NULL;
++			const struct dsa_port *dp;
++
++			dp = hnat_dsa_resolve_dp(arp_dev, &hw_path, &dsa_dev);
++			if (IS_ERR(dp) || !dsa_dev) {
++				hnat_multitier_on_post_routing_skip(skb, HNAT_SKIP_FLOW_PATH_ERR);
++				return 0;
++			}
++			if (IS_LAN_GRP(dsa_dev) || IS_WAN(dsa_dev))
++				out = dsa_dev;
++		}
++#endif
+ 		if ((hw_path.flags & BIT(DEV_PATH_TNL)) &&
+ 		    READ_ONCE(mtk_tnl_encap_offload)) {
+ 			bool inner_v4 = (ntohs(skb->protocol) == ETH_P_IP &&
+@@ -8801,7 +8847,7 @@
+ 	}
+ #endif
+ 
+-#if defined(CONFIG_NET_DSA)
++#if IS_ENABLED(CONFIG_NET_DSA)
+ 	{
+ 		const struct dsa_port *dp = hnat_dsa_resolve_dp(out, &hw_path, NULL);
+ 
+diff --git a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_stag.c b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_stag.c
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_stag.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_stag.c
+@@ -10,20 +10,25 @@
+ #include <net/netfilter/nf_flow_table.h>
+ #include "hnat.h"
+ 
+-#if defined(CONFIG_NET_DSA)
++#if IS_ENABLED(CONFIG_NET_DSA)
+ static struct net_device *hnat_dsa_dp_master(const struct dsa_port *dp)
+ {
+-	if (!dp || dp->type != DSA_PORT_TYPE_USER || !dp->cpu_dp ||
+-	    dp->cpu_dp->type != DSA_PORT_TYPE_CPU)
++	struct dsa_port *cpu_dp;
++
++	if (!dp || dp->type != DSA_PORT_TYPE_USER)
+ 		return NULL;
+-
+-	return dsa_port_to_master(dp);
++	cpu_dp = READ_ONCE(dp->cpu_dp);
++	if (!cpu_dp || READ_ONCE(cpu_dp->type) != DSA_PORT_TYPE_CPU)
++		return NULL;
++
++	return cpu_dp->cpu_port_in_lag ? dsa_port_lag_dev_get(cpu_dp) :
++					 READ_ONCE(cpu_dp->master);
+ }
+ #endif
+ 
+ int hnat_dsa_get_port(struct net_device **dev)
+ {
+-#if defined(CONFIG_NET_DSA)
++#if IS_ENABLED(CONFIG_NET_DSA)
+ 	struct dsa_port *dp;
+ 	struct net_device *master;
+ 
+@@ -45,7 +50,7 @@
+ #endif
+ }
+ 
+-#if defined(CONFIG_NET_DSA)
++#if IS_ENABLED(CONFIG_NET_DSA)
+ static struct net_device *hnat_dsa_unwrap_vlan(const struct net_device *dev)
+ {
+ 	struct net_device *ndev = (struct net_device *)dev;
+@@ -101,6 +106,28 @@
+ 		resolved_netdev = cands[i];
+ 	}
+ 
++	if (hw_path && (hw_path->flags & BIT(DEV_PATH_DSA)) &&
++	    !resolved_dp && hw_path->dev) {
++		struct dsa_port *cpu_dp = READ_ONCE(hw_path->dev->dsa_ptr);
++		struct dsa_switch *ds = (cpu_dp && READ_ONCE(cpu_dp->rcv)) ?
++					READ_ONCE(cpu_dp->ds) : NULL;
++		const struct dsa_port *dp;
++
++		if (ds && hw_path->dsa_port < ds->num_ports) {
++			dp = dsa_to_port(ds, hw_path->dsa_port);
++			if (dp && dp->type == DSA_PORT_TYPE_USER &&
++			    READ_ONCE(dp->cpu_dp) == cpu_dp) {
++				struct net_device *slave = READ_ONCE(dp->slave);
++
++				if (slave) {
++					resolved_dp = dp;
++					resolved_master = hw_path->dev;
++					resolved_netdev = slave;
++				}
++			}
++		}
++	}
++
+ 	if (hw_path && (hw_path->flags & BIT(DEV_PATH_DSA))) {
+ 		if (!resolved_dp)
+ 			return ERR_PTR(-ENODEV);
+@@ -124,8 +151,8 @@
+ 		       u16 eth_proto,
+ 		       int mape)
+ {
+-#if defined(CONFIG_NET_DSA)
+-	const unsigned int *port_reg;
++#if IS_ENABLED(CONFIG_NET_DSA)
++	u32 reg_val;
+ 	u16 *etype, *vlan1, *vlan2;
+ 	const struct dsa_port *dp;
+ 	struct net_device *ndev = NULL;
+@@ -136,10 +163,9 @@
+ 	if (IS_ERR(dp) || !ndev)
+ 		return -ENODEV;
+ 
+-	port_reg = ndev->dev.of_node ?
+-		   of_get_property(ndev->dev.of_node, "reg", NULL) : NULL;
+-	if (port_reg)
+-		port_index = be32_to_cpup(port_reg);
++	if (ndev->dev.of_node &&
++	    !of_property_read_u32(ndev->dev.of_node, "reg", &reg_val))
++		port_index = (int)reg_val;
+ 	else
+ 		port_index = dp->index;
+ 
+diff --git a/drivers/net/ppp/pppoe.c b/drivers/net/ppp/pppoe.c
+--- a/drivers/net/ppp/pppoe.c
++++ b/drivers/net/ppp/pppoe.c
+@@ -1020,7 +1020,7 @@
+ 		return -ENODEV;
+ 
+ 	path->dev = po->pppoe_dev;
+-	path->flags |= BIT(DEV_PATH_PPPOE);
++	path->flags |= BIT(DEV_PATH_PPPOE) | BIT(DEV_PATH_ETHERNET);
+ 	memcpy(path->eth_src, po->pppoe_dev->dev_addr, ETH_ALEN);
+ 	memcpy(path->eth_dest, po->pppoe_pa.remote, ETH_ALEN);
+ 	path->pppoe_sid = be16_to_cpu(po->num);
+diff --git a/net/bridge/br_device.c b/net/bridge/br_device.c
+--- a/net/bridge/br_device.c
++++ b/net/bridge/br_device.c
+@@ -469,7 +469,8 @@
+ 	struct net_bridge_fdb_entry *f;
+ 	struct net_bridge_port *dst;
+ 
+-	if (!(path->flags & BIT(DEV_PATH_ETHERNET)))
++	if (!(path->flags & BIT(DEV_PATH_ETHERNET)) ||
++	    is_zero_ether_addr(path->eth_dest))
+ 		return -EINVAL;
+ 
+ 	f = br_fdb_find_rcu(br, path->eth_dest, path->vlan_id[0]);

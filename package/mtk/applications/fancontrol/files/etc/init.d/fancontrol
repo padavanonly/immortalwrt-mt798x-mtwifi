@@ -1,0 +1,44 @@
+#!/bin/sh /etc/rc.common
+START=99
+EXTRA_COMMANDS="worker_event running"
+
+run_ctl() {
+	local script="/usr/libexec/rpcd/luci.fancontrol"
+	if [ -n "$FANCTRL_ROOT" ] && [ -f "${FANCTRL_ROOT}/usr/libexec/rpcd/luci.fancontrol" ]; then
+		script="${FANCTRL_ROOT}/usr/libexec/rpcd/luci.fancontrol"
+	fi
+	ucode "$script" ctl "$@" >/dev/null
+}
+
+start()        { run_ctl start; }
+stop()         { run_ctl stop; }
+restart()      { run_ctl restart; }
+reload()       { run_ctl restart; }
+worker_event() { run_ctl worker_event "$1"; }
+running() {
+	local root="${FANCTRL_ROOT:-}"
+	local ready="${root}/var/run/fancontrol.ready"
+	local pidfile="${root}/var/run/fancontrol.pid"
+	local state pid
+	[ -r "$ready" ] || return 1
+	state=$(cat "$ready" 2>/dev/null)
+	case "$state" in
+		manual|kernel) return 0 ;;
+		''|stopped) return 1 ;;
+		*[!0-9]*) return 1 ;;
+	esac
+	[ -r "$pidfile" ] || return 1
+	pid=$(cat "$pidfile" 2>/dev/null)
+	[ "$pid" = "$state" ] && kill -0 "$pid" 2>/dev/null || return 1
+	local pstat_f="${root}/proc/$pid/stat"
+	local pcmd_f="${root}/proc/$pid/cmdline"
+	[ -r "$pstat_f" ] || pstat_f="/proc/$pid/stat"
+	[ -r "$pcmd_f" ] || pcmd_f="/proc/$pid/cmdline"
+	[ -r "$pstat_f" ] && [ -r "$pcmd_f" ] || return 1
+	local pstat
+	pstat=$(tr '\n' ' ' < "$pstat_f" 2>/dev/null | sed 's/^.*) //' | awk '{print $1}')
+	[ -n "$pstat" ] && [ "$pstat" != "Z" ] && [ "$pstat" != "X" ] || return 1
+	tr '\0' ' ' < "$pcmd_f" 2>/dev/null | grep -q 'worker\.uc'
+}
+
+[ -z "$initscript" ] && [ -n "$1" ] && { "$@"; exit $?; }

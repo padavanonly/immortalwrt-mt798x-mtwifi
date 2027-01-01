@@ -1,0 +1,135 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] fullconenat-nft: cap dying queue with free, reschedule safely, and scope notifier to init_net
+
+Bound dying_tuple_list to 16384 items and immediately free overflow entries
+to avoid slab leaks under UDP floods. Drop fullconenat[6]_lock around
+cond_resched() every 64 items while draining stack-local lists. Restrict
+global ct_event_notifier lifetime strictly to init_net via
+init_net_refer_count.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/src/nf_nat_fullcone.c
++++ b/src/nf_nat_fullcone.c
+@@ -72,8 +72,10 @@
+ static DEFINE_SPINLOCK(fullconenat6_lock);
+ #endif
+ 
++#define FULLCONE_DYING_TUPLE_MAX 16384U
+ static LIST_HEAD(dying_tuple_list);
+ static DEFINE_SPINLOCK(dying_tuple_list_lock);
++static unsigned int dying_tuple_list_count;
+ 
+ static struct kmem_cache *original_tuple_cachep __read_mostly;
+ static struct kmem_cache *dying_tuple_cachep __read_mostly;
+@@ -370,9 +372,19 @@
+ 
+ void nf_nat_fullcone_dying_tuple_list_add(struct list_head *new_dying)
+ {
++	bool drop = false;
++
+ 	spin_lock_bh(&dying_tuple_list_lock);
+-	list_add(new_dying, &dying_tuple_list);
++	if (dying_tuple_list_count >= FULLCONE_DYING_TUPLE_MAX) {
++		drop = true;
++	} else {
++		list_add(new_dying, &dying_tuple_list);
++		dying_tuple_list_count++;
++	}
+ 	spin_unlock_bh(&dying_tuple_list_lock);
++
++	if (unlikely(drop))
++		nf_nat_fullcone_dying_tuple_free(container_of(new_dying, struct tuple_list, list));
+ }
+ 
+ EXPORT_SYMBOL_GPL(nf_nat_fullcone_dying_tuple_list_add);
+@@ -397,6 +409,7 @@
+ 	/* Splice under dying_tuple_list_lock first to avoid 3-lock nesting. */
+ 	spin_lock_bh(&dying_tuple_list_lock);
+ 	list_splice_init(&dying_tuple_list, &local_list);
++	dying_tuple_list_count = 0;
+ 	spin_unlock_bh(&dying_tuple_list_lock);
+ 
+ 	if (list_empty(&local_list))
+@@ -418,6 +431,8 @@
+ 
+ #if IS_ENABLED(CONFIG_NF_NAT_IPV6) || (IS_ENABLED(CONFIG_IPV6) && LINUX_VERSION_CODE >= KERNEL_VERSION(5, 1, 0))
+ 	if (!list_empty(&v6_list)) {
++		unsigned int processed = 0;
++
+ 		spin_lock_bh(&fullconenat6_lock);
+ 		list_for_each_safe(iter, tmp, &v6_list) {
+ 			item = list_entry(iter, struct tuple_list, list);
+@@ -474,12 +489,19 @@
+ next_v6:
+ 			list_del(&item->list);
+ 			nf_nat_fullcone_dying_tuple_free(item);
++			if (!(++processed & 63U)) {
++				spin_unlock_bh(&fullconenat6_lock);
++				cond_resched();
++				spin_lock_bh(&fullconenat6_lock);
++			}
+ 		}
+ 		spin_unlock_bh(&fullconenat6_lock);
+ 	}
+ #endif
+ 
+ 	if (!list_empty(&v4_list)) {
++		unsigned int processed = 0;
++
+ 		spin_lock_bh(&fullconenat_lock);
+ 		list_for_each_safe(iter, tmp, &v4_list) {
+ 			item = list_entry(iter, struct tuple_list, list);
+@@ -535,6 +557,11 @@
+ next_v4:
+ 			list_del(&item->list);
+ 			nf_nat_fullcone_dying_tuple_free(item);
++			if (!(++processed & 63U)) {
++				spin_unlock_bh(&fullconenat_lock);
++				cond_resched();
++				spin_lock_bh(&fullconenat_lock);
++			}
+ 		}
+ 		spin_unlock_bh(&fullconenat_lock);
+ 	}
+--- a/src/nft_ext_fullcone.c
++++ b/src/nft_ext_fullcone.c
+@@ -46,6 +46,7 @@
+ static struct net *ct_event_notifier_net;
+ 
+ int module_refer_count = 0;
++static int init_net_refer_count = 0;
+ 
+ static void gc_worker(struct work_struct *work);
+ static struct workqueue_struct *wq __read_mostly = NULL;
+@@ -211,7 +212,9 @@
+ 
+ 	pr_debug("nft_fullcone_init(): module_refer_count is now %d\n", module_refer_count);
+ 
+-	if (module_refer_count == 1) {
++	if (net_eq(ctx->net, &init_net)) {
++		init_net_refer_count++;
++		if (init_net_refer_count == 1) {
+ #ifdef CONFIG_NF_CONNTRACK_CHAIN_EVENTS
+ 		ct_event_notifier.notifier_call = ct_event_cb;
+ #elif LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0)
+@@ -241,6 +244,7 @@
+ 			pr_debug("nft_fullcone_init(): ct_event_notifier registered\n");
+ 		}
+ 
++		}
+ 	}
+ 
+ 	mutex_unlock(&nf_ct_net_event_lock);
+@@ -316,8 +320,9 @@
+ 
+ 	pr_debug("nft_fullcone_common_destory(): module_refer_count is now %d\n", module_refer_count);
+ 
+-	if (module_refer_count == 0) {
+-		if (ct_event_notifier_registered && ct_event_notifier_net) {
++	if (net_eq(ctx->net, &init_net) && init_net_refer_count > 0) {
++		init_net_refer_count--;
++		if (init_net_refer_count == 0 && ct_event_notifier_registered && ct_event_notifier_net) {
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0) && !defined(CONFIG_NF_CONNTRACK_CHAIN_EVENTS)
+ 			nf_conntrack_unregister_notifier(ct_event_notifier_net);
+ #else

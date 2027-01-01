@@ -1,0 +1,1609 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+
+START=92
+STOP=10
+EXTRA_COMMANDS="auto_start"
+EXTRA_HELP="	auto_start	Enable RTL8_4 NPU offload unless user-stopped or HNAT is disabled"
+
+RTL84_DEFAULT_MODE="${RTL84_DEFAULT_MODE:-0x7}"
+RTL84_SYS_PARAM="${RTL84_SYS_PARAM:-/sys/module/mtkhnat/parameters/hnat_npu_rtl84_mode}"
+RTL84_SYS_MODULE="${RTL84_SYS_MODULE:-/sys/module/mtkhnat}"
+RTL84_TAG_FILE="${RTL84_TAG_FILE:-/sys/class/net/eth2/dsa/tagging}"
+RTL84_FLAGS_FILE="${RTL84_FLAGS_FILE:-/sys/class/net/eth2/flags}"
+RTL84_DEBUG_DIR="${RTL84_DEBUG_DIR:-/sys/kernel/debug/hnat}"
+RTL84_WAIT_SECS="${RTL84_WAIT_SECS:-10}"
+RTL84_LOCK_FILE="${HNAT_QDMA_LOCK:-/var/lock/mtk-hnat-qdma.lock}"
+RTL84_LOCK_WAIT_SECS="${RTL84_LOCK_WAIT_SECS:-5}"
+RTL84_USER_STOP_FILE="${RTL84_USER_STOP_FILE:-/var/run/mtk-npu-rtl84.user-stopped}"
+RTL84_INTENT_LOCK_FILE="${RTL84_INTENT_LOCK_FILE:-$(dirname "$RTL84_LOCK_FILE")/mtk-npu-rtl84-intent.lock}"
+RTL84_INTENT_LOCK_WAIT_SECS="${RTL84_INTENT_LOCK_WAIT_SECS:-2}"
+RTL84_UUID_FILE="${RTL84_UUID_FILE:-/proc/sys/kernel/random/uuid}"
+RTL84_FLOCK_BIN="${RTL84_FLOCK_BIN:-}"
+
+_RTL84_SIG_DEPTH=0
+_RTL84_DEFERRED_RC=0
+_RTL84_IGN_HUP=0
+_RTL84_IGN_INT=0
+_RTL84_IGN_TERM=0
+_RTL84_IN_RESTART_STOP=0
+
+_rtl84_log() {
+	if command -v logger >/dev/null 2>&1; then
+		logger -t mtk-npu-rtl84 "$1"
+	fi
+}
+
+_rtl84_trim() {
+	tr -d ' \t\r\n' < "$1" 2>/dev/null
+}
+
+_rtl84_is_sig_ignored_in_snap() {
+	local snap="$1" sig="$2" line="" rest=""
+	local nl="
+"
+	rest="${snap}${nl}"
+	while [ -n "$rest" ]; do
+		line="${rest%%"$nl"*}"
+		rest="${rest#*"$nl"}"
+		case "$line" in
+		"trap -- '' ${sig}"|"trap -- '' SIG${sig}"|"trap '' ${sig}"|"trap '' SIG${sig}")
+			return 0
+			;;
+		"trap -- '' "*|"trap '' "*)
+			case " ${line#*"'' "} " in
+			*" ${sig} "*|*" SIG${sig} "*) return 0 ;;
+			esac
+			;;
+		esac
+	done
+	return 1
+}
+
+_rtl84_enter_defer() {
+	local snap=""
+
+	[ "$_RTL84_IN_RESTART_STOP" = "1" ] && return 0
+	if [ "$_RTL84_SIG_DEPTH" -eq 0 ]; then
+		_RTL84_DEFERRED_RC=0
+		_RTL84_IGN_HUP=0
+		_RTL84_IGN_INT=0
+		_RTL84_IGN_TERM=0
+		snap="$(trap 2>/dev/null || true)"
+		_rtl84_is_sig_ignored_in_snap "$snap" HUP && _RTL84_IGN_HUP=1
+		_rtl84_is_sig_ignored_in_snap "$snap" INT && _RTL84_IGN_INT=1
+		_rtl84_is_sig_ignored_in_snap "$snap" TERM && _RTL84_IGN_TERM=1
+		[ "$_RTL84_IGN_HUP" -eq 0 ] && trap '[ "$_RTL84_DEFERRED_RC" -ne 0 ] || _RTL84_DEFERRED_RC=129' HUP
+		[ "$_RTL84_IGN_INT" -eq 0 ] && trap '[ "$_RTL84_DEFERRED_RC" -ne 0 ] || _RTL84_DEFERRED_RC=130' INT
+		[ "$_RTL84_IGN_TERM" -eq 0 ] && trap '[ "$_RTL84_DEFERRED_RC" -ne 0 ] || _RTL84_DEFERRED_RC=143' TERM
+	fi
+	_RTL84_SIG_DEPTH=$((_RTL84_SIG_DEPTH + 1))
+}
+
+_rtl84_restore_signals() {
+	[ "$_RTL84_IGN_HUP" -eq 0 ] && trap - HUP
+	[ "$_RTL84_IGN_INT" -eq 0 ] && trap - INT
+	[ "$_RTL84_IGN_TERM" -eq 0 ] && trap - TERM
+}
+
+_rtl84_leave_defer() {
+	[ "$_RTL84_IN_RESTART_STOP" = "1" ] && return 0
+	if [ "$_RTL84_SIG_DEPTH" -gt 0 ]; then
+		_RTL84_SIG_DEPTH=$((_RTL84_SIG_DEPTH - 1))
+	fi
+	if [ "$_RTL84_SIG_DEPTH" -eq 0 ]; then
+		_rtl84_restore_signals
+	fi
+}
+
+_rtl84_is_supported_board() {
+	local board="${RTL84_BOARD_NAME:-}"
+
+	if [ -z "$board" ]; then
+		if ! command -v board_name >/dev/null 2>&1 && [ -r /lib/functions.sh ]; then
+			. /lib/functions.sh
+		fi
+		if command -v board_name >/dev/null 2>&1; then
+			board="$(board_name 2>/dev/null)"
+		fi
+	fi
+
+	[ "$board" = "tplink,tl-7dr7299-v1-dsa" ]
+}
+
+# Pure-POSIX u32 validation (0..4294967295), zero-stripped, 10-digit wrap-safe.
+_rtl84_normalize_u32() {
+	local v="$1" hi="" lo=""
+
+	case "$v" in
+	''|*[!0-9]*) return 1 ;;
+	esac
+	v="${v#"${v%%[!0]*}"}"
+	[ -n "$v" ] || v="0"
+	if [ "${#v}" -gt 10 ]; then
+		return 1
+	fi
+	if [ "${#v}" -eq 10 ]; then
+		hi="${v%?}"
+		lo="${v#?????????}"
+		if [ "$hi" -gt 429496729 ] || { [ "$hi" -eq 429496729 ] && [ "$lo" -gt 5 ]; }; then
+			return 1
+		fi
+	fi
+	printf '%s\n' "$v"
+}
+
+_rtl84_is_u32() {
+	_rtl84_normalize_u32 "$1" >/dev/null
+}
+
+_rtl84_is_s32() {
+	local v="$1" neg=0 d="" hi="" lo=""
+
+	case "$v" in
+	-*) neg=1; d="${v#-}" ;;
+	*) d="$v" ;;
+	esac
+	case "$d" in
+	''|*[!0-9]*) return 1 ;;
+	esac
+	d="${d#"${d%%[!0]*}"}"
+	[ -n "$d" ] || d="0"
+	if [ "${#d}" -gt 10 ]; then
+		return 1
+	fi
+	if [ "${#d}" -eq 10 ]; then
+		hi="${d%?}"
+		lo="${d#?????????}"
+		if [ "$neg" -eq 1 ]; then
+			if [ "$hi" -gt 214748364 ] || { [ "$hi" -eq 214748364 ] && [ "$lo" -gt 8 ]; }; then
+				return 1
+			fi
+		else
+			if [ "$hi" -gt 214748364 ] || { [ "$hi" -eq 214748364 ] && [ "$lo" -gt 7 ]; }; then
+				return 1
+			fi
+		fi
+	fi
+	return 0
+}
+
+_rtl84_is_hex32() {
+	local v="$1" h=""
+
+	case "$v" in
+	0x*)
+		h="${v#??}"
+		[ -n "$h" ] && [ "${#h}" -le 8 ] || return 1
+		case "$h" in
+		*[!0-9a-fA-F]*) return 1 ;;
+		esac
+		return 0
+		;;
+	*)
+		return 1
+		;;
+	esac
+}
+
+_rtl84_parse_uint() {
+	local v="$1" h=""
+
+	case "$v" in
+	0x*|0X*)
+		h="${v#??}"
+		[ -n "$h" ] || return 1
+		[ "${#h}" -le 8 ] || return 1
+		case "$h" in
+		*[!0-9a-fA-F]*) return 1 ;;
+		esac
+		printf '%d' "$((0x$h))" 2>/dev/null || return 1
+		;;
+	''|*[!0-9]*)
+		return 1
+		;;
+	*)
+		_rtl84_normalize_u32 "$v" || return 1
+		;;
+	esac
+}
+
+_rtl84_parse_uint_clamped() {
+	local raw="$1" def="$2" min="$3" max="$4" val=""
+
+	case "$raw" in
+	''|*[!0-9]*) printf '%s\n' "$def"; return 0 ;;
+	esac
+	val="${raw#"${raw%%[!0]*}"}"
+	[ -n "$val" ] || val="0"
+	if [ "${#val}" -gt 9 ]; then
+		printf '%s\n' "$max"
+		return 0
+	fi
+	if [ "$val" -lt "$min" ]; then
+		printf '%s\n' "$def"
+		return 0
+	fi
+	if [ "$val" -gt "$max" ]; then
+		printf '%s\n' "$max"
+		return 0
+	fi
+	printf '%s\n' "$val"
+}
+
+_rtl84_mode_eq() {
+	local a b
+
+	a="$(_rtl84_parse_uint "$1")" || return 1
+	b="$(_rtl84_parse_uint "$2")" || return 1
+	[ "$a" -eq "$b" ]
+}
+
+_rtl84_rx_fport_is_disabled() {
+	case "$1" in
+	PDMA|DROP|PPE|PPE1|PPE2) return 0 ;;
+	*) return 1 ;;
+	esac
+}
+
+_rtl84_mode_healthy() {
+	local need_tx="$1" need_rx="$2"
+
+	if [ "$need_tx" -eq 1 ]; then
+		[ "$RTL84_ST_TX_ARMED" = "1" ] && [ "$RTL84_ST_ERR_STATS_PAUSED" = "0" ] || return 1
+	fi
+	if [ "$need_rx" -eq 1 ]; then
+		[ "$RTL84_ST_RX_ARMED" = "1" ] && [ "$RTL84_ST_RX_FPORT" = "TDMA" ] || return 1
+	else
+		_rtl84_rx_fport_is_disabled "$RTL84_ST_RX_FPORT" || return 1
+	fi
+	return 0
+}
+
+# Return: 0 = enabled, 1 = explicitly disabled, 2 = missing/unreadable/unknown
+_rtl84_hook_state() {
+	local file="$RTL84_DEBUG_DIR/hook_toggle"
+	local value
+
+	[ -r "$file" ] || return 2
+	value="$(_rtl84_trim "$file")" || return 2
+
+	case "$value" in
+	enabled|1)
+		return 0
+		;;
+	disabled|0)
+		return 1
+		;;
+	*)
+		return 2
+		;;
+	esac
+}
+
+_rtl84_conduit_up() {
+	local flags_hex="" h=""
+
+	[ -r "$RTL84_FLAGS_FILE" ] || return 1
+	flags_hex="$(_rtl84_trim "$RTL84_FLAGS_FILE")" || return 1
+	case "$flags_hex" in
+	0x*|0X*)
+		h="${flags_hex#??}"
+		[ -n "$h" ] && [ "${#h}" -le 8 ] || return 1
+		case "$h" in
+		*[!0-9a-fA-F]*) return 1 ;;
+		esac
+		[ "$((0x$h & 1))" -ne 0 ]
+		;;
+	*)
+		return 1
+		;;
+	esac
+}
+
+# Single-open fail-closed sentinel-preserving snapshot of debugfs rtl84_status.
+# All 28 required keys must be present, unique, and format-valid before READ_OK=1.
+_rtl84_read_status() {
+	local status_file="$RTL84_DEBUG_DIR/rtl84_status"
+	local raw="" rc=0 rem="" line="" k="" rest="" v="" seen_keys=" " req_cnt=0 norm=""
+	local nl="
+"
+	local cr=""
+	cr="$(printf '\r')"
+
+	RTL84_ST_READ_OK=0
+	RTL84_ST_REQ="unknown"
+	RTL84_ST_EFF="unknown"
+	RTL84_ST_COORD_PENDING="unknown"
+	RTL84_ST_STATE="UNKNOWN"
+	RTL84_ST_DETACHING="unknown"
+	RTL84_ST_ATTACHING="unknown"
+	RTL84_ST_GEN="unknown"
+	RTL84_ST_EVENT_EPOCH="unknown"
+	RTL84_ST_PROVIDER_ID="unknown"
+	RTL84_ST_RESET_EPOCH="unknown"
+	RTL84_ST_PENDING="unknown"
+	RTL84_ST_FW_FLAGS_KNOWN="unknown"
+	RTL84_ST_FW_SYNC_PENDING="unknown"
+	RTL84_ST_LAST_ERR="unknown"
+	RTL84_ST_LAST_SYNC_ERR="unknown"
+	RTL84_ST_LAST_RB_ERR="unknown"
+	RTL84_ST_LAST_MODE_SET_ERR="unknown"
+	RTL84_ST_FW_ABI_VER="unknown"
+	RTL84_ST_MCU="unknown"
+	RTL84_ST_NPU_READY="unknown"
+	RTL84_ST_RX_FPORT="unknown"
+	RTL84_ST_RX_FPORT_MISMATCH="unknown"
+	RTL84_ST_TX_ARMED="unknown"
+	RTL84_ST_RX_ARMED="unknown"
+	RTL84_ST_PPE_CACHE_PENDING="unknown"
+	RTL84_ST_BREAKER="unknown"
+	RTL84_ST_BREAKER_REASON="unknown"
+	RTL84_ST_ERR_STATS_PAUSED="unknown"
+
+	[ -r "$status_file" ] || return 1
+	raw="$(cat "$status_file" 2>/dev/null; rc=$?; printf 'X'; exit "$rc")" || return 1
+	raw="${raw%X}"
+	[ -n "$raw" ] || return 1
+	case "$raw" in
+	*"$nl") ;;
+	*) return 1 ;;
+	esac
+
+	rem="$raw"
+	while [ -n "$rem" ]; do
+		line="${rem%%"$nl"*}"
+		rem="${rem#*"$nl"}"
+		case "$line" in
+		*"$cr"*) return 1 ;;
+		esac
+		line="${line#"${line%%[! 	]*}"}"
+		line="${line%"${line##*[! 	]}"}"
+		[ -n "$line" ] || return 1
+		k="${line%%[ 	]*}"
+		rest="${line#"$k"}"
+		[ -n "$rest" ] || return 1
+		v="${rest#"${rest%%[! 	]*}"}"
+		[ -n "$k" ] && [ -n "$v" ] || return 1
+		case "$v" in
+		*" "*|*"	"*) return 1 ;;
+		esac
+		case "$k" in
+		''|*[!A-Za-z0-9_-]*) return 1 ;;
+		esac
+		case "$seen_keys" in
+		*" $k "*) return 1 ;;
+		esac
+		seen_keys="${seen_keys}${k} "
+
+		case "$k" in
+		requested_mode)
+			_rtl84_parse_uint "$v" >/dev/null || return 1
+			RTL84_ST_REQ="$v"
+			req_cnt=$((req_cnt + 1))
+			;;
+		effective_mode)
+			_rtl84_parse_uint "$v" >/dev/null || return 1
+			RTL84_ST_EFF="$v"
+			req_cnt=$((req_cnt + 1))
+			;;
+		coord_pending_bits)
+			norm="$(_rtl84_parse_uint "$v")" || return 1
+			RTL84_ST_COORD_PENDING="$norm"
+			req_cnt=$((req_cnt + 1))
+			;;
+		generation)
+			norm="$(_rtl84_normalize_u32 "$v")" || return 1
+			RTL84_ST_GEN="$norm"
+			req_cnt=$((req_cnt + 1))
+			;;
+		event_epoch)
+			norm="$(_rtl84_normalize_u32 "$v")" || return 1
+			RTL84_ST_EVENT_EPOCH="$norm"
+			req_cnt=$((req_cnt + 1))
+			;;
+		provider_id)
+			norm="$(_rtl84_normalize_u32 "$v")" || return 1
+			RTL84_ST_PROVIDER_ID="$norm"
+			req_cnt=$((req_cnt + 1))
+			;;
+		reset_epoch)
+			norm="$(_rtl84_normalize_u32 "$v")" || return 1
+			RTL84_ST_RESET_EPOCH="$norm"
+			req_cnt=$((req_cnt + 1))
+			;;
+		detaching)
+			case "$v" in 0|1) ;; *) return 1 ;; esac
+			RTL84_ST_DETACHING="$v"
+			req_cnt=$((req_cnt + 1))
+			;;
+		attaching)
+			case "$v" in 0|1) ;; *) return 1 ;; esac
+			RTL84_ST_ATTACHING="$v"
+			req_cnt=$((req_cnt + 1))
+			;;
+		tx_fw_disable_pending)
+			case "$v" in 0|1) ;; *) return 1 ;; esac
+			RTL84_ST_PENDING="$v"
+			req_cnt=$((req_cnt + 1))
+			;;
+		fw_flags_known)
+			case "$v" in 0|1) ;; *) return 1 ;; esac
+			RTL84_ST_FW_FLAGS_KNOWN="$v"
+			req_cnt=$((req_cnt + 1))
+			;;
+		fw_sync_pending)
+			case "$v" in 0|1) ;; *) return 1 ;; esac
+			RTL84_ST_FW_SYNC_PENDING="$v"
+			req_cnt=$((req_cnt + 1))
+			;;
+		mcu_alive)
+			case "$v" in 0|1) ;; *) return 1 ;; esac
+			RTL84_ST_MCU="$v"
+			req_cnt=$((req_cnt + 1))
+			;;
+		npu_ready)
+			case "$v" in 0|1) ;; *) return 1 ;; esac
+			RTL84_ST_NPU_READY="$v"
+			req_cnt=$((req_cnt + 1))
+			;;
+		rx_fport_mismatch)
+			case "$v" in 0|1) ;; *) return 1 ;; esac
+			RTL84_ST_RX_FPORT_MISMATCH="$v"
+			req_cnt=$((req_cnt + 1))
+			;;
+		tx_armed)
+			case "$v" in 0|1) ;; *) return 1 ;; esac
+			RTL84_ST_TX_ARMED="$v"
+			req_cnt=$((req_cnt + 1))
+			;;
+		rx_armed)
+			case "$v" in 0|1) ;; *) return 1 ;; esac
+			RTL84_ST_RX_ARMED="$v"
+			req_cnt=$((req_cnt + 1))
+			;;
+		ppe_cache_pending)
+			case "$v" in 0|1) ;; *) return 1 ;; esac
+			RTL84_ST_PPE_CACHE_PENDING="$v"
+			req_cnt=$((req_cnt + 1))
+			;;
+		breaker_latched)
+			case "$v" in 0|1) ;; *) return 1 ;; esac
+			RTL84_ST_BREAKER="$v"
+			req_cnt=$((req_cnt + 1))
+			;;
+		err_stats_paused)
+			case "$v" in 0|1) ;; *) return 1 ;; esac
+			RTL84_ST_ERR_STATS_PAUSED="$v"
+			req_cnt=$((req_cnt + 1))
+			;;
+		last_error)
+			_rtl84_is_s32 "$v" || return 1
+			RTL84_ST_LAST_ERR="$v"
+			req_cnt=$((req_cnt + 1))
+			;;
+		last_sync_error)
+			_rtl84_is_s32 "$v" || return 1
+			RTL84_ST_LAST_SYNC_ERR="$v"
+			req_cnt=$((req_cnt + 1))
+			;;
+		last_rollback_error)
+			_rtl84_is_s32 "$v" || return 1
+			RTL84_ST_LAST_RB_ERR="$v"
+			req_cnt=$((req_cnt + 1))
+			;;
+		last_mode_set_error)
+			_rtl84_is_s32 "$v" || return 1
+			RTL84_ST_LAST_MODE_SET_ERR="$v"
+			req_cnt=$((req_cnt + 1))
+			;;
+		fw_abi_ver)
+			_rtl84_is_hex32 "$v" || return 1
+			RTL84_ST_FW_ABI_VER="$v"
+			req_cnt=$((req_cnt + 1))
+			;;
+		state)
+			case "$v" in
+			DISABLED|STARTING|ACTIVE|DRAINING|RECOVERING|FAULTED) ;;
+			*) return 1 ;;
+			esac
+			RTL84_ST_STATE="$v"
+			req_cnt=$((req_cnt + 1))
+			;;
+		rx_fport)
+			case "$v" in
+			TDMA|PDMA|DROP|PPE|PPE1|PPE2|N/A|OTHER) ;;
+			*) return 1 ;;
+			esac
+			RTL84_ST_RX_FPORT="$v"
+			req_cnt=$((req_cnt + 1))
+			;;
+		breaker_reason)
+			case "$v" in
+			NONE|BAD_BUF|ERROR_BURST) ;;
+			*) return 1 ;;
+			esac
+			RTL84_ST_BREAKER_REASON="$v"
+			req_cnt=$((req_cnt + 1))
+			;;
+		esac
+	done
+
+	[ "$req_cnt" -eq 28 ] || return 1
+	if [ "$RTL84_ST_NPU_READY" = "1" ] && [ "$RTL84_ST_PROVIDER_ID" = "0" ]; then
+		return 1
+	fi
+	RTL84_ST_READ_OK=1
+	return 0
+}
+
+_rtl84_status_confirmed_disabled() {
+	[ "$RTL84_ST_READ_OK" = "1" ] && \
+	_rtl84_mode_eq "$RTL84_ST_REQ" 0 && \
+	_rtl84_mode_eq "$RTL84_ST_EFF" 0 && \
+	[ "$RTL84_ST_STATE" = "DISABLED" ] && \
+	[ "$RTL84_ST_DETACHING" = "0" ] && \
+	[ "$RTL84_ST_ATTACHING" = "0" ] && \
+	[ "$RTL84_ST_PENDING" = "0" ] && \
+	[ "$RTL84_ST_FW_FLAGS_KNOWN" = "1" ] && \
+	[ "$RTL84_ST_FW_SYNC_PENDING" = "0" ] && \
+	[ "$RTL84_ST_TX_ARMED" = "0" ] && \
+	[ "$RTL84_ST_RX_ARMED" = "0" ] && \
+	_rtl84_rx_fport_is_disabled "$RTL84_ST_RX_FPORT"
+}
+
+_rtl84_resolve_flock_bin() {
+	if [ -n "$RTL84_FLOCK_BIN" ]; then
+		if [ -x "$RTL84_FLOCK_BIN" ]; then
+			printf '%s\n' "$RTL84_FLOCK_BIN"
+			return 0
+		fi
+		case "$RTL84_FLOCK_BIN" in
+		*/*) return 1 ;;
+		esac
+		command -v "$RTL84_FLOCK_BIN" 2>/dev/null && return 0
+		return 1
+	fi
+	command -v util-linux-flock 2>/dev/null && return 0
+	command -v flock 2>/dev/null && return 0
+	return 1
+}
+
+_rtl84_flock_has_timeout() {
+	local help=""
+
+	help="$("$1" --help 2>&1 || true)"
+	case "$help" in
+	*-w*)
+		case "$help" in
+		*-E*) return 0 ;;
+		esac
+		;;
+	esac
+	return 1
+}
+
+# Refuse lockless execution on the DSA board. Internal exits 124/125 distinguish
+# flock timeout and acquisition failure from callbacks returning 75.
+# Post-flock SIG_IGN shield prevents orphaned lock holders; SIGKILL remains the
+# hard-abort mechanism for external watchdogs.
+# Lock ordering: HNAT lock (fd 9) -> intent lock (fd 8), or intent lock (fd 8) alone.
+_rtl84_with_lock_fd() {
+	local name="$1"
+	local lock_file="$2"
+	local fd="$3"
+	local wait_s="$4"
+	local flock_bin="" lock_dir="" i=0 rc=0 frc=0 crc=0 def_rc=0
+
+	shift 4
+	wait_s="$(_rtl84_parse_uint_clamped "$wait_s" 0 0 60)"
+
+	flock_bin="$(_rtl84_resolve_flock_bin)" || {
+		_rtl84_log "flock unavailable; refusing lockless RTL8_4 ${name} access"
+		return 75
+	}
+
+	lock_dir="$(dirname "$lock_file")"
+	if ! mkdir -p "$lock_dir" 2>/dev/null || ! touch "$lock_file" 2>/dev/null || [ ! -w "$lock_file" ]; then
+		_rtl84_log "${name} lock file ${lock_file} unavailable; aborting RTL8_4 operation"
+		return 75
+	fi
+
+	case "$fd" in
+	9|8) ;;
+	*)
+		_rtl84_log "${name} lock invalid descriptor ${fd}"
+		return 75
+		;;
+	esac
+
+	_rtl84_enter_defer
+	if _rtl84_flock_has_timeout "$flock_bin"; then
+		if [ "$fd" -eq 9 ]; then
+			(
+				{ command exec 9>"$lock_file"; } 2>/dev/null || exit 125
+				frc=0
+				if [ "$wait_s" -eq 0 ]; then
+					"$flock_bin" -x -n 9 2>/dev/null || frc=$?
+					if [ "$frc" -eq 0 ]; then
+						trap '' TERM INT HUP
+						crc=0
+						"$@" || crc=$?
+						case "$crc" in 124|125) exit 1 ;; esac
+						exit "$crc"
+					fi
+					[ "$frc" -eq 1 ] && exit 124
+					exit 125
+				fi
+				"$flock_bin" -x -w "$wait_s" -E 124 9 2>/dev/null || frc=$?
+				if [ "$frc" -eq 0 ]; then
+					trap '' TERM INT HUP
+					crc=0
+					"$@" || crc=$?
+					case "$crc" in 124|125) exit 1 ;; esac
+					exit "$crc"
+				fi
+				[ "$frc" -eq 124 ] && exit 124
+				exit 125
+			) || rc=$?
+		else
+			(
+				{ command exec 8>"$lock_file"; } 2>/dev/null || exit 125
+				frc=0
+				if [ "$wait_s" -eq 0 ]; then
+					"$flock_bin" -x -n 8 2>/dev/null || frc=$?
+					if [ "$frc" -eq 0 ]; then
+						trap '' TERM INT HUP
+						crc=0
+						"$@" || crc=$?
+						case "$crc" in 124|125) exit 1 ;; esac
+						exit "$crc"
+					fi
+					[ "$frc" -eq 1 ] && exit 124
+					exit 125
+				fi
+				"$flock_bin" -x -w "$wait_s" -E 124 8 2>/dev/null || frc=$?
+				if [ "$frc" -eq 0 ]; then
+					trap '' TERM INT HUP
+					crc=0
+					"$@" || crc=$?
+					case "$crc" in 124|125) exit 1 ;; esac
+					exit "$crc"
+				fi
+				[ "$frc" -eq 124 ] && exit 124
+				exit 125
+			) || rc=$?
+		fi
+		if [ "$rc" -eq 125 ]; then
+			def_rc="$_RTL84_DEFERRED_RC"
+			[ "$def_rc" -ne 0 ] || _rtl84_log "${name} lock acquisition error"
+			_rtl84_leave_defer
+			[ "$def_rc" -ne 0 ] && return "$def_rc"
+			return 75
+		fi
+		if [ "$rc" -eq 124 ]; then
+			def_rc="$_RTL84_DEFERRED_RC"
+			[ "$def_rc" -ne 0 ] || _rtl84_log "${name} lock busy (timeout ${wait_s}s)"
+			_rtl84_leave_defer
+			[ "$def_rc" -ne 0 ] && return "$def_rc"
+			return 75
+		fi
+		if [ "$_RTL84_SIG_DEPTH" -eq 1 ] && [ "$_RTL84_DEFERRED_RC" -ne 0 ] && [ "$rc" -eq 0 ]; then
+			def_rc="$_RTL84_DEFERRED_RC"
+			_rtl84_leave_defer
+			return "$def_rc"
+		fi
+		_rtl84_leave_defer
+		return "$rc"
+	fi
+
+	while [ "$i" -le "$wait_s" ]; do
+		if [ "$_RTL84_DEFERRED_RC" -ne 0 ]; then
+			def_rc="$_RTL84_DEFERRED_RC"
+			_rtl84_restore_signals
+			[ "$_RTL84_SIG_DEPTH" -gt 0 ] && _RTL84_SIG_DEPTH=$((_RTL84_SIG_DEPTH - 1))
+			return "$def_rc"
+		fi
+		rc=0
+		if [ "$fd" -eq 9 ]; then
+			(
+				{ command exec 9>"$lock_file"; } 2>/dev/null || exit 125
+				frc=0
+				"$flock_bin" -x -n 9 2>/dev/null || frc=$?
+				if [ "$frc" -eq 0 ]; then
+					trap '' TERM INT HUP
+					crc=0
+					"$@" || crc=$?
+					case "$crc" in 124|125) exit 1 ;; esac
+					exit "$crc"
+				fi
+				[ "$frc" -eq 1 ] && exit 124
+				exit 125
+			) || rc=$?
+		else
+			(
+				{ command exec 8>"$lock_file"; } 2>/dev/null || exit 125
+				frc=0
+				"$flock_bin" -x -n 8 2>/dev/null || frc=$?
+				if [ "$frc" -eq 0 ]; then
+					trap '' TERM INT HUP
+					crc=0
+					"$@" || crc=$?
+					case "$crc" in 124|125) exit 1 ;; esac
+					exit "$crc"
+				fi
+				[ "$frc" -eq 1 ] && exit 124
+				exit 125
+			) || rc=$?
+		fi
+		if [ "$rc" -eq 125 ]; then
+			def_rc="$_RTL84_DEFERRED_RC"
+			[ "$def_rc" -ne 0 ] || _rtl84_log "${name} lock acquisition error"
+			_rtl84_leave_defer
+			[ "$def_rc" -ne 0 ] && return "$def_rc"
+			return 75
+		fi
+		if [ "$rc" -ne 124 ]; then
+			if [ "$_RTL84_SIG_DEPTH" -eq 1 ] && [ "$_RTL84_DEFERRED_RC" -ne 0 ] && [ "$rc" -eq 0 ]; then
+				def_rc="$_RTL84_DEFERRED_RC"
+				_rtl84_leave_defer
+				return "$def_rc"
+			fi
+			_rtl84_leave_defer
+			return "$rc"
+		fi
+		if [ "$_RTL84_DEFERRED_RC" -ne 0 ]; then
+			def_rc="$_RTL84_DEFERRED_RC"
+			_rtl84_restore_signals
+			[ "$_RTL84_SIG_DEPTH" -gt 0 ] && _RTL84_SIG_DEPTH=$((_RTL84_SIG_DEPTH - 1))
+			return "$def_rc"
+		fi
+		if [ "$i" -eq "$wait_s" ]; then
+			_rtl84_log "${name} lock busy (timeout ${wait_s}s)"
+			_rtl84_leave_defer
+			return 75
+		fi
+		sleep 1
+		i=$((i + 1))
+	done
+	_rtl84_leave_defer
+	return 75
+}
+
+_rtl84_with_lock() {
+	_rtl84_with_lock_fd "HNAT/QDMA" "$RTL84_LOCK_FILE" 9 "$RTL84_LOCK_WAIT_SECS" "$@"
+}
+
+_rtl84_with_intent_lock() {
+	_rtl84_with_lock_fd "intent" "$RTL84_INTENT_LOCK_FILE" 8 "$RTL84_INTENT_LOCK_WAIT_SECS" "$@"
+}
+
+_rtl84_read_intent_token_locked() {
+	local val=""
+
+	if [ ! -e "$RTL84_USER_STOP_FILE" ]; then
+		printf 'absent\n'
+		return 0
+	fi
+	if [ ! -r "$RTL84_USER_STOP_FILE" ]; then
+		_rtl84_log "user-stopped marker ${RTL84_USER_STOP_FILE} exists but is unreadable"
+		return 1
+	fi
+	if ! val="$(_rtl84_trim "$RTL84_USER_STOP_FILE")"; then
+		if [ ! -e "$RTL84_USER_STOP_FILE" ]; then
+			printf 'absent\n'
+			return 0
+		fi
+		_rtl84_log "failed to read user-stopped marker ${RTL84_USER_STOP_FILE}"
+		return 1
+	fi
+	if [ -z "$val" ]; then
+		printf 'legacy\n'
+	else
+		printf 'token:%s\n' "$val"
+	fi
+	return 0
+}
+
+_rtl84_read_intent_token() {
+	_rtl84_with_intent_lock _rtl84_read_intent_token_locked
+}
+
+_rtl84_is_newer_stop() {
+	local entry="$1"
+	local cur="$2"
+
+	[ "$cur" != "absent" ] && [ "$cur" != "$entry" ]
+}
+
+# Strict UUID contract: /proc/sys/kernel/random/uuid is always provided by Linux 6.6
+# CONFIG_SYSCTL=y. If unavailable on writable /var/run, stop() still disarms HW and
+# returns 1 (bounded residual concurrent manual-start window).
+_rtl84_generate_uuid() {
+	local u=""
+
+	[ -r "$RTL84_UUID_FILE" ] || return 1
+	u="$(_rtl84_trim "$RTL84_UUID_FILE")" || return 1
+	case "$u" in
+	[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]-[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]-[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]-[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]-[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F])
+		printf '%s\n' "$u"
+		return 0
+		;;
+	*)
+		return 1
+		;;
+	esac
+}
+
+_rtl84_publish_stop_token_locked() {
+	local tok="" stop_dir="" tmp="" snap="" ign_hup=0 ign_int=0 ign_term=0
+
+	tok="$(_rtl84_generate_uuid)" || {
+		_rtl84_log "failed to generate stop token from ${RTL84_UUID_FILE}"
+		return 1
+	}
+
+	stop_dir="$(dirname "$RTL84_USER_STOP_FILE")"
+	mkdir -p "$stop_dir" 2>/dev/null || return 1
+
+	tmp="${RTL84_USER_STOP_FILE}.tmp.$$"
+	snap="$(trap 2>/dev/null || true)"
+	_rtl84_is_sig_ignored_in_snap "$snap" HUP && ign_hup=1
+	_rtl84_is_sig_ignored_in_snap "$snap" INT && ign_int=1
+	_rtl84_is_sig_ignored_in_snap "$snap" TERM && ign_term=1
+	[ "$ign_hup" -eq 0 ] && trap 'rm -f "$tmp" 2>/dev/null; trap - HUP; exit 129' HUP
+	[ "$ign_int" -eq 0 ] && trap 'rm -f "$tmp" 2>/dev/null; trap - INT; exit 130' INT
+	[ "$ign_term" -eq 0 ] && trap 'rm -f "$tmp" 2>/dev/null; trap - TERM; exit 143' TERM
+
+	if ! { printf '%s\n' "$tok" > "$tmp"; } 2>/dev/null || ! mv -f "$tmp" "$RTL84_USER_STOP_FILE" 2>/dev/null; then
+		rm -f "$tmp" 2>/dev/null || true
+		[ "$ign_hup" -eq 0 ] && trap - HUP
+		[ "$ign_int" -eq 0 ] && trap - INT
+		[ "$ign_term" -eq 0 ] && trap - TERM
+		return 1
+	fi
+
+	[ "$ign_hup" -eq 0 ] && trap - HUP
+	[ "$ign_int" -eq 0 ] && trap - INT
+	[ "$ign_term" -eq 0 ] && trap - TERM
+	printf 'token:%s\n' "$tok"
+	return 0
+}
+
+_rtl84_publish_stop_token() {
+	_rtl84_with_intent_lock _rtl84_publish_stop_token_locked
+}
+
+_rtl84_commit_active_intent_locked() {
+	local kind="$1"
+	local entry_token="$2"
+	local cur=""
+
+	cur="$(_rtl84_read_intent_token_locked)" || return 3
+	if [ "$kind" = "auto" ]; then
+		if [ "$cur" != "absent" ]; then
+			return 2
+		fi
+		return 0
+	fi
+	if _rtl84_is_newer_stop "$entry_token" "$cur"; then
+		return 2
+	fi
+	if [ "$cur" != "absent" ]; then
+		rm -f "$RTL84_USER_STOP_FILE" 2>/dev/null || true
+		if [ -e "$RTL84_USER_STOP_FILE" ]; then
+			return 1
+		fi
+	fi
+	return 0
+}
+
+# Called strictly while holding HNAT lock (fd 9) after intent lock (fd 8) is released.
+_rtl84_rollback_under_hnat_lock() {
+	local reason="$1"
+	local orig_rc="$2"
+	local pre_epoch="$3"
+	local rb_rc=0
+
+	_rtl84_read_status || true
+	if [ "$RTL84_ST_READ_OK" = "1" ] && [ "$RTL84_ST_BREAKER" = "1" ]; then
+		_rtl84_log "rollback preserving latched breaker (reason=${reason} breaker_reason=${RTL84_ST_BREAKER_REASON})"
+		if [ "$RTL84_ST_TX_ARMED" = "1" ] || [ "$RTL84_ST_RX_ARMED" = "1" ] || \
+		   [ "$RTL84_ST_RX_FPORT" = "TDMA" ] || \
+		   ! _rtl84_mode_eq "$RTL84_ST_EFF" 0 || ! _rtl84_mode_eq "$RTL84_ST_REQ" 0; then
+			_rtl84_stop_locked "" || rb_rc=$?
+			if [ "$rb_rc" -ne 0 ]; then
+				_rtl84_log "rollback disarm with latched breaker incomplete (reason=${reason} rb_rc=${rb_rc})"
+			fi
+		fi
+		return 1
+	fi
+	if [ "$RTL84_ST_READ_OK" = "1" ] && _rtl84_mode_eq "$RTL84_ST_REQ" 0 && { \
+	   [ "$RTL84_ST_STATE" = "DRAINING" ] || \
+	   [ "$RTL84_ST_PENDING" != "0" ] || \
+	   [ "$RTL84_ST_FW_FLAGS_KNOWN" != "1" ] || \
+	   [ "$RTL84_ST_FW_SYNC_PENDING" != "0" ] || \
+	   [ "$((RTL84_ST_COORD_PENDING & 3))" -ne 0 ]; }; then
+		_rtl84_log "rollback deferred; kernel already draining (reason=${reason} state=${RTL84_ST_STATE} pending=${RTL84_ST_PENDING} fw_known=${RTL84_ST_FW_FLAGS_KNOWN} fw_sync_pending=${RTL84_ST_FW_SYNC_PENDING} coord_pending=${RTL84_ST_COORD_PENDING})"
+		return 75
+	fi
+	if [ "$RTL84_ST_READ_OK" = "1" ] && { [ "$RTL84_ST_DETACHING" != "0" ] || [ "$RTL84_ST_ATTACHING" != "0" ]; }; then
+		if ! _rtl84_mode_eq "$RTL84_ST_REQ" 0; then
+			_rtl84_log "rollback clearing requested_mode during HNAT attach/detach (reason=${reason} req=${RTL84_ST_REQ} detaching=${RTL84_ST_DETACHING} attaching=${RTL84_ST_ATTACHING})"
+			_rtl84_stop_locked "" || rb_rc=$?
+		else
+			_rtl84_log "rollback skipped; HNAT attach/detach in progress (reason=${reason} detaching=${RTL84_ST_DETACHING} attaching=${RTL84_ST_ATTACHING})"
+		fi
+		return 75
+	fi
+	if [ "$RTL84_ST_READ_OK" = "1" ] && { [ "$RTL84_ST_EVENT_EPOCH" != "$pre_epoch" ] || [ "$RTL84_ST_STATE" = "RECOVERING" ]; }; then
+		_rtl84_log "SER or lifecycle change during rollback (reason=${reason} epoch=${pre_epoch}->${RTL84_ST_EVENT_EPOCH} state=${RTL84_ST_STATE}); clearing requested mode"
+		_rtl84_stop_locked "" || rb_rc=$?
+		if [ "$rb_rc" -eq 0 ]; then
+			return "$orig_rc"
+		fi
+		if [ "$rb_rc" -eq 75 ]; then
+			return 75
+		fi
+		_rtl84_log "rollback FAILED after lifecycle change (reason=${reason} orig_rc=${orig_rc} rb_rc=${rb_rc})"
+		return 1
+	fi
+
+	_rtl84_stop_locked "" || rb_rc=$?
+	case "$rb_rc" in
+	0)
+		_rtl84_log "rollback confirmed DISABLED (reason=${reason} orig_rc=${orig_rc})"
+		return "$orig_rc"
+		;;
+	75)
+		_rtl84_log "rollback draining or unconfirmed (reason=${reason} orig_rc=${orig_rc})"
+		return 75
+		;;
+	*)
+		_rtl84_log "rollback FAILED (reason=${reason} orig_rc=${orig_rc} rb_rc=${rb_rc})"
+		return 1
+		;;
+	esac
+}
+
+# Called strictly while holding HNAT lock (fd 9). Intent lock (fd 8) is always
+# released before calling _rtl84_rollback_under_hnat_lock.
+_rtl84_finalize_active_under_hnat_lock() {
+	local kind="$1"
+	local entry_token="$2"
+	local mode_write_attempted="$3"
+	local pre_state="$4"
+	local pre_epoch="$5"
+	local rc=0 orig_rc=75
+
+	_rtl84_with_intent_lock _rtl84_commit_active_intent_locked "$kind" "$entry_token" || rc=$?
+	case "$rc" in
+	0)
+		return 0
+		;;
+	2)
+		_rtl84_log "concurrent stop detected during activation; rolling back RTL8_4 offload"
+		_rtl84_rollback_under_hnat_lock "concurrent_stop" 75 "$pre_epoch"
+		return $?
+		;;
+	1)
+		if [ "$mode_write_attempted" = "1" ] && [ "$pre_state" = "DISABLED" ]; then
+			_rtl84_log "RTL8_4 newly activated, but failed to clear user-stopped marker ${RTL84_USER_STOP_FILE}; rolling back"
+			_rtl84_rollback_under_hnat_lock "marker_clear_failed" 1 "$pre_epoch"
+			return $?
+		fi
+		_rtl84_log "RTL8_4 active, but failed to clear user-stopped marker ${RTL84_USER_STOP_FILE}"
+		return 1
+		;;
+	129|130|143)
+		if [ ! -e "$RTL84_USER_STOP_FILE" ]; then
+			return "$rc"
+		fi
+		if [ "$mode_write_attempted" = "1" ] && [ "$pre_state" = "DISABLED" ]; then
+			_rtl84_log "signal interrupted activation finalization (rc=${rc}); rolling back"
+			_rtl84_rollback_under_hnat_lock "signal_interrupted_${rc}" "$rc" "$pre_epoch"
+			return $?
+		fi
+		return "$rc"
+		;;
+	*)
+		[ "$rc" -eq 3 ] && orig_rc=1
+		if [ "$mode_write_attempted" = "1" ] && [ "$pre_state" = "DISABLED" ]; then
+			_rtl84_log "RTL8_4 newly activated, but intent verification failed (rc=${rc}); rolling back"
+			_rtl84_rollback_under_hnat_lock "intent_verify_failed_${rc}" "$orig_rc" "$pre_epoch"
+			return $?
+		fi
+		_rtl84_log "RTL8_4 already active, intent verification failed (rc=${rc}); preserving existing offload"
+		return "$orig_rc"
+		;;
+	esac
+}
+
+_rtl84_apply_locked() {
+	local kind="$1"
+	local entry_token="${2:-absent}"
+	local hook_rc=0 tag="" cur_token="" cur_rc=0 fin_rc=0 orig_rc=75
+	local def_mode="" need_tx=0 need_rx=0
+	local pre_state="" pre_req="" pre_eff="" pre_gen="" pre_epoch="" pre_user_stop_token=""
+	local mode_write_attempted=0 mode_write_succeeded=0
+
+	def_mode="$(_rtl84_parse_uint "$RTL84_DEFAULT_MODE")" || {
+		_rtl84_log "invalid RTL84_DEFAULT_MODE=${RTL84_DEFAULT_MODE}; refusing activation"
+		[ "$kind" = "manual" ] && return 1
+		return 0
+	}
+	if [ "$def_mode" -lt 1 ] || [ "$def_mode" -gt 7 ]; then
+		_rtl84_log "RTL84_DEFAULT_MODE=${RTL84_DEFAULT_MODE} out of valid range 1..7; refusing activation"
+		[ "$kind" = "manual" ] && return 1
+		return 0
+	fi
+	[ "$((def_mode & 2))" -ne 0 ] && need_tx=1
+	[ "$((def_mode & 4))" -ne 0 ] && need_rx=1
+
+	cur_token="$(_rtl84_read_intent_token)" || cur_rc=$?
+	if [ "$cur_rc" -ne 0 ]; then
+		case "$cur_rc" in
+		75|129|130|143) return "$cur_rc" ;;
+		esac
+		if [ "$kind" = "auto" ]; then
+			_rtl84_log "refusing auto_start because user-stopped marker cannot be read"
+			return 0
+		fi
+		return 1
+	fi
+	if [ "$kind" = "auto" ] && [ "$cur_token" != "absent" ]; then
+		_rtl84_log "user-stopped marker present; skipping auto_start"
+		return 0
+	fi
+	if [ "$kind" = "manual" ] && _rtl84_is_newer_stop "$entry_token" "$cur_token"; then
+		_rtl84_log "concurrent stop detected during start wait; aborting"
+		return 75
+	fi
+	pre_user_stop_token="$cur_token"
+
+	_rtl84_hook_state || hook_rc=$?
+	if [ "$hook_rc" -ne 0 ]; then
+		_rtl84_log "HNAT hook not enabled under lock (state_rc=${hook_rc}); skipping RTL8_4 NPU offload"
+		if [ "$kind" = "manual" ]; then
+			[ "$hook_rc" -eq 1 ] && return 1
+			return 75
+		fi
+		return 0
+	fi
+
+	if [ ! -w "$RTL84_SYS_PARAM" ]; then
+		_rtl84_log "RTL8_4 parameter node ${RTL84_SYS_PARAM} not writable; skipping"
+		[ "$kind" = "manual" ] && return 1
+		return 0
+	fi
+
+	tag="$([ -r "$RTL84_TAG_FILE" ] && _rtl84_trim "$RTL84_TAG_FILE" || printf 'missing')"
+	if [ "$tag" != "rtl8_4" ]; then
+		_rtl84_log "eth2 tagger is ${tag} (expected rtl8_4); skipping"
+		[ "$kind" = "manual" ] && return 1
+		return 0
+	fi
+
+	if ! _rtl84_conduit_up; then
+		_rtl84_log "eth2 conduit is not UP under lock; skipping"
+		[ "$kind" = "manual" ] && return 75
+		return 0
+	fi
+
+	if ! _rtl84_read_status; then
+		_rtl84_log "NPU MCU not alive or rtl84_status unreadable/invalid; skipping"
+		[ "$kind" = "manual" ] && return 75
+		return 0
+	fi
+
+	if [ "$RTL84_ST_MCU" != "1" ]; then
+		_rtl84_log "NPU MCU not alive (mcu_alive=${RTL84_ST_MCU}); skipping"
+		[ "$kind" = "manual" ] && return 75
+		return 0
+	fi
+	if [ "$RTL84_ST_NPU_READY" != "1" ] || [ "$RTL84_ST_PROVIDER_ID" = "0" ]; then
+		_rtl84_log "RTL8_4 provider not ready (npu_ready=${RTL84_ST_NPU_READY} provider_id=${RTL84_ST_PROVIDER_ID}); skipping"
+		[ "$kind" = "manual" ] && return 75
+		return 0
+	fi
+	if [ "$RTL84_ST_DETACHING" != "0" ] || [ "$RTL84_ST_ATTACHING" != "0" ]; then
+		_rtl84_log "HNAT RTL8_4 attach/detach in progress (detaching=${RTL84_ST_DETACHING} attaching=${RTL84_ST_ATTACHING}); skipping"
+		[ "$kind" = "manual" ] && return 75
+		return 0
+	fi
+	if [ "$RTL84_ST_PENDING" != "0" ]; then
+		_rtl84_log "RTL8_4 tx_fw_disable_pending=${RTL84_ST_PENDING}; refusing premature re-enable"
+		[ "$kind" = "manual" ] && return 75
+		return 0
+	fi
+	if [ "$RTL84_ST_FW_FLAGS_KNOWN" != "1" ] || [ "$RTL84_ST_FW_SYNC_PENDING" != "0" ]; then
+		_rtl84_log "RTL8_4 firmware policy not settled (fw_flags_known=${RTL84_ST_FW_FLAGS_KNOWN} fw_sync_pending=${RTL84_ST_FW_SYNC_PENDING}); refusing activation"
+		[ "$kind" = "manual" ] && return 75
+		return 0
+	fi
+	if [ "$((RTL84_ST_COORD_PENDING & 3))" -ne 0 ]; then
+		_rtl84_log "RTL8_4 coordination work pending (coord_pending_bits=${RTL84_ST_COORD_PENDING}); skipping"
+		[ "$kind" = "manual" ] && return 75
+		return 0
+	fi
+	if [ "$RTL84_ST_BREAKER" = "1" ]; then
+		_rtl84_log "RTL8_4 TX breaker latched (reason=${RTL84_ST_BREAKER_REASON}); refusing automatic re-enable"
+		[ "$kind" = "manual" ] && return 1
+		return 0
+	fi
+	if [ "$RTL84_ST_BREAKER" != "0" ]; then
+		_rtl84_log "RTL8_4 breaker state unreadable (breaker=${RTL84_ST_BREAKER}); deferring"
+		[ "$kind" = "manual" ] && return 75
+		return 0
+	fi
+	case "$RTL84_ST_STATE" in
+	FAULTED)
+		_rtl84_log "RTL8_4 state=FAULTED; refusing automatic breaker override"
+		[ "$kind" = "manual" ] && return 1
+		return 0
+		;;
+	RECOVERING)
+		_rtl84_log "RTL8_4 state=RECOVERING; deferring to kernel recovery"
+		[ "$kind" = "manual" ] && return 75
+		return 0
+		;;
+	DRAINING|STARTING|UNKNOWN)
+		_rtl84_log "RTL8_4 state=${RTL84_ST_STATE}; refusing activation during transition"
+		[ "$kind" = "manual" ] && return 75
+		return 0
+		;;
+	DISABLED|ACTIVE)
+		;;
+	*)
+		_rtl84_log "RTL8_4 state=${RTL84_ST_STATE}; refusing activation in unexpected state"
+		[ "$kind" = "manual" ] && return 1
+		return 0
+		;;
+	esac
+
+	pre_state="$RTL84_ST_STATE"
+	pre_req="$RTL84_ST_REQ"
+	pre_eff="$RTL84_ST_EFF"
+	pre_gen="$RTL84_ST_GEN"
+	pre_epoch="$RTL84_ST_EVENT_EPOCH"
+
+	if [ "$RTL84_ST_STATE" = "ACTIVE" ] && \
+	   _rtl84_mode_eq "$RTL84_ST_REQ" "$RTL84_DEFAULT_MODE" && \
+	   _rtl84_mode_eq "$RTL84_ST_EFF" "$RTL84_DEFAULT_MODE"; then
+		if _rtl84_mode_healthy "$need_tx" "$need_rx"; then
+			_rtl84_finalize_active_under_hnat_lock "$kind" "$entry_token" 0 "$pre_state" "$pre_epoch" || fin_rc=$?
+			if [ "$fin_rc" -ne 0 ]; then
+				return "$fin_rc"
+			fi
+			_rtl84_log "RTL8_4 already active (mode=${RTL84_DEFAULT_MODE}); skipping redundant write"
+			return 0
+		fi
+		_rtl84_log "RTL8_4 ACTIVE default mode degraded (req=${RTL84_ST_REQ} eff=${RTL84_ST_EFF} tx=${RTL84_ST_TX_ARMED} rx=${RTL84_ST_RX_ARMED} rx_fport=${RTL84_ST_RX_FPORT} err_stats_paused=${RTL84_ST_ERR_STATS_PAUSED}); reconciling mode=${RTL84_DEFAULT_MODE}"
+	elif [ "$RTL84_ST_STATE" = "ACTIVE" ]; then
+		if [ "$kind" = "auto" ]; then
+			_rtl84_log "RTL8_4 already active in non-default mode (req=${RTL84_ST_REQ} eff=${RTL84_ST_EFF} tx=${RTL84_ST_TX_ARMED} rx=${RTL84_ST_RX_ARMED} rx_fport=${RTL84_ST_RX_FPORT}); preserving existing mode"
+			return 0
+		fi
+		_rtl84_log "RTL8_4 already active in non-default mode (req=${RTL84_ST_REQ} eff=${RTL84_ST_EFF} tx=${RTL84_ST_TX_ARMED} rx=${RTL84_ST_RX_ARMED} rx_fport=${RTL84_ST_RX_FPORT}); stop service before applying default mode ${RTL84_DEFAULT_MODE}"
+		return 1
+	fi
+
+	mode_write_attempted=1
+	if ! printf '%s\n' "$RTL84_DEFAULT_MODE" > "$RTL84_SYS_PARAM" 2>/dev/null; then
+		mode_write_succeeded=0
+		hook_rc=0
+		_rtl84_hook_state || hook_rc=$?
+		_rtl84_read_status || true
+		_rtl84_log "RTL8_4 activation failed (write error on ${RTL84_SYS_PARAM}; hook_rc=${hook_rc} pre_state=${pre_state} pre_req=${pre_req} pre_eff=${pre_eff} pre_gen=${pre_gen} post_state=${RTL84_ST_STATE} post_eff=${RTL84_ST_EFF} attaching=${RTL84_ST_ATTACHING} detaching=${RTL84_ST_DETACHING} npu_ready=${RTL84_ST_NPU_READY} provider_id=${RTL84_ST_PROVIDER_ID} pending=${RTL84_ST_PENDING} coord_pending=${RTL84_ST_COORD_PENDING} fw_known=${RTL84_ST_FW_FLAGS_KNOWN} fw_sync_pending=${RTL84_ST_FW_SYNC_PENDING} err_stats_paused=${RTL84_ST_ERR_STATS_PAUSED} breaker=${RTL84_ST_BREAKER} last_err=${RTL84_ST_LAST_ERR} last_sync_err=${RTL84_ST_LAST_SYNC_ERR} last_rb_err=${RTL84_ST_LAST_RB_ERR} last_mode_set_err=${RTL84_ST_LAST_MODE_SET_ERR} stop_token=${pre_user_stop_token})"
+		if [ "$hook_rc" -eq 1 ]; then
+			[ "$kind" = "manual" ] && return 1
+			return 0
+		fi
+		if [ "$RTL84_ST_READ_OK" = "1" ] && { [ "$RTL84_ST_LAST_MODE_SET_ERR" = "-95" ] || [ "$RTL84_ST_LAST_ERR" = "-95" ]; }; then
+			_rtl84_log "RTL8_4 RX ineligible for current MTU (err=-95); keeping PDMA software path"
+		fi
+		if [ "$kind" = "manual" ]; then
+			if [ "$RTL84_ST_READ_OK" = "1" ] && [ "$RTL84_ST_BREAKER" = "0" ]; then
+				# Evaluate live in-progress transient states first regardless of last_mode_set_error.
+				if [ "$RTL84_ST_MCU" != "1" ] || [ "$RTL84_ST_NPU_READY" != "1" ] || \
+				   [ "$RTL84_ST_PROVIDER_ID" = "0" ] || [ "$RTL84_ST_DETACHING" != "0" ] || \
+				   [ "$RTL84_ST_ATTACHING" != "0" ] || [ "$RTL84_ST_PENDING" != "0" ] || \
+				   [ "$RTL84_ST_FW_FLAGS_KNOWN" != "1" ] || [ "$RTL84_ST_FW_SYNC_PENDING" != "0" ] || \
+				   [ "$RTL84_ST_STATE" = "DRAINING" ] || [ "$RTL84_ST_STATE" = "RECOVERING" ] || \
+				   [ "$RTL84_ST_STATE" = "STARTING" ] || [ "$((RTL84_ST_COORD_PENDING & 3))" -ne 0 ]; then
+					return 75
+				fi
+				# Live status is settled; classify via last_mode_set_error, then fallback fields.
+				case "$RTL84_ST_LAST_MODE_SET_ERR" in
+				-11|-16|-110) return 75 ;;
+				-95|-93|-19|-22|-1|-5) return 1 ;;
+				*)
+					[ "$RTL84_ST_EVENT_EPOCH" != "$pre_epoch" ] && return 75
+					case "$RTL84_ST_LAST_ERR" in
+					-95|-93|-19|-22|-1) return 1 ;;
+					esac
+					[ "$RTL84_ST_ERR_STATS_PAUSED" = "1" ] && return 75
+					if [ "$RTL84_ST_STATE" = "DISABLED" ] || [ "$RTL84_ST_STATE" = "ACTIVE" ]; then
+						case "$RTL84_ST_LAST_ERR" in
+						-11|-16|-110) return 75 ;;
+						esac
+					fi
+					;;
+				esac
+			elif [ "$RTL84_ST_READ_OK" = "1" ] && [ "$RTL84_ST_BREAKER" != "1" ]; then
+				return 75
+			fi
+			return 1
+		fi
+		return 0
+	fi
+	mode_write_succeeded=1
+
+	_rtl84_read_status || true
+
+	if [ "$RTL84_ST_READ_OK" = "1" ] && \
+	   _rtl84_mode_eq "$RTL84_ST_REQ" "$RTL84_DEFAULT_MODE" && \
+	   _rtl84_mode_eq "$RTL84_ST_EFF" "$RTL84_DEFAULT_MODE" && \
+	   [ "$RTL84_ST_STATE" = "ACTIVE" ] && \
+	   [ "$RTL84_ST_MCU" = "1" ] && \
+	   [ "$RTL84_ST_NPU_READY" = "1" ] && \
+	   [ "$RTL84_ST_PROVIDER_ID" != "0" ] && \
+	   _rtl84_mode_healthy "$need_tx" "$need_rx" && \
+	   [ "$RTL84_ST_DETACHING" = "0" ] && \
+	   [ "$RTL84_ST_ATTACHING" = "0" ] && \
+	   [ "$RTL84_ST_PENDING" = "0" ] && \
+	   [ "$RTL84_ST_FW_FLAGS_KNOWN" = "1" ] && \
+	   [ "$RTL84_ST_FW_SYNC_PENDING" = "0" ] && \
+	   [ "$RTL84_ST_BREAKER" = "0" ] && \
+	   [ "$((RTL84_ST_COORD_PENDING & 3))" -eq 0 ]; then
+		_rtl84_finalize_active_under_hnat_lock "$kind" "$entry_token" "$mode_write_attempted" "$pre_state" "$pre_epoch" || fin_rc=$?
+		if [ "$fin_rc" -ne 0 ]; then
+			return "$fin_rc"
+		fi
+		_rtl84_log "RTL8_4 offload active (mode=${RTL84_DEFAULT_MODE} rx_fport=${RTL84_ST_RX_FPORT})"
+		return 0
+	elif [ "$RTL84_ST_STATE" = "FAULTED" ] || [ "$RTL84_ST_BREAKER" = "1" ]; then
+		_rtl84_log "RTL8_4 activation failed (state=${RTL84_ST_STATE} breaker=${RTL84_ST_BREAKER} reason=${RTL84_ST_BREAKER_REASON} req=${RTL84_ST_REQ} eff=${RTL84_ST_EFF} rx_fport=${RTL84_ST_RX_FPORT})"
+		[ "$kind" = "manual" ] && return 1
+		return 0
+	elif [ "$RTL84_ST_READ_OK" = "1" ] && { [ "$RTL84_ST_LAST_MODE_SET_ERR" = "-95" ] || [ "$RTL84_ST_LAST_ERR" = "-95" ]; }; then
+		_rtl84_log "RTL8_4 RX ineligible for current MTU (err=-95); keeping PDMA software path"
+		[ "$kind" = "manual" ] && return 1
+		return 0
+	else
+		cur_token=""
+		cur_rc=0
+		cur_token="$(_rtl84_read_intent_token)" || cur_rc=$?
+		if [ "$cur_rc" -eq 0 ]; then
+			if { [ "$kind" = "auto" ] && [ "$cur_token" != "absent" ]; } || \
+			   { [ "$kind" = "manual" ] && _rtl84_is_newer_stop "$entry_token" "$cur_token"; }; then
+				_rtl84_log "concurrent stop detected while activation pending; rolling back RTL8_4 offload"
+				_rtl84_rollback_under_hnat_lock "concurrent_stop_pending" 75 "$pre_epoch"
+				return $?
+			fi
+		elif [ "$pre_state" = "DISABLED" ]; then
+			case "$cur_rc" in
+			129|130|143) orig_rc="$cur_rc" ;;
+			1) orig_rc=1 ;;
+			*) orig_rc=75 ;;
+			esac
+			_rtl84_log "cannot verify stop intent while activation pending (rc=${cur_rc}); rolling back RTL8_4 request"
+			_rtl84_rollback_under_hnat_lock "intent_unverified_pending" "$orig_rc" "$pre_epoch"
+			return $?
+		else
+			case "$cur_rc" in
+			129|130|143) return "$cur_rc" ;;
+			esac
+		fi
+		_rtl84_log "RTL8_4 mode requested, activation pending (written=${mode_write_succeeded} req=${RTL84_ST_REQ} eff=${RTL84_ST_EFF} state=${RTL84_ST_STATE} mcu=${RTL84_ST_MCU} npu_ready=${RTL84_ST_NPU_READY} provider_id=${RTL84_ST_PROVIDER_ID} tx=${RTL84_ST_TX_ARMED} rx=${RTL84_ST_RX_ARMED} rx_fport=${RTL84_ST_RX_FPORT} rx_fport_mismatch=${RTL84_ST_RX_FPORT_MISMATCH} detaching=${RTL84_ST_DETACHING} attaching=${RTL84_ST_ATTACHING} pending=${RTL84_ST_PENDING} coord_pending=${RTL84_ST_COORD_PENDING} fw_known=${RTL84_ST_FW_FLAGS_KNOWN} fw_sync_pending=${RTL84_ST_FW_SYNC_PENDING} err_stats_paused=${RTL84_ST_ERR_STATS_PAUSED} breaker=${RTL84_ST_BREAKER} fw_abi_ver=${RTL84_ST_FW_ABI_VER} last_err=${RTL84_ST_LAST_ERR} last_sync_err=${RTL84_ST_LAST_SYNC_ERR} last_rb_err=${RTL84_ST_LAST_RB_ERR} last_mode_set_err=${RTL84_ST_LAST_MODE_SET_ERR})"
+		[ "$kind" = "manual" ] && return 75
+		return 0
+	fi
+}
+
+_rtl84_start_impl() {
+	local kind="$1"
+	local entry_token="${2:-}"
+	local cur_token="" tok_rc=0 wait_secs=10 def_rc=0
+	local i=0 hook_rc=0 tag="" flags="" lock_rc=0
+
+	_rtl84_is_supported_board || return 0
+	wait_secs="$(_rtl84_parse_uint_clamped "$RTL84_WAIT_SECS" 10 0 60)"
+
+	if [ -z "$entry_token" ]; then
+		tok_rc=0
+		entry_token="$(_rtl84_read_intent_token)" || tok_rc=$?
+		if [ "$tok_rc" -ne 0 ]; then
+			case "$tok_rc" in
+			75|129|130|143) return "$tok_rc" ;;
+			esac
+			if [ "$kind" = "auto" ]; then
+				_rtl84_log "refusing auto_start because user-stopped marker cannot be read"
+				return 0
+			fi
+			return 1
+		fi
+	fi
+	if [ "$kind" = "auto" ] && [ "$entry_token" != "absent" ]; then
+		_rtl84_log "user-stopped marker present; skipping auto_start"
+		return 0
+	fi
+
+	_rtl84_enter_defer
+	while [ "$i" -le "$wait_secs" ]; do
+		if [ "$_RTL84_DEFERRED_RC" -ne 0 ]; then
+			def_rc="$_RTL84_DEFERRED_RC"
+			_rtl84_leave_defer
+			return "$def_rc"
+		fi
+		tok_rc=0
+		cur_token="$(_rtl84_read_intent_token)" || tok_rc=$?
+		if [ "$tok_rc" -ne 0 ]; then
+			_rtl84_leave_defer
+			case "$tok_rc" in
+			75|129|130|143) return "$tok_rc" ;;
+			esac
+			if [ "$kind" = "auto" ]; then
+				_rtl84_log "refusing auto_start because user-stopped marker cannot be read"
+				return 0
+			fi
+			return 1
+		fi
+		if [ "$kind" = "auto" ] && [ "$cur_token" != "absent" ]; then
+			_rtl84_log "user-stopped marker present; skipping auto_start"
+			_rtl84_leave_defer
+			return 0
+		fi
+		if [ "$kind" = "manual" ] && _rtl84_is_newer_stop "$entry_token" "$cur_token"; then
+			_rtl84_log "concurrent stop detected during start wait; aborting"
+			_rtl84_leave_defer
+			return 75
+		fi
+
+		hook_rc=0
+		_rtl84_hook_state || hook_rc=$?
+		if [ "$hook_rc" -eq 1 ]; then
+			_rtl84_log "HNAT hook disabled; skipping RTL8_4 NPU offload"
+			_rtl84_leave_defer
+			[ "$kind" = "manual" ] && return 1
+			return 0
+		fi
+
+		_rtl84_read_status || true
+		if [ "$RTL84_ST_READ_OK" = "1" ] && [ "$RTL84_ST_BREAKER" = "1" ]; then
+			_rtl84_log "RTL8_4 TX breaker latched (reason=${RTL84_ST_BREAKER_REASON}); refusing automatic re-enable"
+			_rtl84_leave_defer
+			[ "$kind" = "manual" ] && return 1
+			return 0
+		fi
+		if [ "$RTL84_ST_STATE" = "FAULTED" ]; then
+			_rtl84_log "RTL8_4 state=FAULTED; refusing automatic breaker override"
+			_rtl84_leave_defer
+			[ "$kind" = "manual" ] && return 1
+			return 0
+		fi
+		if [ "$RTL84_ST_STATE" = "RECOVERING" ]; then
+			_rtl84_log "RTL8_4 state=RECOVERING; deferring to kernel recovery"
+			_rtl84_leave_defer
+			[ "$kind" = "manual" ] && return 75
+			return 0
+		fi
+
+		if [ "$hook_rc" -eq 0 ] && \
+		   [ -w "$RTL84_SYS_PARAM" ] && \
+		   [ -r "$RTL84_TAG_FILE" ] && \
+		   [ "$(_rtl84_trim "$RTL84_TAG_FILE")" = "rtl8_4" ] && \
+		   _rtl84_conduit_up && \
+		   [ "$RTL84_ST_READ_OK" = "1" ] && \
+		   [ "$RTL84_ST_MCU" = "1" ] && \
+		   [ "$RTL84_ST_NPU_READY" = "1" ] && \
+		   [ "$RTL84_ST_PROVIDER_ID" != "0" ] && \
+		   [ "$RTL84_ST_DETACHING" = "0" ] && \
+		   [ "$RTL84_ST_ATTACHING" = "0" ] && \
+		   [ "$RTL84_ST_PENDING" = "0" ] && \
+		   [ "$RTL84_ST_FW_FLAGS_KNOWN" = "1" ] && \
+		   [ "$RTL84_ST_FW_SYNC_PENDING" = "0" ] && \
+		   [ "$RTL84_ST_BREAKER" = "0" ] && \
+		   [ "$((RTL84_ST_COORD_PENDING & 3))" -eq 0 ] && \
+		   { [ "$RTL84_ST_STATE" = "DISABLED" ] || [ "$RTL84_ST_STATE" = "ACTIVE" ]; }; then
+			break
+		fi
+
+		if [ "$i" -eq "$wait_secs" ]; then
+			tag="$([ -r "$RTL84_TAG_FILE" ] && _rtl84_trim "$RTL84_TAG_FILE" || printf 'missing')"
+			flags="$([ -r "$RTL84_FLAGS_FILE" ] && _rtl84_trim "$RTL84_FLAGS_FILE" || printf 'missing')"
+			_rtl84_log "RTL8_4 NPU offload not armed after ${wait_secs}s (hook_rc=${hook_rc} tagging=${tag} flags=${flags} mcu_alive=${RTL84_ST_MCU} npu_ready=${RTL84_ST_NPU_READY} provider_id=${RTL84_ST_PROVIDER_ID} reset_epoch=${RTL84_ST_RESET_EPOCH} state=${RTL84_ST_STATE} detaching=${RTL84_ST_DETACHING} attaching=${RTL84_ST_ATTACHING} pending=${RTL84_ST_PENDING} coord_pending=${RTL84_ST_COORD_PENDING} fw_known=${RTL84_ST_FW_FLAGS_KNOWN} fw_sync_pending=${RTL84_ST_FW_SYNC_PENDING} rx_fport=${RTL84_ST_RX_FPORT} rx_fport_mismatch=${RTL84_ST_RX_FPORT_MISMATCH} tx=${RTL84_ST_TX_ARMED} rx=${RTL84_ST_RX_ARMED} err_stats_paused=${RTL84_ST_ERR_STATS_PAUSED} fw_abi_ver=${RTL84_ST_FW_ABI_VER} breaker=${RTL84_ST_BREAKER} last_err=${RTL84_ST_LAST_ERR} last_sync_err=${RTL84_ST_LAST_SYNC_ERR} last_rb_err=${RTL84_ST_LAST_RB_ERR} last_mode_set_err=${RTL84_ST_LAST_MODE_SET_ERR}); keeping software rtl8_4 path"
+			_rtl84_leave_defer
+			[ "$kind" = "manual" ] && return 75
+			return 0
+		fi
+		if [ "$_RTL84_DEFERRED_RC" -ne 0 ]; then
+			def_rc="$_RTL84_DEFERRED_RC"
+			_rtl84_leave_defer
+			return "$def_rc"
+		fi
+		sleep 1
+		i=$((i + 1))
+	done
+	_rtl84_leave_defer
+
+	_rtl84_with_lock _rtl84_apply_locked "$kind" "$entry_token" || lock_rc=$?
+	return "$lock_rc"
+}
+
+_rtl84_stop_locked() {
+	local my_tok="${1:-}"
+	local cur_tok=""
+	local write_rc=0 pre_read_ok=0 pre_epoch=""
+
+	if [ -n "$my_tok" ]; then
+		if cur_tok="$(_rtl84_read_intent_token)" && [ "$cur_tok" = "absent" ]; then
+			_rtl84_log "stop request superseded by newer manual start; skipping disarm"
+			return 75
+		fi
+	fi
+
+	if [ ! -e "$RTL84_SYS_PARAM" ]; then
+		if [ ! -d "$RTL84_SYS_MODULE" ]; then
+			return 0
+		fi
+		_rtl84_log "RTL8_4 parameter node ${RTL84_SYS_PARAM} missing while mtkhnat is loaded"
+		return 1
+	fi
+	if [ ! -w "$RTL84_SYS_PARAM" ]; then
+		_rtl84_log "RTL8_4 parameter node ${RTL84_SYS_PARAM} not writable"
+		return 1
+	fi
+
+	if _rtl84_read_status; then
+		pre_read_ok=1
+		pre_epoch="$RTL84_ST_EVENT_EPOCH"
+	fi
+
+	printf '0\n' > "$RTL84_SYS_PARAM" 2>/dev/null || write_rc=$?
+	_rtl84_read_status || true
+
+	if [ "$RTL84_ST_READ_OK" != "1" ]; then
+		_rtl84_log "failed to read rtl84_status after disarm attempt (write_rc=${write_rc})"
+		[ "$write_rc" -ne 0 ] && return 1
+		return 75
+	fi
+	if [ "$RTL84_ST_PENDING" != "0" ] || [ "$RTL84_ST_FW_SYNC_PENDING" != "0" ] || \
+	   [ "$RTL84_ST_FW_FLAGS_KNOWN" != "1" ] || [ "$RTL84_ST_STATE" = "DRAINING" ] || \
+	   [ "$RTL84_ST_STATE" = "RECOVERING" ] || [ "$RTL84_ST_STATE" = "STARTING" ] || \
+	   [ "$((RTL84_ST_COORD_PENDING & 3))" -ne 0 ]; then
+		_rtl84_log "RTL8_4 disarm draining/pending (write_rc=${write_rc} req=${RTL84_ST_REQ} eff=${RTL84_ST_EFF} state=${RTL84_ST_STATE} pending=${RTL84_ST_PENDING} coord_pending=${RTL84_ST_COORD_PENDING} fw_known=${RTL84_ST_FW_FLAGS_KNOWN} fw_sync_pending=${RTL84_ST_FW_SYNC_PENDING} rx_fport=${RTL84_ST_RX_FPORT} cache_pending=${RTL84_ST_PPE_CACHE_PENDING} last_err=${RTL84_ST_LAST_ERR} last_sync_err=${RTL84_ST_LAST_SYNC_ERR} last_rb_err=${RTL84_ST_LAST_RB_ERR} last_mode_set_err=${RTL84_ST_LAST_MODE_SET_ERR})"
+		return 75
+	fi
+	if { [ "$write_rc" -eq 0 ] && [ "$RTL84_ST_DETACHING" != "0" ]; } || [ "$RTL84_ST_ATTACHING" != "0" ]; then
+		_rtl84_log "RTL8_4 disarm deferred during attach/detach (write_rc=${write_rc} detaching=${RTL84_ST_DETACHING} attaching=${RTL84_ST_ATTACHING} req=${RTL84_ST_REQ} eff=${RTL84_ST_EFF} state=${RTL84_ST_STATE})"
+		return 75
+	fi
+	if [ "$write_rc" -ne 0 ]; then
+		_rtl84_log "failed to disarm RTL8_4 NPU offload (write_rc=${write_rc} req=${RTL84_ST_REQ} eff=${RTL84_ST_EFF} state=${RTL84_ST_STATE} detaching=${RTL84_ST_DETACHING} attaching=${RTL84_ST_ATTACHING} pending=${RTL84_ST_PENDING} fw_known=${RTL84_ST_FW_FLAGS_KNOWN} fw_sync_pending=${RTL84_ST_FW_SYNC_PENDING} rx_fport=${RTL84_ST_RX_FPORT} cache_pending=${RTL84_ST_PPE_CACHE_PENDING} last_err=${RTL84_ST_LAST_ERR} last_sync_err=${RTL84_ST_LAST_SYNC_ERR} last_rb_err=${RTL84_ST_LAST_RB_ERR} last_mode_set_err=${RTL84_ST_LAST_MODE_SET_ERR})"
+		case "$RTL84_ST_LAST_MODE_SET_ERR" in
+		-11|-16|-110) return 75 ;;
+		-95|-93|-19|-22|-1|-5) return 1 ;;
+		*)
+			if [ "$pre_read_ok" -eq 1 ] && [ "$RTL84_ST_EVENT_EPOCH" != "$pre_epoch" ]; then
+				return 75
+			fi
+			if [ "$RTL84_ST_STATE" = "DISABLED" ] || [ "$RTL84_ST_STATE" = "ACTIVE" ]; then
+				case "$RTL84_ST_LAST_ERR" in
+				-11|-16|-110) return 75 ;;
+				esac
+			fi
+			return 1
+			;;
+		esac
+	fi
+	if _rtl84_status_confirmed_disabled; then
+		_rtl84_log "disarmed RTL8_4 NPU offload (mode=0 rx_fport=${RTL84_ST_RX_FPORT} cache_pending=${RTL84_ST_PPE_CACHE_PENDING})"
+		return 0
+	fi
+	if [ "$RTL84_ST_DETACHING" = "0" ] && [ "$RTL84_ST_ATTACHING" = "0" ] && \
+	   _rtl84_mode_eq "$RTL84_ST_REQ" 0 && _rtl84_mode_eq "$RTL84_ST_EFF" 0 && \
+	   [ "$RTL84_ST_STATE" = "DISABLED" ] && [ "$RTL84_ST_PENDING" = "0" ] && \
+	   [ "$RTL84_ST_FW_FLAGS_KNOWN" = "1" ] && [ "$RTL84_ST_FW_SYNC_PENDING" = "0" ] && \
+	   [ "$RTL84_ST_TX_ARMED" = "0" ] && [ "$RTL84_ST_RX_ARMED" = "0" ] && \
+	   [ "$RTL84_ST_RX_FPORT" = "N/A" ]; then
+		_rtl84_log "RTL8_4 disarm masked by FE reset (rx_fport=N/A); retry after reset completes"
+		return 75
+	fi
+	_rtl84_log "RTL8_4 disarm not confirmed (req=${RTL84_ST_REQ} eff=${RTL84_ST_EFF} state=${RTL84_ST_STATE} detaching=${RTL84_ST_DETACHING} attaching=${RTL84_ST_ATTACHING} pending=${RTL84_ST_PENDING} fw_known=${RTL84_ST_FW_FLAGS_KNOWN} fw_sync_pending=${RTL84_ST_FW_SYNC_PENDING} tx=${RTL84_ST_TX_ARMED} rx=${RTL84_ST_RX_ARMED} rx_fport=${RTL84_ST_RX_FPORT} cache_pending=${RTL84_ST_PPE_CACHE_PENDING} last_err=${RTL84_ST_LAST_ERR} last_sync_err=${RTL84_ST_LAST_SYNC_ERR} last_rb_err=${RTL84_ST_LAST_RB_ERR} last_mode_set_err=${RTL84_ST_LAST_MODE_SET_ERR})"
+	return 1
+}
+
+_rtl84_stop_impl() {
+	local mark_user_stop="$1"
+	local my_tok="" marker_rc=0 stop_rc=0 def_rc=0
+
+	_rtl84_is_supported_board || return 0
+	if [ "$mark_user_stop" = "1" ]; then
+		_rtl84_enter_defer
+		my_tok="$(_rtl84_publish_stop_token)" || marker_rc=$?
+		if [ "$marker_rc" -ne 0 ]; then
+			case "$marker_rc" in
+			129|130|143)
+				_rtl84_leave_defer
+				return "$marker_rc"
+				;;
+			esac
+			_rtl84_log "failed to create user-stopped marker ${RTL84_USER_STOP_FILE}; continuing disarm"
+			marker_rc=1
+			my_tok=""
+		fi
+	fi
+
+	_rtl84_with_lock _rtl84_stop_locked "$my_tok" || stop_rc=$?
+	if [ "$mark_user_stop" = "1" ]; then
+		def_rc="$_RTL84_DEFERRED_RC"
+		_rtl84_leave_defer
+	fi
+	if [ "$stop_rc" -ne 0 ]; then
+		return "$stop_rc"
+	fi
+	if [ "$marker_rc" -ne 0 ]; then
+		return 1
+	fi
+	if [ "$mark_user_stop" = "1" ] && [ "$def_rc" -ne 0 ]; then
+		return "$def_rc"
+	fi
+	return 0
+}
+
+start() {
+	local entry_token="${_RTL84_RESTART_TOKEN:-}"
+
+	_RTL84_RESTART_TOKEN=""
+	_rtl84_start_impl manual "$entry_token"
+}
+
+auto_start() {
+	_rtl84_start_impl auto
+}
+
+stop() {
+	_rtl84_stop_impl 1
+}
+
+restart() {
+	local rc=0 tok_rc=0 entry_token="" snap="" ign_hup=0 ign_int=0 ign_term=0
+
+	_rtl84_is_supported_board || return 0
+	entry_token="$(_rtl84_read_intent_token)" || tok_rc=$?
+	if [ "$tok_rc" -ne 0 ]; then
+		case "$tok_rc" in
+		75|129|130|143) return "$tok_rc" ;;
+		esac
+		return 1
+	fi
+
+	snap="$(trap 2>/dev/null || true)"
+	_rtl84_is_sig_ignored_in_snap "$snap" HUP && ign_hup=1
+	_rtl84_is_sig_ignored_in_snap "$snap" INT && ign_int=1
+	_rtl84_is_sig_ignored_in_snap "$snap" TERM && ign_term=1
+	trap '' TERM INT HUP
+	_RTL84_IN_RESTART_STOP=1
+	_rtl84_stop_impl 0 || rc=$?
+	_RTL84_IN_RESTART_STOP=0
+	[ "$ign_hup" -eq 0 ] && trap - HUP
+	[ "$ign_int" -eq 0 ] && trap - INT
+	[ "$ign_term" -eq 0 ] && trap - TERM
+
+	[ "$rc" -eq 0 ] || return "$rc"
+
+	_RTL84_RESTART_TOKEN="$entry_token"
+	start "$@"
+	rc=$?
+	_RTL84_RESTART_TOKEN=""
+	return "$rc"
+}
+
+boot() {
+	_rtl84_start_impl auto
+}
+
+reload() {
+	_rtl84_start_impl auto
+}

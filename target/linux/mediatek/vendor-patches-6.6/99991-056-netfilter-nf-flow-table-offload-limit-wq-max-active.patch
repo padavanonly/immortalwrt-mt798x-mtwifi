@@ -1,0 +1,31 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] netfilter: nf_flow_table_offload: cap offload workqueue max_active to 1
+
+Prevent unbounded kworker storms on high-connection-rate software flowtable
+offload setups by capping nf_ft_offload_{add,del,stats} max_active to 1.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/net/netfilter/nf_flow_table_offload.c
++++ b/net/netfilter/nf_flow_table_offload.c
+@@ -1316,17 +1316,17 @@
+ int nf_flow_table_offload_init(void)
+ {
+ 	nf_flow_offload_add_wq  = alloc_workqueue("nf_ft_offload_add",
+-						  WQ_UNBOUND | WQ_SYSFS, 0);
++						  WQ_UNBOUND | WQ_SYSFS, 1);
+ 	if (!nf_flow_offload_add_wq)
+ 		return -ENOMEM;
+ 
+ 	nf_flow_offload_del_wq  = alloc_workqueue("nf_ft_offload_del",
+-						  WQ_UNBOUND | WQ_SYSFS, 0);
++						  WQ_UNBOUND | WQ_SYSFS, 1);
+ 	if (!nf_flow_offload_del_wq)
+ 		goto err_del_wq;
+ 
+ 	nf_flow_offload_stats_wq  = alloc_workqueue("nf_ft_offload_stats",
+-						    WQ_UNBOUND | WQ_SYSFS, 0);
++						    WQ_UNBOUND | WQ_SYSFS, 1);
+ 	if (!nf_flow_offload_stats_wq)
+ 		goto err_stats_wq;
+ 

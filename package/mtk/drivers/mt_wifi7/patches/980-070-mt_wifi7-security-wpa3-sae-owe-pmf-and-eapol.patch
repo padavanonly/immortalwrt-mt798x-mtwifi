@@ -1,0 +1,4362 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 16:00:00 +0800
+Subject: [PATCH] mt_wifi7: harden WPA3, SAE, OWE, PMF, EAPOL, and CSPRNG security paths
+
+Consolidate kernel CSPRNG adoption, SAE locking and context pairing, OWE
+ECDH/key-dump fixes, PMF action hardening, EAPOL MIC/identity checks, and PN isolation.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+diff --git a/mt_wifi/common/security/cmm_sec.c b/mt_wifi/common/security/cmm_sec.c
+--- a/mt_wifi/common/security/cmm_sec.c
++++ b/mt_wifi/common/security/cmm_sec.c
+@@ -347,6 +347,15 @@ VOID SetWdevAuthMode(
+ 		SET_AKM_DPP(AKMMap);
+ 		SET_AKM_SAE_SHA256(AKMMap);
+ 		SET_AKM_WPA2PSK(AKMMap);
++	} else if (rtstrcasecmp(arg, "SAE-EXTWPA2PSK") == TRUE) {
++		SET_AKM_SAE_EXT(AKMMap);
++		SET_AKM_WPA2PSK(AKMMap);
++	} else if (rtstrcasecmp(arg, "SAE-EXTWPA3PSK") == TRUE) {
++		SET_AKM_SAE_SHA256(AKMMap);
++		SET_AKM_SAE_EXT(AKMMap);
++	} else if (rtstrcasecmp(arg, "SAE-EXT") == TRUE) {
++		SET_AKM_SAE_EXT(AKMMap);
++		MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_KEY, DBG_LVL_DEBUG, "Only AKM24 Supported\n");
+ #ifdef MAP_R6
+ 	} else if (rtstrcasecmp(arg, "SAE-EXTDPPWPA3PSKWPA2PSK") == TRUE) {
+ 		SET_AKM_DPP(AKMMap);
+@@ -361,18 +370,9 @@ VOID SetWdevAuthMode(
+ 		SET_AKM_DPP(AKMMap);
+ 		SET_AKM_SAE_SHA256(AKMMap);
+ 		SET_AKM_SAE_EXT(AKMMap);
+-	} else if (rtstrcasecmp(arg, "SAE-EXTWPA2PSK") == TRUE) {
+-		SET_AKM_DPP(AKMMap);
+-		SET_AKM_WPA2PSK(AKMMap);
+-	} else if (rtstrcasecmp(arg, "SAE-EXTWPA3PSK") == TRUE) {
+-		SET_AKM_SAE_SHA256(AKMMap);
+-		SET_AKM_SAE_EXT(AKMMap);
+ 	} else if (rtstrcasecmp(arg, "SAE-EXTDPP") == TRUE) {
+ 		SET_AKM_DPP(AKMMap);
+ 		SET_AKM_SAE_EXT(AKMMap);
+-	} else if (rtstrcasecmp(arg, "SAE-EXT") == TRUE) {
+-		SET_AKM_SAE_EXT(AKMMap);
+-		MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_KEY, DBG_LVL_DEBUG, "Only AKM24 Supported\n");
+ #endif
+ 	}
+ 
+@@ -629,8 +629,7 @@ INT	Set_SecWPAPSK_Proc(
+ 
+ 		if (pWscControl) {
+ 			NdisZeroMemory(pWscControl->WpaPsk, 64);
+-			pWscControl->WpaPskLen = 0;
+-			pWscControl->WpaPskLen = strlen(arg);
++			pWscControl->WpaPskLen = (UINT)min_t(size_t, strlen(arg), 64);
+ 			NdisMoveMemory(pWscControl->WpaPsk, arg, pWscControl->WpaPskLen);
+ 		}
+ 	}
+@@ -908,12 +907,12 @@ USHORT SecEncryModeNewToOld(
+ 		return Ndis802_11WEPDisabled;
+ 	else if (IS_CIPHER_WEP(encryMode))
+ 		return Ndis802_11WEPEnabled;
++	else if (IS_CIPHER_TKIP(encryMode) && IS_CIPHER_CCMP128(encryMode))
++		return Ndis802_11TKIPAESMix;
+ 	else if (IS_CIPHER_TKIP(encryMode))
+ 		return Ndis802_11TKIPEnable;
+ 	else if (IS_CIPHER_CCMP128(encryMode))
+ 		return Ndis802_11AESEnable;
+-	else if (IS_CIPHER_TKIP(encryMode) && IS_CIPHER_CCMP128(encryMode))
+-		return Ndis802_11TKIPAESMix;
+ 
+ 	else
+ 		return Ndis802_11WEPDisabled;
+@@ -1170,12 +1169,15 @@ VOID Dot1xIoctlRadiusData(
+ 
+ 	MTWF_DBG(NULL, DBG_CAT_MLME, CATMLME_DOT1X, DBG_LVL_INFO, "IF(ra%d)\n", pObj->ioctl_if);
+ 
+-	if (pObj->ioctl_if > pAd->ApCfg.BssidNum) {
++	if (pObj->ioctl_if < 0 || pObj->ioctl_if >= pAd->ApCfg.BssidNum ||
++	    pObj->ioctl_if >= MAX_BEACON_NUM) {
+ 		MTWF_DBG(pAd, DBG_CAT_MLME, CATMLME_DOT1X, DBG_LVL_ERROR,
+ 			"Invalid MBSSID index(%d)!\n",
+ 			pObj->ioctl_if);
+ 		return;
+ 	}
++	if (wrq->u.data.length == 0 || wrq->u.data.length > 4096)
++		return;
+ 
+ 	os_alloc_mem(pAd, (UCHAR **)&pPkt, wrq->u.data.length);
+ 	if (pPkt) {
+@@ -1212,6 +1214,11 @@ VOID Dot1xIoctlAddWPAKey(
+ 	struct wifi_dev *wdev = NULL;
+ 	POS_COOKIE pObj = (POS_COOKIE) pAd->OS_Cookie;
+ 
++	if (pObj->ioctl_if < 0 || pObj->ioctl_if >= pAd->ApCfg.BssidNum ||
++	    pObj->ioctl_if >= MAX_BEACON_NUM)
++		return;
++	if (wrq->u.data.length < sizeof(NDIS_AP_802_11_KEY) || wrq->u.data.length > 4096)
++		return;
+ 	apidx =	(UCHAR) pObj->ioctl_if;
+ 	MTWF_DBG(NULL, DBG_CAT_MLME, CATMLME_DOT1X, DBG_LVL_INFO, "IF(ra%d)\n", apidx);
+ 	os_alloc_mem(pAd, (UCHAR **)&pKey, wrq->u.data.length);
+@@ -1252,8 +1259,10 @@ VOID Dot1xIoctlAddWPAKey(
+ 					key_len = LEN_PMK_SHA384;
+ #endif /* OCE_FILS_SUPPORT */
+ 
++				/* Store per-STA PMK on pEntry so concurrent 802.1X handshakes never collide. */
++				NdisMoveMemory(pEntry->SecConfig.PMK, pKey->KeyMaterial + k_offset, key_len);
+ 				NdisMoveMemory(pSecConfig->PMK, pKey->KeyMaterial + k_offset, key_len);
+-				hex_dump("PMK", pSecConfig->PMK, key_len);
++				hex_dump("PMK", pEntry->SecConfig.PMK, key_len);
+ 			}
+ 		}
+ 	} else {	/* Old WEP stuff */
+@@ -1331,9 +1340,15 @@ VOID Dot1xIoctlAddWPAKey(
+ 					/* HW_ADDREMOVE_KEYTABLE(pAd, &Info); */
+ 					/* open 802.1x port control and privacy filter */
+ 					tr_entry = tr_entry_get(pAd, pEntry->wcid);
+-					tr_entry->PortSecured = WPA_802_1X_PORT_SECURED;
++					if (tr_entry)
++						tr_entry->PortSecured = WPA_802_1X_PORT_SECURED;
+ 					pEntry->PrivacyFilter = Ndis802_11PrivFilterAcceptAll;
+ 					WifiSysUpdatePortSecur(pAd, pEntry, &Info);
++#ifdef IAPP_SUPPORT
++					if (pEntry->wdev)
++						IAPP_L2_Update_Frame_Send(pAd, pEntry->Addr,
++									  pEntry->wdev->wdev_idx);
++#endif /* IAPP_SUPPORT */
+ 				}
+ 			}
+ 		}
+@@ -1408,9 +1423,15 @@ VOID Dot1xIoctlStaticWepCopy(
+ 			/* HW_ADDREMOVE_KEYTABLE(pAd, &Info); */
+ 			/* open 802.1x port control and privacy filter */
+ 			tr_entry = tr_entry_get(pAd, pEntry->wcid);
+-			tr_entry->PortSecured = WPA_802_1X_PORT_SECURED;
++			if (tr_entry)
++				tr_entry->PortSecured = WPA_802_1X_PORT_SECURED;
+ 			pEntry->PrivacyFilter = Ndis802_11PrivFilterAcceptAll;
+ 			WifiSysUpdatePortSecur(pAd, pEntry, &Info);
++#ifdef IAPP_SUPPORT
++			if (pEntry->wdev)
++				IAPP_L2_Update_Frame_Send(pAd, pEntry->Addr,
++							  pEntry->wdev->wdev_idx);
++#endif /* IAPP_SUPPORT */
+ 		}
+ 	}
+ 
+@@ -1467,11 +1488,15 @@ UCHAR str_to_bin(
+ 	UINT32 len = 0;
+ 	UINT32 max_len = *bin_sz;
+ 
+-	for (i = 0; str[i] != '\0' && len <= *bin_sz; i++) {
+-		if (str[i] >= 'a')
++	for (i = 0; str[i] != '\0' && len < *bin_sz; i++) {
++		if (str[i] >= 'a' && str[i] <= 'f')
+ 			v += str[i] - 'a' + 10;
+-		else
++		else if (str[i] >= 'A' && str[i] <= 'F')
++			v += str[i] - 'A' + 10;
++		else if (str[i] >= '0' && str[i] <= '9')
+ 			v += str[i] - '0';
++		else
++			return FALSE;
+ 
+ 		if (i % 2 == 0)
+ 			v <<= 4;
+@@ -1499,7 +1524,7 @@ VOID sae_pwd_id_deinit(IN PRTMP_ADAPTER pAd)
+ 
+ 		if (sec_cfg->pwd_id_cnt == 0)
+ 			continue;
+-		while (DlListEmpty(&pwd_id_ins->list)) {
++		while (!DlListEmpty(&pwd_id_ins->list)) {
+ 			pwd_id_tmp = DlListFirst(&pwd_id_ins->list, struct pwd_id_list, list);
+ 			if (pwd_id_tmp != NULL) {/*ALPS05331068*/
+ 				DlListDel(&pwd_id_tmp->list);
+@@ -1591,140 +1616,172 @@ INT32 fill_uni_cmd_wtbl_key_info_struc_v2(
+ 	rWtblSecurityKey->ucEntryCount = 0;
+ 	if (IS_REMOVEKEY_OPERATION(pInfo)) {
+ 		rWtblSecurityKey->ucAddRemove = CMD_SEC_KEY_REMOVE_KEY_OP;
+-	} else if (pInfo->bigtk_key_len) { /* Add BIGTK */
+-		struct _RTMP_CHIP_CAP *chip_cap = hc_get_chip_cap(hdev_ctrl);
++	} else {
++		/* Install PTK/GTK, IGTK, and BIGTK independently to match dynsize allocation. */
+ 		UINT8 *buf = rWtblSecurityKey->aucBuffer;
+-		UNI_CMD_WTBL_SEC_CIPHER_GENERAL_T *wtbl_bip = (UNI_CMD_WTBL_SEC_CIPHER_GENERAL_T *)buf;
+ 
+ 		rWtblSecurityKey->ucAddRemove = CMD_SEC_KEY_ADD_KEY_OP;
+-		wtbl_bip->ucKeyIdx = pInfo->bigtk_key_idx;
+-		wtbl_bip->ucKeyLength = pInfo->bigtk_key_len;
+-		wtbl_bip->ucSubLength = sizeof(UNI_CMD_WTBL_SEC_CIPHER_GENERAL_T);
+-		os_move_mem(&wtbl_bip->aucBipn, &pInfo->tx_tsc, LEN_WPA_TSC);
+-		wtbl_bip->ucBcnProtMode = chip_cap->bcn_prot_sup;
+-#ifdef SOFT_BIP_GMAC
+-		if (IS_CIPHER_BIP_GMAC128(pInfo->Cipher) || IS_CIPHER_BIP_GMAC256(pInfo->Cipher))
+-			wtbl_bip->ucBcnProtMode = BCN_PROT_EN_SW_MODE;
+-#endif
+-		if (IS_CIPHER_BIP_CMAC128(pInfo->Cipher))
+-			wtbl_bip->ucCipherId = SEC_CIPHER_ID_BCN_PROT_CMAC_128;
+-		else if (IS_CIPHER_BIP_CMAC256(pInfo->Cipher))
+-			wtbl_bip->ucCipherId = SEC_CIPHER_ID_BCN_PROT_CMAC_256;
+-		else if (IS_CIPHER_BIP_GMAC128(pInfo->Cipher))
+-			wtbl_bip->ucCipherId = SEC_CIPHER_ID_BCN_PROT_GMAC_128;
+-		else if (IS_CIPHER_BIP_GMAC256(pInfo->Cipher))
+-			wtbl_bip->ucCipherId = SEC_CIPHER_ID_BCN_PROT_GMAC_256;
+-		else {
+-			MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_KEY, DBG_LVL_ERROR,
+-				"Not support BIGTK[0x%x]\n", pInfo->Cipher);
+-			return NDIS_STATUS_FAILURE;
+-		}
+-		os_move_mem(wtbl_bip->aucKeyMaterial, pInfo->bigtk, pInfo->bigtk_key_len);
++		rWtblSecurityKey->u2RekeyWlanIdx2 = cpu2le16(pInfo->Wcid2);
+ 
+-		wtbl_bip->u2WlanIndex = cpu2le16(pInfo->Wcid);
+-		wtbl_bip->ucMgmtProtection = 0;
+-		wtbl_bip->fgNeedRsp = 0;
++		if (IS_CIPHER_WEP(pInfo->Cipher) ||
++		    IS_CIPHER_TKIP(pInfo->Cipher) ||
++		    IS_CIPHER_CCMP128(pInfo->Cipher) ||
++		    IS_CIPHER_CCMP256(pInfo->Cipher) ||
++		    IS_CIPHER_GCMP128(pInfo->Cipher) ||
++		    IS_CIPHER_GCMP256(pInfo->Cipher)) {
++			SEC_KEY_INFO *pSecKey = &pInfo->Key;
++			UNI_CMD_WTBL_SEC_CIPHER_GENERAL_T *wtbl_cipher =
++				(UNI_CMD_WTBL_SEC_CIPHER_GENERAL_T *)buf;
++
++			wtbl_cipher->ucKeyIdx = pInfo->KeyIdx;
++			if (pSecKey->KeyLen > sizeof(wtbl_cipher->aucKeyMaterial)) {
++				MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_KEY, DBG_LVL_ERROR,
++					"KeyLen is larger than the aucKeyMaterial\n");
++				return NDIS_STATUS_FAILURE;
++			}
++			wtbl_cipher->ucKeyLength = pSecKey->KeyLen;
++			wtbl_cipher->ucSubLength = sizeof(UNI_CMD_WTBL_SEC_CIPHER_GENERAL_T);
++			os_move_mem(wtbl_cipher->aucKeyMaterial, pSecKey->Key,
++				    wtbl_cipher->ucKeyLength);
++			if (IS_CIPHER_WEP(pInfo->Cipher)) {
++				if (pSecKey->KeyLen == LEN_WEP40)
++					wtbl_cipher->ucCipherId = SEC_CIPHER_ID_WEP40;
++				else if (pSecKey->KeyLen == LEN_WEP104)
++					wtbl_cipher->ucCipherId = SEC_CIPHER_ID_WEP104;
++				else if (pSecKey->KeyLen == LEN_WEP128)
++					wtbl_cipher->ucCipherId = SEC_CIPHER_ID_WEP128;
++			} else if (IS_CIPHER_TKIP(pInfo->Cipher)) {
++				wtbl_cipher->ucCipherId = SEC_CIPHER_ID_TKIP;
++				os_move_mem(&wtbl_cipher->aucKeyMaterial[16],
++					    pSecKey->RxMic, LEN_TKIP_MIC);
++				os_move_mem(&wtbl_cipher->aucKeyMaterial[24],
++					    pSecKey->TxMic, LEN_TKIP_MIC);
++			} else if (IS_CIPHER_CCMP128(pInfo->Cipher)) {
++				wtbl_cipher->ucCipherId = SEC_CIPHER_ID_CCMP128;
++			} else if (IS_CIPHER_CCMP256(pInfo->Cipher)) {
++				wtbl_cipher->ucCipherId = SEC_CIPHER_ID_CCMP256;
++			} else if (IS_CIPHER_GCMP128(pInfo->Cipher)) {
++				wtbl_cipher->ucCipherId = SEC_CIPHER_ID_GCMP128;
++			} else if (IS_CIPHER_GCMP256(pInfo->Cipher)) {
++				wtbl_cipher->ucCipherId = SEC_CIPHER_ID_GCMP256;
++			} else {
++				MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_KEY, DBG_LVL_ERROR,
++					"Not support Cipher[0x%x]\n", pInfo->Cipher);
++				return NDIS_STATUS_FAILURE;
++			}
+ 
+-		rWtblSecurityKey->u2RekeyWlanIdx2 = cpu2le16(pInfo->Wcid2);
+-		rWtblSecurityKey->ucEntryCount++;
+-		buf += wtbl_bip->ucSubLength;
++			wtbl_cipher->u2WlanIndex = cpu2le16(pInfo->Wcid);
++			wtbl_cipher->ucMgmtProtection = 0;
++			wtbl_cipher->fgNeedRsp = 0;
+ 
+-		MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_KEY, DBG_LVL_INFO,
+-			"Install BIGTK, u2WlanIndex = %d, u2RekeyWlanIdx2 = %d, ucCipherId = %d, ucKeyIdx = %d\n",
+-			wtbl_bip->u2WlanIndex, rWtblSecurityKey->u2RekeyWlanIdx2, wtbl_bip->ucCipherId, wtbl_bip->ucKeyIdx);
+-		MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_KEY, DBG_LVL_INFO,
+-			"BcnProtMode = %d\n", wtbl_bip->ucBcnProtMode);
+-	} else if (IS_CIPHER_BIP_CMAC128(pInfo->Cipher)
+-			|| IS_CIPHER_BIP_CMAC256(pInfo->Cipher)
+-			|| IS_CIPHER_BIP_GMAC128(pInfo->Cipher)
+-			|| IS_CIPHER_BIP_GMAC256(pInfo->Cipher)) { /* Add IGTK */
+-		UINT8 *buf = rWtblSecurityKey->aucBuffer;
+-		UNI_CMD_WTBL_SEC_CIPHER_GENERAL_T *wtbl_bip = (UNI_CMD_WTBL_SEC_CIPHER_GENERAL_T *)buf;
++			rWtblSecurityKey->ucEntryCount++;
++			buf += wtbl_cipher->ucSubLength;
+ 
+-#ifdef SOFT_BIP_GMAC
+-		if (IS_CIPHER_BIP_GMAC128(pInfo->Cipher) || IS_CIPHER_BIP_GMAC256(pInfo->Cipher)) {
+-			MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_KEY, DBG_LVL_NOTICE,
+-				"HW does not support BIP-GMAC for IGTK and return!\n");
+-			return NDIS_STATUS_FAILURE;
++			MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_KEY, DBG_LVL_INFO,
++				"Install PTK/GTK, u2WlanIndex = %d, u2RekeyWlanIdx2 = %d, ucCipherId = %d, ucKeyIdx = %d\n",
++				wtbl_cipher->u2WlanIndex, rWtblSecurityKey->u2RekeyWlanIdx2,
++				wtbl_cipher->ucCipherId, wtbl_cipher->ucKeyIdx);
+ 		}
++
++		if ((pInfo->Operation == SEC_ASIC_ADD_GROUP_KEY) &&
++		    (pInfo->IGTKKeyLen > 0) &&
++		    (IS_CIPHER_BIP_CMAC128(pInfo->Cipher) ||
++		     IS_CIPHER_BIP_CMAC256(pInfo->Cipher) ||
++		     IS_CIPHER_BIP_GMAC128(pInfo->Cipher) ||
++		     IS_CIPHER_BIP_GMAC256(pInfo->Cipher))) {
++#ifdef SOFT_BIP_GMAC
++			if (IS_CIPHER_BIP_GMAC128(pInfo->Cipher) ||
++			    IS_CIPHER_BIP_GMAC256(pInfo->Cipher)) {
++				/* BIP-GMAC is software-protected; do not abort GTK/BIGTK install. */
++				MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_KEY, DBG_LVL_INFO,
++					"Skip HW IGTK for SW BIP-GMAC cipher 0x%x\n",
++					pInfo->Cipher);
++			} else
+ #endif /* SOFT_BIP_GMAC */
++			{
++				UNI_CMD_WTBL_SEC_CIPHER_GENERAL_T *wtbl_bip =
++					(UNI_CMD_WTBL_SEC_CIPHER_GENERAL_T *)buf;
++
++				wtbl_bip->ucKeyIdx = pInfo->igtk_key_idx;
++				wtbl_bip->ucKeyLength = pInfo->IGTKKeyLen;
++				wtbl_bip->ucSubLength = sizeof(UNI_CMD_WTBL_SEC_CIPHER_GENERAL_T);
++				if (IS_CIPHER_BIP_CMAC256(pInfo->Cipher))
++					wtbl_bip->ucCipherId = SEC_CIPHER_ID_BIP_CMAC_256;
++				else if (IS_CIPHER_BIP_GMAC128(pInfo->Cipher))
++					wtbl_bip->ucCipherId = SEC_CIPHER_ID_BIP_GMAC_128;
++				else if (IS_CIPHER_BIP_GMAC256(pInfo->Cipher))
++					wtbl_bip->ucCipherId = SEC_CIPHER_ID_BIP_GMAC_256;
++				else
++					wtbl_bip->ucCipherId = SEC_CIPHER_ID_BIP_CMAC_128;
++				os_move_mem(wtbl_bip->aucKeyMaterial, pInfo->IGTK,
++					    pInfo->IGTKKeyLen);
+ 
+-		rWtblSecurityKey->ucAddRemove = CMD_SEC_KEY_ADD_KEY_OP;
+-		wtbl_bip->ucKeyIdx = pInfo->igtk_key_idx;
+-		wtbl_bip->ucKeyLength = pInfo->IGTKKeyLen;
+-		wtbl_bip->ucSubLength = sizeof(UNI_CMD_WTBL_SEC_CIPHER_GENERAL_T);
+-		if (IS_CIPHER_BIP_CMAC256(pInfo->Cipher))
+-			wtbl_bip->ucCipherId = SEC_CIPHER_ID_BIP_CMAC_256;
+-		else if (IS_CIPHER_BIP_GMAC128(pInfo->Cipher))
+-			wtbl_bip->ucCipherId = SEC_CIPHER_ID_BIP_GMAC_128;
+-		else if (IS_CIPHER_BIP_GMAC256(pInfo->Cipher))
+-			wtbl_bip->ucCipherId = SEC_CIPHER_ID_BIP_GMAC_256;
+-		else
+-			wtbl_bip->ucCipherId = SEC_CIPHER_ID_BIP_CMAC_128;
+-		os_move_mem(wtbl_bip->aucKeyMaterial, pInfo->IGTK, pInfo->IGTKKeyLen);
++				wtbl_bip->u2WlanIndex = cpu2le16(pInfo->Wcid);
++				wtbl_bip->ucMgmtProtection = 0;
++				wtbl_bip->fgNeedRsp = 0;
+ 
+-		wtbl_bip->u2WlanIndex = cpu2le16(pInfo->Wcid);
+-		wtbl_bip->ucMgmtProtection = 0;
+-		wtbl_bip->fgNeedRsp = 0;
++				rWtblSecurityKey->ucEntryCount++;
++				buf += wtbl_bip->ucSubLength;
+ 
+-		rWtblSecurityKey->u2RekeyWlanIdx2 = cpu2le16(pInfo->Wcid2);
+-		rWtblSecurityKey->ucEntryCount++;
+-		buf += wtbl_bip->ucSubLength;
++				MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_KEY, DBG_LVL_INFO,
++					"Install IGTK, u2WlanIndex = %d, u2RekeyWlanIdx2 = %d, ucCipherId = %d, ucKeyIdx = %d\n",
++					wtbl_bip->u2WlanIndex, rWtblSecurityKey->u2RekeyWlanIdx2,
++					wtbl_bip->ucCipherId, wtbl_bip->ucKeyIdx);
++			}
++		}
+ 
+-		MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_KEY, DBG_LVL_INFO,
+-			"Install IGTK, u2WlanIndex = %d, u2RekeyWlanIdx2 = %d, ucCipherId = %d, ucKeyIdx = %d\n",
+-			wtbl_bip->u2WlanIndex, rWtblSecurityKey->u2RekeyWlanIdx2, wtbl_bip->ucCipherId, wtbl_bip->ucKeyIdx);
+-	} else { /* Add PTK or GTK */
+-		SEC_KEY_INFO *pSecKey = &pInfo->Key;
+-		UINT8 *buf = rWtblSecurityKey->aucBuffer;
+-		UNI_CMD_WTBL_SEC_CIPHER_GENERAL_T *wtbl_cipher = (UNI_CMD_WTBL_SEC_CIPHER_GENERAL_T *)buf;
++		if ((pInfo->Operation == SEC_ASIC_ADD_GROUP_KEY) &&
++		    (pInfo->bigtk_key_len > 0)) {
++			struct _RTMP_CHIP_CAP *chip_cap = hc_get_chip_cap(hdev_ctrl);
++			UNI_CMD_WTBL_SEC_CIPHER_GENERAL_T *wtbl_bip =
++				(UNI_CMD_WTBL_SEC_CIPHER_GENERAL_T *)buf;
+ 
+-		rWtblSecurityKey->ucAddRemove = CMD_SEC_KEY_ADD_KEY_OP;
+-		wtbl_cipher->ucKeyIdx = pInfo->KeyIdx;
+-		if (pSecKey->KeyLen > sizeof(wtbl_cipher->aucKeyMaterial)) {
+-			MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_KEY, DBG_LVL_ERROR,
+-				"KeyLen is larger than the aucKeyMaterial\n");
+-			return NDIS_STATUS_FAILURE;
+-		} else
+-			wtbl_cipher->ucKeyLength = pSecKey->KeyLen;
+-		wtbl_cipher->ucSubLength = sizeof(UNI_CMD_WTBL_SEC_CIPHER_GENERAL_T);
+-		os_move_mem(wtbl_cipher->aucKeyMaterial, pSecKey->Key, wtbl_cipher->ucKeyLength);
+-		if (IS_CIPHER_WEP(pInfo->Cipher)) {
+-			if (pSecKey->KeyLen == LEN_WEP40)
+-				wtbl_cipher->ucCipherId = SEC_CIPHER_ID_WEP40;
+-			else if (pSecKey->KeyLen == LEN_WEP104)
+-				wtbl_cipher->ucCipherId = SEC_CIPHER_ID_WEP104;
+-			else if (pSecKey->KeyLen == LEN_WEP128)
+-				wtbl_cipher->ucCipherId = SEC_CIPHER_ID_WEP128;
+-		} else if (IS_CIPHER_TKIP(pInfo->Cipher)) {
+-			wtbl_cipher->ucCipherId = SEC_CIPHER_ID_TKIP;
+-			os_move_mem(&wtbl_cipher->aucKeyMaterial[16], pSecKey->RxMic, LEN_TKIP_MIC);
+-			os_move_mem(&wtbl_cipher->aucKeyMaterial[24], pSecKey->TxMic, LEN_TKIP_MIC);
+-		} else if (IS_CIPHER_CCMP128(pInfo->Cipher))
+-			wtbl_cipher->ucCipherId = SEC_CIPHER_ID_CCMP128;
+-		else if (IS_CIPHER_CCMP256(pInfo->Cipher))
+-			wtbl_cipher->ucCipherId = SEC_CIPHER_ID_CCMP256;
+-		else if (IS_CIPHER_GCMP128(pInfo->Cipher))
+-			wtbl_cipher->ucCipherId = SEC_CIPHER_ID_GCMP128;
+-		else if (IS_CIPHER_GCMP256(pInfo->Cipher))
+-			wtbl_cipher->ucCipherId = SEC_CIPHER_ID_GCMP256;
+-		else {
+-			MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_KEY, DBG_LVL_ERROR,
+-				"Not support Cipher[0x%x]\n", pInfo->Cipher);
+-			return NDIS_STATUS_FAILURE;
+-		}
++			wtbl_bip->ucKeyIdx = pInfo->bigtk_key_idx;
++			wtbl_bip->ucKeyLength = pInfo->bigtk_key_len;
++			wtbl_bip->ucSubLength = sizeof(UNI_CMD_WTBL_SEC_CIPHER_GENERAL_T);
++			os_move_mem(&wtbl_bip->aucBipn, &pInfo->tx_tsc, LEN_WPA_TSC);
++			wtbl_bip->ucBcnProtMode = chip_cap->bcn_prot_sup;
++#ifdef SOFT_BIP_GMAC
++			if (IS_CIPHER_BIP_GMAC128(pInfo->Cipher) ||
++			    IS_CIPHER_BIP_GMAC256(pInfo->Cipher))
++				wtbl_bip->ucBcnProtMode = BCN_PROT_EN_SW_MODE;
++#endif
++			if (IS_CIPHER_BIP_CMAC128(pInfo->Cipher))
++				wtbl_bip->ucCipherId = SEC_CIPHER_ID_BCN_PROT_CMAC_128;
++			else if (IS_CIPHER_BIP_CMAC256(pInfo->Cipher))
++				wtbl_bip->ucCipherId = SEC_CIPHER_ID_BCN_PROT_CMAC_256;
++			else if (IS_CIPHER_BIP_GMAC128(pInfo->Cipher))
++				wtbl_bip->ucCipherId = SEC_CIPHER_ID_BCN_PROT_GMAC_128;
++			else if (IS_CIPHER_BIP_GMAC256(pInfo->Cipher))
++				wtbl_bip->ucCipherId = SEC_CIPHER_ID_BCN_PROT_GMAC_256;
++			else {
++				MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_KEY, DBG_LVL_ERROR,
++					"Not support BIGTK[0x%x]\n", pInfo->Cipher);
++				return NDIS_STATUS_FAILURE;
++			}
++			os_move_mem(wtbl_bip->aucKeyMaterial, pInfo->bigtk,
++				    pInfo->bigtk_key_len);
+ 
+-		wtbl_cipher->u2WlanIndex = cpu2le16(pInfo->Wcid);
+-		wtbl_cipher->ucMgmtProtection = 0;
+-		wtbl_cipher->fgNeedRsp = 0;
++			wtbl_bip->u2WlanIndex = cpu2le16(pInfo->Wcid);
++			wtbl_bip->ucMgmtProtection = 0;
++			wtbl_bip->fgNeedRsp = 0;
+ 
+-		rWtblSecurityKey->u2RekeyWlanIdx2 = cpu2le16(pInfo->Wcid2);
+-		rWtblSecurityKey->ucEntryCount++;
+-		buf += wtbl_cipher->ucSubLength;
++			rWtblSecurityKey->ucEntryCount++;
++			buf += wtbl_bip->ucSubLength;
+ 
+-		MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_KEY, DBG_LVL_INFO,
+-			"Install PTK/GTK, u2WlanIndex = %d, u2RekeyWlanIdx2 = %d, ucCipherId = %d, ucKeyIdx = %d\n",
+-			wtbl_cipher->u2WlanIndex, rWtblSecurityKey->u2RekeyWlanIdx2, wtbl_cipher->ucCipherId, wtbl_cipher->ucKeyIdx);
++			MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_KEY, DBG_LVL_INFO,
++				"Install BIGTK, u2WlanIndex = %d, u2RekeyWlanIdx2 = %d, ucCipherId = %d, ucKeyIdx = %d\n",
++				wtbl_bip->u2WlanIndex, rWtblSecurityKey->u2RekeyWlanIdx2,
++				wtbl_bip->ucCipherId, wtbl_bip->ucKeyIdx);
++			MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_KEY, DBG_LVL_INFO,
++				"BcnProtMode = %d\n", wtbl_bip->ucBcnProtMode);
++		}
++
++		if (rWtblSecurityKey->ucEntryCount == 0) {
++			MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_KEY, DBG_LVL_INFO,
++				"No HW key entries installed (Cipher=0x%x)\n", pInfo->Cipher);
++			return NDIS_STATUS_FAILURE;
++		}
+ 	}
+ 
+ 	return NDIS_STATUS_SUCCESS;
+@@ -1888,8 +1945,8 @@ VOID store_pmkid_cache_in_sec_config(
+ 		pEntry->SecConfig.pmkid = NULL;
+ 		pEntry->SecConfig.pmk_cache = NULL;
+ 	} else {
+-		if (IS_ENTRY_CLIENT(pEntry)) {
+ #ifdef CONFIG_AP_SUPPORT
++		if (IS_ENTRY_CLIENT(pEntry)) {
+ 			if ((cache_idx < 0) || (cache_idx >= MAX_PMKID_COUNT)) {
+ 				MTWF_DBG(pAd, DBG_CAT_SEC, CATSEC_PMK, DBG_LVL_ERROR,
+ 					"cache idx(%d) error\n", cache_idx);
+@@ -1899,24 +1956,24 @@ VOID store_pmkid_cache_in_sec_config(
+ 				PD_GET_PMKID_PTR(pAd->physical_dev)->BSSIDInfo[cache_idx].PMKID;
+ 			pEntry->SecConfig.pmk_cache =
+ 				PD_GET_PMKID_PTR(pAd->physical_dev)->BSSIDInfo[cache_idx].PMK;
++		}
+ #endif
+ #ifdef CONFIG_STA_SUPPORT
+-			{
+-				PSTA_ADMIN_CONFIG pStaCfg = GetStaCfgByWdev(pAd, pEntry->wdev);
+-				if ((cache_idx < 0) || (cache_idx >= PMKID_NO)) {
+-					MTWF_DBG(pAd, DBG_CAT_SEC, CATSEC_PMK, DBG_LVL_ERROR,
+-						"cache idx(%d) error\n", cache_idx);
+-					return;
+-				}
+-				if (pStaCfg) {
+-					pEntry->SecConfig.pmkid = pStaCfg->SavedPMK[cache_idx].PMKID;
+-					pEntry->SecConfig.pmk_cache = pStaCfg->SavedPMK[cache_idx].PMK;
+-				} else
+-					MTWF_DBG(pAd, DBG_CAT_SEC, CATSEC_PMK, DBG_LVL_ERROR,
+-							"pStaCfg is null\n");
++		if (IS_ENTRY_PEER_AP(pEntry)) {
++			PSTA_ADMIN_CONFIG pStaCfg = GetStaCfgByWdev(pAd, pEntry->wdev);
++			if ((cache_idx < 0) || (cache_idx >= PMKID_NO)) {
++				MTWF_DBG(pAd, DBG_CAT_SEC, CATSEC_PMK, DBG_LVL_ERROR,
++					"cache idx(%d) error\n", cache_idx);
++				return;
+ 			}
+-#endif
++			if (pStaCfg) {
++				pEntry->SecConfig.pmkid = pStaCfg->SavedPMK[cache_idx].PMKID;
++				pEntry->SecConfig.pmk_cache = pStaCfg->SavedPMK[cache_idx].PMK;
++			} else
++				MTWF_DBG(pAd, DBG_CAT_SEC, CATSEC_PMK, DBG_LVL_ERROR,
++						"pStaCfg is null\n");
+ 		}
++#endif
+ 	}
+ }
+ 
+@@ -1982,8 +2039,30 @@ UINT parse_rsnxe_ie(
+ 	IN UCHAR need_copy)
+ {
+ #ifdef DOT11_SAE_SUPPORT
++	if (rsnxe_ie_len == 0) {
++		if (!need_copy) {
++			MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_SAE, DBG_LVL_ERROR,
++				"invalid empty rsnxe in 4-way handshake\n");
++			return MLME_UNSPECIFY_FAIL;
++		}
++		if (IS_AKM_SAE(sec_cfg->AKMMap) && sec_cfg->sae_conn_type) {
++			MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_SAE, DBG_LVL_ERROR,
++				"missing rsnxe for SAE H2E/PK connection\n");
++			return MLME_UNSPECIFY_FAIL;
++		}
++		sec_cfg->rsnxe_len = 0;
++		return MLME_SUCCESS;
++	}
++
++	if (!rsnxe_ie || rsnxe_ie_len < 3 || rsnxe_ie_len > sizeof(sec_cfg->rsnxe_content) ||
++	    rsnxe_ie[1] == 0 || (rsnxe_ie[1] + 2) > rsnxe_ie_len) {
++		MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_SAE, DBG_LVL_ERROR,
++			"invalid rsnxe length %u\n", rsnxe_ie_len);
++		return MLME_UNSPECIFY_FAIL;
++	}
++
+ 	if (IS_AKM_SAE(sec_cfg->AKMMap) && sec_cfg->sae_conn_type) {
+-		if (rsnxe_ie[1] == 0 || !(rsnxe_ie[2] & (1 << IE_RSNXE_CAPAB_SAE_H2E))) {
++		if (!(rsnxe_ie[2] & (1 << IE_RSNXE_CAPAB_SAE_H2E))) {
+ 			MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_SAE, DBG_LVL_ERROR,
+ 				"IE_RSNXE_CAPAB_SAE_H2E should not be 0\n");
+ 			return MLME_UNSPECIFY_FAIL;
+@@ -1991,7 +2070,7 @@ UINT parse_rsnxe_ie(
+ 	}
+ 
+ 	if (IS_AKM_SAE(sec_cfg->AKMMap) && sec_cfg->sae_conn_type == SAE_CONNECTION_TYPE_SAEPK) {
+-		if (rsnxe_ie[1] == 0 || !(rsnxe_ie[2] & (1 << IE_RSNXE_CAPAB_SAE_PK))) {
++		if (!(rsnxe_ie[2] & (1 << IE_RSNXE_CAPAB_SAE_PK))) {
+ 			MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_SAE, DBG_LVL_ERROR,
+ 				"IE_RSNXE_CAPAB_SAE_PK should not be 0\n");
+ 			return MLME_UNSPECIFY_FAIL;
+@@ -2001,9 +2080,10 @@ UINT parse_rsnxe_ie(
+ 	if (need_copy) {
+ 		NdisMoveMemory(sec_cfg->rsnxe_content, rsnxe_ie, rsnxe_ie_len);
+ 		sec_cfg->rsnxe_len = rsnxe_ie_len;
+-	} else if (sec_cfg->rsnxe_len == 0) {
++	} else if (sec_cfg->rsnxe_len == 0 || rsnxe_ie_len != sec_cfg->rsnxe_len) {
+ 		MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_SAE, DBG_LVL_ERROR,
+-				"fail due to sec_cfg->rsnxe_len == 0\n");
++				"fail due to rsnxe_len mismatch (%u != %u)\n",
++				rsnxe_ie_len, sec_cfg->rsnxe_len);
+ 		return MLME_UNSPECIFY_FAIL;
+ 	} else if (NdisCmpMemory(sec_cfg->rsnxe_content, rsnxe_ie, rsnxe_ie_len) != 0) {
+ 		MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_SAE, DBG_LVL_ERROR,
+@@ -2124,14 +2204,16 @@ UCHAR parse_oci_ie(
+ 	IN ULONG buf_len)
+ {
+ 
+-	if (buf_len < MIN_OCI_LEN) {
++	if (!buf || buf_len < MIN_OCI_LEN) {
+ 		MTWF_DBG(ad, DBG_CAT_SEC, CATSEC_OCV, DBG_LVL_ERROR,
+ 				"buf_len(%lu) is less than min oci len\n", buf_len);
+ 		return FALSE;
+ 	}
+ 
+ 	if (buf[0] != IE_WLAN_EXTENSION ||
+-		buf[2] != EID_EXT_OCI) {
++		buf[2] != EID_EXT_OCI ||
++		buf[1] < 1 ||
++		(ULONG)(buf[1] + 2) > buf_len) {
+ 		hex_dump_with_cat_and_lvl("oci_ie fail, peer oci ie", buf,
+ 			buf_len, DBG_CAT_SEC, CATSEC_OCV, DBG_LVL_ERROR);
+ 		return FALSE;
+diff --git a/mt_wifi/common/security/cmm_tkip.c b/mt_wifi/common/security/cmm_tkip.c
+--- a/mt_wifi/common/security/cmm_tkip.c
++++ b/mt_wifi/common/security/cmm_tkip.c
+@@ -251,7 +251,14 @@ VOID	RTMPTkipAppendByte(
+ 	IN	PTKIP_KEY_INFO	pTkip,
+ 	IN	UCHAR			uChar)
+ {
+-	/* Process the word if it is full. */
++	/* Append byte first and flush once the 4-byte word is full so every 5th byte is preserved. */
++	if (pTkip->nBytesInM >= 4) {
++		pTkip->M = 0;
++		pTkip->nBytesInM = 0;
++	}
++	pTkip->M |= (uChar << (8 * pTkip->nBytesInM));
++	pTkip->nBytesInM++;
++
+ 	if (pTkip->nBytesInM >= 4) {
+ 		pTkip->L ^= pTkip->M;
+ 		pTkip->R ^= ROL32(pTkip->L, 17);
+@@ -265,10 +272,6 @@ VOID	RTMPTkipAppendByte(
+ 		/* Clear the buffer */
+ 		pTkip->M = 0;
+ 		pTkip->nBytesInM = 0;
+-	} else {
+-		/* Append the byte to our word-sized buffer */
+-		pTkip->M |= (uChar << (8 * pTkip->nBytesInM));
+-		pTkip->nBytesInM++;
+ 	}
+ }
+ 
+diff --git a/mt_wifi/common/security/cmm_wep.c b/mt_wifi/common/security/cmm_wep.c
+--- a/mt_wifi/common/security/cmm_wep.c
++++ b/mt_wifi/common/security/cmm_wep.c
+@@ -156,7 +156,10 @@ VOID	RTMPInitWepEngine(
+ 	PUCHAR	seed = NULL;
+ 	UINT8	seed_len;
+ 
+-	os_alloc_mem(NULL, (UCHAR **)&seed, sizeof(UCHAR)*16);
++	if (KeyLen > LEN_WEP128)
++		return;
++	/* 3-byte IV + up to 16-byte WEP key = 19 bytes; allocate 32 bytes. */
++	os_alloc_mem(NULL, (UCHAR **)&seed, sizeof(UCHAR) * 32);
+ 
+ 	if (seed == NULL) {
+ 		MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_WEP, DBG_LVL_ERROR,
+@@ -165,7 +168,7 @@ VOID	RTMPInitWepEngine(
+ 	}
+ 
+ 	/* WEP seed construction */
+-	NdisZeroMemory(seed, 16);
++	NdisZeroMemory(seed, 32);
+ 	NdisMoveMemory(seed, pIv, 3);
+ 	NdisMoveMemory(&seed[3], pKey, KeyLen);
+ 	seed_len = 3 + KeyLen;
+@@ -312,15 +315,13 @@ BOOLEAN RTMPSoftDecryptWEP(
+ 					  pKey->Key,
+ 					  pKey->KeyLen,
+ 					  ARC4_CTX);
+-	/* Skip the WEP IV header (4-bytes) */
+-	ciphertext_ptr = pData + LEN_WEP_IV_HDR;
+-	ciphertext_len = *DataByteCnt - LEN_WEP_IV_HDR;
+-
+-	/*skip payload length is zero*/
+-	if ((*DataByteCnt) <= LEN_WEP_IV_HDR) {
++	/* Require both 4-byte IV header and 4-byte ICV before subtraction. */
++	if ((*DataByteCnt) < (LEN_WEP_IV_HDR + LEN_ICV)) {
+ 		os_free_mem(ARC4_CTX);
+ 		return FALSE;
+ 	}
++	ciphertext_ptr = pData + LEN_WEP_IV_HDR;
++	ciphertext_len = *DataByteCnt - LEN_WEP_IV_HDR;
+ 
+ 	/* Decrypt the WEP MPDU. It shall include plaintext and ICV.
+ 	   The result output would overwrite the original WEP IV header position */
+diff --git a/mt_wifi/common/security/cmm_wpa.c b/mt_wifi/common/security/cmm_wpa.c
+--- a/mt_wifi/common/security/cmm_wpa.c
++++ b/mt_wifi/common/security/cmm_wpa.c
+@@ -26,6 +26,7 @@
+ 	Paul Lin	03-11-28		Modify for supplicant
+ */
+ #include "rt_config.h"
++#include "sta_lifetime.h"
+ 
+ static inline UCHAR *eapol_key_mic_data(PEAPOL_PACKET pkt)
+ {
+@@ -1274,35 +1275,7 @@ VOID	GenRandom(
+ 	IN	UCHAR			*macAddr,
+ 	OUT	UCHAR			*random)
+ {
+-	INT		i, curr;
+-	UCHAR	local[80], KeyCounter[32];
+-	UCHAR	result[80];
+-	ULONG	CurrentTime;
+-	UCHAR	prefix[] = {'I', 'n', 'i', 't', ' ', 'C', 'o', 'u', 'n', 't', 'e', 'r'};
+-	/* Zero the related information*/
+-	NdisZeroMemory(result, 80);
+-	NdisZeroMemory(local, 80);
+-	NdisZeroMemory(KeyCounter, 32);
+-
+-	for	(i = 0;	i <	32;	i++) {
+-		/* copy the local MAC address*/
+-		COPY_MAC_ADDR(local, macAddr);
+-		curr =	MAC_ADDR_LEN;
+-		/* concatenate the current time*/
+-		NdisGetSystemUpTime(&CurrentTime);
+-		NdisMoveMemory(&local[curr],  &CurrentTime,	sizeof(CurrentTime));
+-		curr +=	sizeof(CurrentTime);
+-		/* concatenate the last result*/
+-		NdisMoveMemory(&local[curr],  result, 32);
+-		curr +=	32;
+-		/* concatenate a variable */
+-		NdisMoveMemory(&local[curr],  &i,  2);
+-		curr +=	2;
+-		/* calculate the result*/
+-		PRF(KeyCounter, 32, prefix, 12, local, curr, result, 32);
+-	}
+-
+-	NdisMoveMemory(random, result,	32);
++	get_random_bytes(random, LEN_KEY_DESC_NONCE);
+ }
+ 
+ 
+@@ -1402,6 +1375,7 @@ VOID MlmeDeAuthAction(
+ #ifdef CONFIG_STA_SUPPORT
+ 		PSTA_ADMIN_CONFIG pStaCfg = GetStaCfgByWdev(pAd, pEntry->wdev);
+ #endif
++		STA_WPA_TRACE(pAd, pEntry, ST_DEAUTH, Reason, &pEntry->SecConfig.Handshake);
+ 		/* Send out a Deauthentication request frame*/
+ 		NStatus = MlmeAllocateMemory(pAd, &pOutBuffer);
+ 
+@@ -1659,8 +1633,8 @@ INT SetWPAPSKKey(
+ 
+ 	if ((keyStringLen < 8) || (keyStringLen > 64)) {
+ 		MTWF_DBG(pAd, DBG_CAT_SEC, CATSEC_WPA, DBG_LVL_ERROR,
+-			"WPAPSK Key length(%d) error, required 8 ~ 64 characters!(keyStr=%s)\n",
+-			keyStringLen, keyString);
++			"WPAPSK Key length(%d) error, required 8 ~ 64 characters\n",
++			keyStringLen);
+ 		return FALSE;
+ 	}
+ 
+@@ -2375,6 +2349,7 @@ BOOLEAN WPACheckGroupCipher(
+ {
+ 	CHAR *pCipher = NULL;
+ 
++	CLEAR_GROUP_CIPHER(pSecConfigEntry);
+ 	if (eid_ptr->Len >= 6) {
+ 		/* WPA and WPA2 format not the same in RSN_IE */
+ 		if (eid_ptr->Eid == IE_WPA) {
+@@ -2453,6 +2428,9 @@ BOOLEAN WPACheckUcast(
+ 	/* Store unicast cipher count */
+ 	NdisMoveMemory(&Count, pStaTmp, sizeof(USHORT));
+ 	Count = cpu2le16(Count);
++	CLEAR_PAIRWISE_CIPHER(pSecConfigEntry);
++	if (Count != 1)
++		return FALSE;
+ 	/* pointer to unicast cipher */
+ 	pStaTmp += sizeof(USHORT);
+ 
+@@ -2476,7 +2454,6 @@ BOOLEAN WPACheckUcast(
+ 		}
+ 
+ 		pStaTmp += 4;
+-		Count--;
+ 	}
+ 
+ 	pSecConfigSelf = &wdev->SecConfig;
+@@ -2532,6 +2509,13 @@ BOOLEAN WPACheckAKM(
+ 	/* Store AKM count */
+ 	NdisMoveMemory(&Count, pStaTmp, sizeof(USHORT));
+ 	Count = cpu2le16(Count);
++	CLEAR_SEC_AKM(pSecConfigEntry->AKMMap);
++	pSecConfigEntry->key_deri_alg = SEC_KEY_DERI_SHA1;
++#ifdef CONFIG_HOTSPOT_R3
++	pSecConfigEntry->bIsWPA2EntOSEN = FALSE;
++#endif
++	if (Count != 1)
++		return FALSE;
+ 	/*pointer to AKM cipher */
+ 	pStaTmp += sizeof(USHORT);
+ 
+@@ -2554,10 +2538,10 @@ BOOLEAN WPACheckAKM(
+ #ifdef DOT11R_FT_SUPPORT
+ 			else if (NdisEqualMemory(pStaTmp, &OUI_WPA2_AKM_FT_8021X, 4)) {
+ 				SET_AKM_FT_WPA2(pSecConfigEntry->AKMMap);
+-				SET_AKM_WPA2(pSecConfigEntry->AKMMap);
++				pSecConfigEntry->key_deri_alg = SEC_KEY_DERI_SHA256;
+ 			} else if (NdisEqualMemory(pStaTmp, &OUI_WPA2_AKM_FT_PSK, 4)) {
+ 				SET_AKM_FT_WPA2PSK(pSecConfigEntry->AKMMap);
+-				SET_AKM_WPA2PSK(pSecConfigEntry->AKMMap);
++				pSecConfigEntry->key_deri_alg = SEC_KEY_DERI_SHA256;
+ 			}
+ 
+ #endif /* DOT11R_FT_SUPPORT */
+@@ -3148,7 +3132,6 @@ VOID WpaDerivePTK_KDF_256_w_pmk_len(
+ 		NdisMoveMemory(&concatenation[CurrPos], SNonce, 32);
+ 
+ 	CurrPos += 32;
+-	hex_dump("[PMF]PMK", PMK, LEN_PMK);
+ 	hex_dump("[PMF]concatenation=", concatenation, 76);
+ 	/* Calculate a key material through FT-KDF */
+ 
+@@ -3250,7 +3233,6 @@ VOID WpaDerivePTK_KDF_384(
+ 		NdisMoveMemory(&concatenation[CurrPos], SNonce, 32);
+ 
+ 	CurrPos += 32;
+-	hex_dump("[PMF]PMK", PMK, LEN_PMK_SHA384);
+ 	hex_dump("[PMF]concatenation=", concatenation, 76);
+ 	/* Calculate a key material through FT-KDF */
+ 	KDF_384(PMK, LEN_PMK_SHA384, Prefix, 22, concatenation, 76, output, len);
+@@ -3341,8 +3323,16 @@ VOID WPACalculateMIC(
+ 	UCHAR	mic[LEN_KEY_DESC_MIC_MAX];
+ 	UCHAR	digest[80] = {0};
+ 	UINT8 mic_len = LEN_KEY_DESC_MIC;
++	UINT16 body_total = CONV_ARRARY_TO_UINT16(pMsg->Body_Len) + 4;
++
++	if (body_total > TX_EAPOL_BUFFER) {
++		MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_WPA, DBG_LVL_ERROR,
++			"!!!CalculateMIC: frame too large (%u)\n", body_total);
++		return;
++	}
++
+ 	/* allocate memory for MIC calculation*/
+-	os_alloc_mem(NULL, (PUCHAR *)&OutBuffer, 512);
++	os_alloc_mem(NULL, (PUCHAR *)&OutBuffer, TX_EAPOL_BUFFER);
+ 
+ 	if (OutBuffer == NULL) {
+ 		MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_WPA, DBG_LVL_ERROR,
+@@ -3352,7 +3342,7 @@ VOID WPACalculateMIC(
+ 
+ 	/* make a frame for calculating MIC.*/
+ 	MakeOutgoingFrame(OutBuffer, &FrameLen,
+-					  CONV_ARRARY_TO_UINT16(pMsg->Body_Len) + 4, pMsg,
++					  body_total, pMsg,
+ 					  END_OF_ARGS);
+ 	NdisZeroMemory(mic, sizeof(mic));
+ 
+@@ -3391,7 +3381,7 @@ VOID WPACalculateMIC(
+ 	}
+ 
+ 	/* store the calculated MIC*/
+-	NdisMoveMemory(pMsg->KeyDesc.KeyMicAndData, mic, mic_len);
++	NdisMoveMemory(eapol_key_mic_data(pMsg), mic, mic_len);
+ 	os_free_mem(OutBuffer);
+ }
+ #endif /* RT_CFG80211_SUPPORT */
+@@ -3498,6 +3488,7 @@ const UCHAR wfa_oui[3] = {0x50, 0x6F, 0x9A};
+ #ifndef RT_CFG80211_SUPPORT
+ static void build_transition_disable_kde(
+ 	IN struct _SECURITY_CONFIG *pSecGroup,
++	IN struct _SECURITY_CONFIG *pSecPairwise,
+ 	OUT UCHAR *buf,
+ 	OUT ULONG * frame_len)
+ {
+@@ -3507,8 +3498,11 @@ static void build_transition_disable_kde(
+ 	UCHAR force_mode = FALSE;
+ 	UCHAR val = 0;
+ 
+-	/* auto mode */
+-	if (IS_AKM_WPA3PSK(pSecGroup->AKMMap)) {
++	/* Auto mode: only assert WPA3-PSK transition disable on pure WPA3 BSSes. */
++	if (IS_AKM_WPA3PSK(pSecGroup->AKMMap) &&
++	    !IS_AKM_WPA2PSK(pSecGroup->AKMMap) &&
++	    !IS_AKM_WPA1PSK(pSecGroup->AKMMap) &&
++	    pSecPairwise && IS_AKM_WPA3PSK(pSecPairwise->AKMMap)) {
+ 		bitmap.wpa3_psk = 1;
+ 		insert_kde = TRUE;
+ 	}
+@@ -3747,6 +3741,11 @@ static void build_eapol_key_data_element(
+ 	if (is_ie_presnet & RSNE_PRESNET) {
+ 		UCHAR *RSNIE = NULL;
+ 		UCHAR RSNIE_LEN = 0;
++		UCHAR rsnie_buf[MAX_LEN_OF_RSNIE];
++		struct _SECURITY_CONFIG *rsn_cfg = sec_group;
++#ifdef DOT11R_FT_SUPPORT
++		struct _SECURITY_CONFIG *ft_sec_cfg = NULL;
++#endif /* DOT11R_FT_SUPPORT */
+ 		CHAR rsne_idx = 0;
+ 		SEC_RSNIE_TYPE RSNType = SEC_RSNIE_WPA1_IE;
+ 
+@@ -3754,7 +3753,12 @@ static void build_eapol_key_data_element(
+ 		if (IS_FT_RSN_STA(pEntry)) {
+ 			/* YF_FT */
+ 			pEntry->FT_Status = TX_EAPOL_3;
+-			WPAMakeRSNIE(pEntry->wdev->wdev_type, sec_group, pEntry);
++			os_alloc_mem(NULL, (UCHAR **)&ft_sec_cfg, sizeof(*ft_sec_cfg));
++			if (ft_sec_cfg) {
++				NdisCopyMemory(ft_sec_cfg, sec_group, sizeof(*ft_sec_cfg));
++				WPAMakeRSNIE(pEntry->wdev->wdev_type, ft_sec_cfg, pEntry);
++				rsn_cfg = ft_sec_cfg;
++			}
+ 		}
+ #endif /* DOT11R_FT_SUPPORT */
+ 
+@@ -3762,12 +3766,17 @@ static void build_eapol_key_data_element(
+ 			RSNType = SEC_RSNIE_WPA2_IE;
+ 
+ 		for (rsne_idx = 0; rsne_idx < SEC_RSNIE_NUM; rsne_idx++) {
+-			if (sec_group->RSNE_Type[rsne_idx] == RSNType) {
+-				RSNIE = &sec_group->RSNE_Content[rsne_idx][0];
+-				RSNIE_LEN = sec_group->RSNE_Len[rsne_idx];
++			if (rsn_cfg->RSNE_Type[rsne_idx] == RSNType) {
++				RSNIE_LEN = min_t(UCHAR, rsn_cfg->RSNE_Len[rsne_idx], MAX_LEN_OF_RSNIE);
++				NdisMoveMemory(rsnie_buf, &rsn_cfg->RSNE_Content[rsne_idx][0], RSNIE_LEN);
++				RSNIE = rsnie_buf;
+ 				break;
+ 			}
+ 		}
++#ifdef DOT11R_FT_SUPPORT
++		if (ft_sec_cfg)
++			os_free_mem(ft_sec_cfg);
++#endif /* DOT11R_FT_SUPPORT */
+ 
+ 
+ 		WPAInsertRSNIE(&buf[*offset],
+@@ -3899,7 +3908,7 @@ static void build_eapol_key_data_element(
+ #ifdef DOT11W_PMF_SUPPORT
+ 		if (pEntry->SecConfig.PmfCfg.UsePMFConnect == TRUE) {
+ 			build_mlo_kde(KDE_MLO_IGTK, pEntry, is_all_link, &buf[*offset], offset);
+-			MTWF_DBG(pEntry->pAd, DBG_CAT_SEC, CATSEC_MLO, DBG_LVL_WARN,
++			MTWF_DBG(pEntry->pAd, DBG_CAT_SEC, CATSEC_MLO, DBG_LVL_INFO,
+ 				"Insert KDE_MLO_IGTK\n");
+ 		}
+ #endif
+@@ -3945,7 +3954,7 @@ static void build_eapol_key_data_element(
+ 		}
+ 	}
+ 	if (is_ie_presnet & TTI_PRESNET)
+-		build_transition_disable_kde(sec_group, &buf[*offset], offset);
++		build_transition_disable_kde(sec_group, sec_pairwise, &buf[*offset], offset);
+ }
+ 
+ VOID WPAConstructEapolKeyData(
+@@ -3967,8 +3976,8 @@ VOID WPAConstructEapolKeyData(
+ 	if (IS_AKM_WPA1(pSecPairwise->AKMMap) || IS_AKM_WPA1PSK(pSecPairwise->AKMMap))
+ 		bWPA2 = FALSE;
+ 
+-	/* allocate memory pool*/
+-	os_alloc_mem(NULL, (PUCHAR *)&mpool, 1500);
++	/* allocate memory pool (eGTK 1024B + Key_Data 1024B) */
++	os_alloc_mem(NULL, (PUCHAR *)&mpool, 2080);
+ 
+ 	if (mpool == NULL)
+ 		return;
+@@ -3981,19 +3990,23 @@ VOID WPAConstructEapolKeyData(
+ 		mic_len = 0;
+ #endif /* OCE_FILS_SUPPORT */
+ 
+-	key_data_len_ptr = pMsg->KeyDesc.KeyMicAndData + mic_len;
++	key_data_len_ptr = eapol_key_mic_data(pMsg) + mic_len;
+ 	key_data_ptr = key_data_len_ptr + 2;
+ 
+-	/* eGTK Len = 512 */
+ 	eGTK = (UCHAR *) ROUND_UP(mpool, 4);
+-	/* Key_Data Len = 512 */
+-	Key_Data = (UCHAR *) ROUND_UP(eGTK + 512, 4);
+-	NdisZeroMemory(Key_Data, 512);
++	Key_Data = (UCHAR *) ROUND_UP(eGTK + 1024, 4);
++	NdisZeroMemory(Key_Data, 1024);
+ 	SET_UINT16_TO_ARRARY(key_data_len_ptr, 0);
+ 	data_offset = 0;
+ 
+ 	build_eapol_key_data_element(pEntry, MsgType,
+ 		pSecPairwise, pSecGroup, &Key_Data[data_offset], &data_offset);
++	if (data_offset > (1024 - 16)) {
++		MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_KEY, DBG_LVL_ERROR,
++			"KeyData length (%lu) exceeds buffer capacity\n", data_offset);
++		os_free_mem(mpool);
++		return;
++	}
+ 
+ 	/* If the Encrypted Key Data subfield (of the Key Information field)
+ 	   is set, the entire Key Data field shall be encrypted. */
+@@ -4280,6 +4293,8 @@ static VOID parse_generic_sec(
+ 	PEID_STRUCT         pEid;
+ 	while (ie_len > sizeof(RSNIE3)) {
+ 		pEid = (PEID_STRUCT) ie;
++		if ((UINT)pEid->Len + 2 > ie_len)
++			break;
+ 		/* Check for RSN IE presence */
+ 		if (pEid->Eid == IE_RSN) {
+ 			*rsn_ie = ie;
+@@ -4302,7 +4317,7 @@ static VOID parse_generic_sec(
+ 
+ static void get_ie_ptr_from_key_data(
+ 	IN  PUCHAR          data,
+-	IN  UCHAR           data_len,
++	IN  UINT16          data_len,
+ 	OUT struct key_data_element_ptr *ele_ptr)
+ {
+ 	PUCHAR vie_ptr;
+@@ -4314,8 +4329,13 @@ static void get_ie_ptr_from_key_data(
+ 	vie_ptr = data;
+ 	len	 = (int)data_len;
+ 
+-	while (len > 0) {
++	while (len >= 2) {
+ 		eid_ptr = (PEID_STRUCT) vie_ptr;
++		if ((int)eid_ptr->Len + 2 > len) {
++			MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_KEY, DBG_LVL_DEBUG,
++				"IE len is larger than remaining key data len\n");
++			break;
++		}
+ 
+ 		/* WPA2 RSN IE */
+ 		if (eid_ptr->Eid == IE_RSN)
+@@ -4339,11 +4359,11 @@ static void get_ie_ptr_from_key_data(
+ 		else if (eid_ptr->Eid == IE_FT_FTIE)
+ 			ele_ptr->ftie_ptr = (UCHAR *)eid_ptr;
+ #endif
+-		else if (eid_ptr->Eid == WPA_KDE_TYPE) {
++		else if (eid_ptr->Eid == WPA_KDE_TYPE && eid_ptr->Len >= 4) {
+ 			KDE_HDR *kde = (KDE_HDR *)eid_ptr;
+ 
+ 			if (NdisEqualMemory(kde->OUI, OUI_WPA2_CIPHER, 3)) {
+-				if (kde->DataType == KDE_GTK)
++				if (kde->DataType == KDE_GTK && kde->Len >= 6)
+ 					ele_ptr->gtk_kde_ptr = (UCHAR *)eid_ptr;
+ 				else if (kde->DataType == KDE_IGTK)
+ 					ele_ptr->igtk_kde_ptr = (UCHAR *)eid_ptr;
+@@ -4354,16 +4374,19 @@ static void get_ie_ptr_from_key_data(
+ #ifdef DOT11_EHT_BE
+ 				else if (kde->DataType == KDE_MAC_ADDR) {
+ 					ele_ptr->mac_addr_kde_ptr = (UCHAR *)eid_ptr;
+-				} else if (kde->DataType == KDE_MLO_LINK) {
++				} else if (kde->DataType == KDE_MLO_LINK &&
++					   ele_ptr->mlo_link_num < MLD_LINK_MAX) {
+ 					ele_ptr->mlo_link_kde_ptr[ele_ptr->mlo_link_num++] = (UCHAR *)eid_ptr;
+-				} else if (kde->DataType == KDE_MLO_GTK) {
++				} else if (kde->DataType == KDE_MLO_GTK &&
++					   ele_ptr->mlo_gtk_num < MLD_LINK_MAX) {
+ 					ele_ptr->mlo_gtk_kde_ptr[ele_ptr->mlo_gtk_num++] = (UCHAR *)eid_ptr;
+-					hex_dump("KDE_MLO_GTK", (UCHAR *)kde, (kde->Len)+2);
+-				}
+-				else if (kde->DataType == KDE_MLO_IGTK)
++				} else if (kde->DataType == KDE_MLO_IGTK &&
++					   ele_ptr->mlo_igtk_num < MLD_LINK_MAX) {
+ 					ele_ptr->mlo_igtk_kde_ptr[ele_ptr->mlo_igtk_num++] = (UCHAR *)eid_ptr;
+-				else if (kde->DataType == KDE_MLO_BIGTK)
++				} else if (kde->DataType == KDE_MLO_BIGTK &&
++					   ele_ptr->mlo_bigtk_num < MLD_LINK_MAX) {
+ 					ele_ptr->mlo_bigtk_kde_ptr[ele_ptr->mlo_bigtk_num++] = (UCHAR *)eid_ptr;
++				}
+ #endif
+ 				else
+ 					MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_KEY, DBG_LVL_WARN,
+@@ -4382,7 +4405,6 @@ static void get_ie_ptr_from_key_data(
+ 		if (eid_ptr->Len + 2 > len) { /* it would be a normal behavior if need to padding */
+ 			MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_KEY, DBG_LVL_DEBUG,
+ 				"IE len is larger than total len\n");
+-			hex_dump_with_cat_and_lvl("key data", data, data_len, DBG_CAT_SEC, CATSEC_KEY, DBG_LVL_DEBUG);
+ 			break;
+ 		}
+ 		vie_ptr += (eid_ptr->Len + 2);
+@@ -4429,6 +4451,7 @@ static BOOLEAN RTMPCheckRSNIE(
+ 				if (IS_AKM_FT_WPA2PSK(pSecConfig->AKMMap) ||
+ 				    IS_AKM_FT_WPA2(pSecConfig->AKMMap) ||
+ 				    IS_AKM_FT_SAE_SHA256(pSecConfig->AKMMap) ||
++				    IS_AKM_FT_SAE_EXT(pSecConfig->AKMMap) ||
+ 					IS_AKM_FT_WPA2_SHA384(pSecConfig->AKMMap)) {
+ 					PUINT8 pRecSuite = NULL, pConSuite = NULL;
+ 					UINT8 RecCount = 0, ConCount = 0;
+@@ -4605,12 +4628,12 @@ BOOLEAN WPAParseEapolKeyData(
+ 	is_ie_presnet = is_eapol_key_data_element_present(MsgType, bWPA2, is_mlo_en, is_single_link);
+ 
+ 	NdisZeroMemory(GTK, MAX_LEN_GTK);
+-	if (KeyDataLen >= 255) { /* Check boundary before assign u16 to u8 */
++	if (KeyDataLen > MAX_LEN_OF_EAPOL_KEYDATA) {
+ 		MTWF_DBG(pAd, DBG_CAT_SEC, CATSEC_KEY, DBG_LVL_ERROR,
+ 					"(line%d)invalid key len(=%d)\n", __LINE__, KeyDataLen);
+ 		return FALSE;
+ 	}
+-	get_ie_ptr_from_key_data(pKeyData, (UCHAR)KeyDataLen, &ele_ptr);
++	get_ie_ptr_from_key_data(pKeyData, KeyDataLen, &ele_ptr);
+ 
+ 	/* Verify The RSN IE contained in pairewise_msg_2 && pairewise_msg_3 and skip it*/
+ 	if (is_ie_presnet & RSNE_PRESNET) {
+@@ -4815,12 +4838,18 @@ BOOLEAN WPAParseEapolKeyData(
+ 		/* set key material, TxMic and RxMic		*/
+ 		NdisMoveMemory(pEntry->SecConfig.GTK, GTK, GTKLEN);
+ 		pEntry->SecConfig.GroupKeyId = DefaultIdx;
++		/* Require non-empty GTK on non-MLO Supplicant M3/G1. */
++		if (GTKLEN == 0 && !(is_ie_presnet & MLO_GTK_PRESNET)) {
++			MTWF_DBG(pAd, DBG_CAT_SEC, CATSEC_KEY, DBG_LVL_ERROR,
++				 "Missing GTK KDE in Supplicant EAPOL-Key\n");
++			return FALSE;
++		}
+ 		/* Set key material to Asic */
+ 		os_zero_mem(&Info, sizeof(ASIC_SEC_INFO));
+ 		Info.Operation = SEC_ASIC_ADD_GROUP_KEY;
+ 		Info.Direction = SEC_ASIC_KEY_RX;
+ 		Info.Wcid = pEntry->wdev->bss_info_argument.bmc_wlan_idx;
+-		Info.BssIndex = BSS0;
++		Info.BssIndex = pEntry->wdev->bss_info_argument.ucBssIndex;
+ 		Info.Cipher = pEntry->SecConfig.GroupCipher;
+ 		Info.KeyIdx = pEntry->SecConfig.GroupKeyId;
+ 		os_move_mem(&Info.PeerAddr[0], pEntry->Addr, MAC_ADDR_LEN);
+@@ -4828,9 +4857,9 @@ BOOLEAN WPAParseEapolKeyData(
+ #ifdef DOT11W_PMF_SUPPORT
+ 
+ 		if (IGTKLEN != 0) {
+-#ifdef SOFT_ENCRYPT
++#if defined(SOFT_ENCRYPT) || defined(SOFT_BIP_GMAC)
+ 			UINT8 idx = 0;
+-			PPMF_CFG pPmfCfg = &pAd->StaCfg[pEntry->func_tb_idx].wdev.SecConfig.PmfCfg;
++			PPMF_CFG pPmfCfg = &pEntry->wdev->SecConfig.PmfCfg;
+ 
+ 			pPmfCfg->IGTK_KeyIdx = IGTK_KeyIdx;
+ 
+@@ -4839,11 +4868,11 @@ BOOLEAN WPAParseEapolKeyData(
+ 
+ 			NdisMoveMemory(&pPmfCfg->IPN[idx][0], IPN, LEN_WPA_TSC);
+ 			NdisMoveMemory(&pPmfCfg->IGTK[idx][0], IGTK, IGTKLEN);
+-			/* hex_dump("IGTK===>",IGTK,IGTKLEN); */
+-#endif /* SOFT_ENCRYPT */
++#endif /* SOFT_ENCRYPT || SOFT_BIP_GMAC */
+ 			Info.Cipher |= pEntry->SecConfig.PmfCfg.igtk_cipher;
+ 			os_move_mem(Info.IGTK, IGTK, IGTKLEN);
+ 			Info.IGTKKeyLen = IGTKLEN;
++			Info.igtk_key_idx = IGTK_KeyIdx;
+ 		}
+ 
+ #endif /* DOT11W_PMF_SUPPORT */
+@@ -4872,6 +4901,96 @@ BOOLEAN WPAParseEapolKeyData(
+ }
+ 
+ 
++static BOOLEAN wpa_key_desc_ver_valid(
++	IN const struct _SECURITY_CONFIG *pSecConfig,
++	IN const MAC_TABLE_ENTRY *pEntry,
++	IN UCHAR key_desc_ver)
++{
++	if (!pSecConfig)
++		return FALSE;
++
++	if (IS_AKM_SHA384(pSecConfig->AKMMap) ||
++	    (pSecConfig->key_deri_alg == SEC_KEY_DERI_SHA384))
++		return (key_desc_ver == KEY_DESC_NOT_DEFINED);
++
++	if (IS_AKM_OWE(pSecConfig->AKMMap) ||
++#ifdef DPP_SUPPORT
++	    IS_AKM_DPP(pSecConfig->AKMMap) ||
++#endif /* DPP_SUPPORT */
++#ifdef OCE_FILS_SUPPORT
++	    (pEntry && IS_AKM_FILS_Entry(pEntry)) ||
++#endif /* OCE_FILS_SUPPORT */
++#ifdef CONFIG_HOTSPOT_R2
++	    (pEntry && CLIENT_STATUS_TEST_FLAG(pEntry, fCLIENT_STATUS_OSEN_CAPABLE)) ||
++#endif /* CONFIG_HOTSPOT_R2 */
++#ifdef CONFIG_HOTSPOT_R3
++	    (pSecConfig->bIsWPA2EntOSEN == TRUE) ||
++	    IS_AKM_OSEN(pSecConfig->AKMMap) ||
++#endif /* CONFIG_HOTSPOT_R3 */
++	    FALSE)
++		return (key_desc_ver == KEY_DESC_NOT_DEFINED);
++
++	if (IS_AKM_WPA3PSK(pSecConfig->AKMMap) ||
++	    IS_AKM_SHA256(pSecConfig->AKMMap) ||
++	    (pSecConfig->key_deri_alg == SEC_KEY_DERI_SHA256))
++		return (key_desc_ver == KEY_DESC_NOT_DEFINED ||
++			key_desc_ver == KEY_DESC_EXT);
++
++	if (IS_CIPHER_TKIP(pSecConfig->PairwiseCipher))
++		return (key_desc_ver == KEY_DESC_TKIP);
++
++	if (IS_CIPHER_CCMP128(pSecConfig->PairwiseCipher) ||
++	    IS_CIPHER_CCMP256(pSecConfig->PairwiseCipher) ||
++	    IS_CIPHER_GCMP128(pSecConfig->PairwiseCipher) ||
++	    IS_CIPHER_GCMP256(pSecConfig->PairwiseCipher))
++		return (key_desc_ver == KEY_DESC_AES);
++
++	return FALSE;
++}
++
++#ifdef CONFIG_AP_SUPPORT
++static BOOLEAN ap_wpa_handshake_identity_valid(
++	IN PRTMP_ADAPTER pAd,
++	IN const struct _SECURITY_CONFIG *pSecConfig,
++	IN const MAC_TABLE_ENTRY *pEntry)
++{
++	BSS_STRUCT *pMbss;
++	BOOLEAN bIdentityValid = FALSE;
++
++	if (!pAd || !pEntry || IS_ENTRY_NONE(pEntry))
++		return FALSE;
++
++	if (!pSecConfig || pSecConfig != &pEntry->SecConfig)
++		return FALSE;
++
++	if (!pEntry->wdev || pEntry->wdev->wdev_type != WDEV_TYPE_AP ||
++	    !pEntry->wdev->func_dev)
++		return FALSE;
++
++	pMbss = (BSS_STRUCT *)pEntry->wdev->func_dev;
++	if (pEntry->wdev != &pMbss->wdev)
++		return FALSE;
++
++	if (!IS_ENTRY_CLIENT(pEntry) || pEntry->Sst != SST_ASSOC)
++		return FALSE;
++
++	if (MAC_ADDR_EQUAL(pSecConfig->Handshake.AAddr, pMbss->wdev.bssid) &&
++	    MAC_ADDR_EQUAL(pSecConfig->Handshake.SAddr, pEntry->Addr))
++		bIdentityValid = TRUE;
++#ifdef DOT11_EHT_BE
++	if (!bIdentityValid && pEntry->mlo.mlo_en &&
++	    !MAC_ADDR_EQUAL(pMbss->wdev.bss_info_argument.mld_info.mld_addr,
++			    ZERO_MAC_ADDR) &&
++	    !MAC_ADDR_EQUAL(pEntry->mlo.mld_addr, ZERO_MAC_ADDR) &&
++	    MAC_ADDR_EQUAL(pSecConfig->Handshake.AAddr,
++			   pMbss->wdev.bss_info_argument.mld_info.mld_addr) &&
++	    MAC_ADDR_EQUAL(pSecConfig->Handshake.SAddr, pEntry->mlo.mld_addr))
++		bIdentityValid = TRUE;
++#endif /* DOT11_EHT_BE */
++	return bIdentityValid;
++}
++#endif /* CONFIG_AP_SUPPORT */
++
+ BOOLEAN WpaMessageSanity(
+ 	IN PRTMP_ADAPTER pAd,
+ 	IN PEAPOL_PACKET pMsg,
+@@ -4899,7 +5018,7 @@ BOOLEAN WpaMessageSanity(
+ 	}
+ 
+ 	/* allocate memory */
+-	os_alloc_mem(NULL, (UCHAR **)&KEYDATA, MAX_LEN_OF_RSNIE);
++	os_alloc_mem(NULL, (UCHAR **)&KEYDATA, MAX_LEN_OF_EAPOL_KEYDATA);
+ 
+ 	if (KEYDATA == NULL) {
+ 		MTWF_DBG(pAd, DBG_CAT_SEC, CATSEC_WPA, DBG_LVL_ERROR, "Allocate memory fail!!!\n");
+@@ -4908,11 +5027,18 @@ BOOLEAN WpaMessageSanity(
+ 
+ 	NdisZeroMemory(mic, sizeof(mic));
+ 	NdisZeroMemory(digest, sizeof(digest));
+-	NdisZeroMemory(KEYDATA, MAX_LEN_OF_RSNIE);
++	NdisZeroMemory(KEYDATA, MAX_LEN_OF_EAPOL_KEYDATA);
+ 	NdisZeroMemory((PUCHAR)&EapolKeyInfo, sizeof(EapolKeyInfo));
+ 	NdisMoveMemory((PUCHAR)&EapolKeyInfo, (PUCHAR)&pMsg->KeyDesc.KeyInfo, sizeof(KEY_INFO));
+ 	*((USHORT *)&EapolKeyInfo) = cpu2le16(*((USHORT *)&EapolKeyInfo));
+ 
++	if (!wpa_key_desc_ver_valid(pSecConfig, pEntry, EapolKeyInfo.KeyDescVer)) {
++		MTWF_DBG(pAd, DBG_CAT_SEC, CATSEC_WPA, DBG_LVL_ERROR,
++			"Invalid KeyDescVer=%d for AKM=0x%x PairwiseCipher=0x%x\n",
++			EapolKeyInfo.KeyDescVer, pSecConfig->AKMMap, pSecConfig->PairwiseCipher);
++		goto LabelErr;
++	}
++
+ 	/* Choose WPA2 or not*/
+ 	if (IS_AKM_WPA1(pSecConfig->AKMMap) || IS_AKM_WPA1PSK(pSecConfig->AKMMap))
+ 		bWPA2 = FALSE;
+@@ -4958,7 +5084,7 @@ BOOLEAN WpaMessageSanity(
+ 		mic_len = 0;
+ #endif /* OCE_FILS_SUPPORT */
+ 
+-	key_data_len_ptr = pMsg->KeyDesc.KeyMicAndData + mic_len;
++	key_data_len_ptr = eapol_key_mic_data(pMsg) + mic_len;
+ 	key_data_ptr = key_data_len_ptr + 2;
+ 
+ 	/* 2. Verify MIC except Pairwise Msg1*/
+@@ -4971,57 +5097,59 @@ BOOLEAN WpaMessageSanity(
+ 		UCHAR rcvd_mic[LEN_KEY_DESC_MIC_MAX];
+ 		UINT eapol_len = CONV_ARRARY_TO_UINT16(pMsg->Body_Len) + 4;
+ 		UINT min_eapol_len = MIN_LEN_OF_EAPOL_KEY_FRAME_EXCEPT_MIC + mic_len;
+-		UINT max_eapol_len = min_eapol_len + MAX_LEN_OF_RSNIE; /* MAX_LEN_OF_RSNIE: len for KEYDATA alloc_mem */
++		UINT max_eapol_len = min_eapol_len + MAX_LEN_OF_EAPOL_KEYDATA;
++
++		if ((MsgLen < min_eapol_len) || (eapol_len < min_eapol_len) ||
++		    (eapol_len > max_eapol_len) || (eapol_len > MsgLen))
++			goto LabelErr;
++
+ 		/* Record the received MIC for check later*/
+-		NdisMoveMemory(rcvd_mic, pMsg->KeyDesc.KeyMicAndData, mic_len);
+-		NdisZeroMemory(pMsg->KeyDesc.KeyMicAndData, mic_len);
++		NdisMoveMemory(rcvd_mic, eapol_key_mic_data(pMsg), mic_len);
++		NdisZeroMemory(eapol_key_mic_data(pMsg), mic_len);
+ 
+ 		MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_WPA, DBG_LVL_INFO,
+ 			"peer KeyDescVer = %d\n", EapolKeyInfo.KeyDescVer);
+ 
+-		if (EapolKeyInfo.KeyDescVer == KEY_DESC_TKIP) { /* TKIP*/
+-			if ((eapol_len < min_eapol_len) || (eapol_len > max_eapol_len))
+-				goto LabelErr;
+-			RT_HMAC_MD5(PTK, LEN_PTK_KCK, (PUCHAR)pMsg, eapol_len, mic, MD5_DIGEST_SIZE);
+-		} else if (EapolKeyInfo.KeyDescVer == KEY_DESC_AES) {	/* AES        */
+-			if ((eapol_len < min_eapol_len) || (eapol_len > max_eapol_len))
+-				goto LabelErr;
+-			RT_HMAC_SHA1(PTK, LEN_PTK_KCK, (PUCHAR)pMsg, eapol_len, digest, SHA1_DIGEST_SIZE);
+-			NdisMoveMemory(mic, digest, LEN_KEY_DESC_MIC);
+-		} else if (EapolKeyInfo.KeyDescVer == KEY_DESC_NOT_DEFINED && IS_AKM_SHA384(pSecConfig->AKMMap)) {
+-			if ((eapol_len < min_eapol_len) || (eapol_len > max_eapol_len))
+-				goto LabelErr;
+-			RT_HMAC_SHA384(PTK, LEN_PTK_KCK_SHA384, (PUCHAR)pMsg, eapol_len, mic, LEN_KEY_DESC_MIC_SHA384);
+-		} else if (IS_AKM_WPA3PSK(pSecConfig->AKMMap)) {
+-			UINT mlen = AES_KEY128_LENGTH;
+-			AES_CMAC((PUCHAR)pMsg, eapol_len, PTK, LEN_PTK_KCK, mic, &mlen);
+-		} else if (IS_AKM_OWE(pSecConfig->AKMMap) && (pSecConfig->key_deri_alg == SEC_KEY_DERI_SHA256)) {
+-			/*FIXME: OWE SHA521 support*/
+-			if ((eapol_len < min_eapol_len) || (eapol_len > max_eapol_len))
+-				goto LabelErr;
+-			RT_HMAC_SHA256(PTK, LEN_PTK_KEK, (PUCHAR)pMsg, eapol_len, mic, LEN_KEY_DESC_MIC);
++		if ((EapolKeyInfo.KeyDescVer == KEY_DESC_NOT_DEFINED) &&
++		    (IS_AKM_SHA384(pSecConfig->AKMMap) ||
++		     (pSecConfig->key_deri_alg == SEC_KEY_DERI_SHA384))) {
++			RT_HMAC_SHA384(PTK, LEN_PTK_KCK_SHA384, (PUCHAR)pMsg,
++				       eapol_len, mic, LEN_KEY_DESC_MIC_SHA384);
++		} else if ((EapolKeyInfo.KeyDescVer == KEY_DESC_NOT_DEFINED) &&
++			   (IS_AKM_OWE(pSecConfig->AKMMap)
+ #ifdef DPP_SUPPORT
+-		} else if (IS_AKM_DPP(pSecConfig->AKMMap) && (pSecConfig->key_deri_alg == SEC_KEY_DERI_SHA256)) {
+-			if ((eapol_len < min_eapol_len) || (eapol_len > max_eapol_len))
+-				goto LabelErr;
+-			RT_HMAC_SHA256(PTK, LEN_PTK_KEK, (PUCHAR)pMsg, eapol_len, mic, LEN_KEY_DESC_MIC);
++			    || IS_AKM_DPP(pSecConfig->AKMMap)
+ #endif /* DPP_SUPPORT */
+-		} else if (IS_AKM_OWE(pSecConfig->AKMMap) && (pSecConfig->key_deri_alg == SEC_KEY_DERI_SHA384)) {
+-			if ((eapol_len < min_eapol_len) || (eapol_len > max_eapol_len))
+-				goto LabelErr;
+-			RT_HMAC_SHA384(PTK,
+-				       LEN_PTK_KCK_SHA384,
+-				       (PUCHAR)pMsg,
+-				       eapol_len,
+-				       mic,
+-				       LEN_KEY_DESC_MIC_SHA384);
+-		} else if ((EapolKeyInfo.KeyDescVer == KEY_DESC_EXT)
+-			|| (EapolKeyInfo.KeyDescVer == KEY_DESC_NOT_DEFINED)) { /* AES-128 */
++			   )) {
++			RT_HMAC_SHA256(PTK, LEN_PTK_KCK, (PUCHAR)pMsg,
++				       eapol_len, mic, LEN_KEY_DESC_MIC);
++		} else if ((EapolKeyInfo.KeyDescVer == KEY_DESC_NOT_DEFINED ||
++			    EapolKeyInfo.KeyDescVer == KEY_DESC_EXT) &&
++			   (IS_AKM_WPA3PSK(pSecConfig->AKMMap) ||
++			    IS_AKM_SHA256(pSecConfig->AKMMap) ||
++#ifdef CONFIG_HOTSPOT_R2
++			    CLIENT_STATUS_TEST_FLAG(pEntry, fCLIENT_STATUS_OSEN_CAPABLE) ||
++#endif /* CONFIG_HOTSPOT_R2 */
++#ifdef CONFIG_HOTSPOT_R3
++			    (pSecConfig->bIsWPA2EntOSEN == TRUE) ||
++			    IS_AKM_OSEN(pSecConfig->AKMMap) ||
++#endif /* CONFIG_HOTSPOT_R3 */
++			    (pSecConfig->key_deri_alg == SEC_KEY_DERI_SHA256))) {
+ 			UINT mlen = AES_KEY128_LENGTH;
++
+ 			AES_CMAC((PUCHAR)pMsg, eapol_len, PTK, LEN_PTK_KCK, mic, &mlen);
++		} else if (EapolKeyInfo.KeyDescVer == KEY_DESC_TKIP) { /* TKIP */
++			RT_HMAC_MD5(PTK, LEN_PTK_KCK, (PUCHAR)pMsg,
++				    eapol_len, mic, MD5_DIGEST_SIZE);
++		} else if (EapolKeyInfo.KeyDescVer == KEY_DESC_AES) { /* AES */
++			RT_HMAC_SHA1(PTK, LEN_PTK_KCK, (PUCHAR)pMsg,
++				     eapol_len, digest, SHA1_DIGEST_SIZE);
++			NdisMoveMemory(mic, digest, LEN_KEY_DESC_MIC);
++		} else {
++			goto LabelErr;
+ 		}
+ 
+-		if (!NdisEqualMemory(rcvd_mic, mic, LEN_KEY_DESC_MIC)) {
++		if (!NdisEqualMemory(rcvd_mic, mic, mic_len)) {
+ 			/* send wireless event - for MIC different*/
+ 			RTMPSendWirelessEvent(pAd, IW_MIC_DIFF_EVENT_FLAG, pEntry->Addr, pEntry->wdev->wdev_idx, 0);
+ 
+@@ -5042,9 +5170,19 @@ BOOLEAN WpaMessageSanity(
+ 	/* 2. Extract the context of the Key Data field if it exist.	 */
+ 	/* The field in pairwise_msg_2_WPA1(WPA2) & pairwise_msg_3_WPA1 is clear.*/
+ 	/* The field in group_msg_1_WPA1(WPA2) & pairwise_msg_3_WPA2 is encrypted.*/
++	if ((ULONG)(key_data_ptr - (PUCHAR)pMsg) > MsgLen)
++		goto LabelErr;
+ 	key_data_len = CONV_ARRARY_TO_UINT16(key_data_len_ptr);
+-	if ((key_data_len > 0) && (key_data_len <= MAX_LEN_OF_RSNIE)) {
++	if (key_data_len > (MsgLen - (UINT)(key_data_ptr - (PUCHAR)pMsg)) ||
++	    key_data_len > MAX_LEN_OF_EAPOL_KEYDATA)
++		goto LabelErr;
++	if ((key_data_len == 0) &&
++	    ((MsgType == EAPOL_PAIR_MSG_2) || (MsgType == EAPOL_PAIR_MSG_3) ||
++	     (MsgType == EAPOL_GROUP_MSG_1)))
++		goto LabelErr;
++	if (key_data_len > 0) {
+ 		UCHAR GroupKeyIndex = 0;
++		UINT parse_len = key_data_len;
+ 
+ 		/* Decrypt this field */
+ 		if ((MsgType == EAPOL_PAIR_MSG_3 && bWPA2) || (MsgType == EAPOL_GROUP_MSG_1)
+@@ -5053,7 +5191,7 @@ BOOLEAN WpaMessageSanity(
+ #endif /* OCE_FILS_SUPPORT */
+ 			) {
+ #ifdef OCE_FILS_SUPPORT
+-			if (IS_AKM_FILS_Entry(pEntry) && (key_data_len <= MAX_LEN_OF_RSNIE)) {
++			if (IS_AKM_FILS_Entry(pEntry)) {
+ 				MTWF_DBG(pAd, DBG_CAT_SEC, CATSEC_WPA, DBG_LVL_INFO,
+ 					"AEAD Decrypt the message 2\n");
+ 				NdisMoveMemory(KEYDATA, key_data_ptr, key_data_len);
+@@ -5072,19 +5210,23 @@ BOOLEAN WpaMessageSanity(
+ 					kek_len = LEN_PTK_KEK_SHA384;
+ 				}
+ 
+-				/* AES */
+-
+-				AES_Key_Unwrap(key_data_ptr,
++				/* AES Key Unwrap must succeed before parsing decrypted KDEs. */
++				if (AES_Key_Unwrap(key_data_ptr,
+ 						key_data_len,
+ 						&PTK[kck_len], kek_len,
+-						KEYDATA, &aes_unwrap_len);
++						KEYDATA, &aes_unwrap_len) != 0)
++					goto LabelErr;
+ 				SET_UINT16_TO_ARRARY(key_data_len_ptr, aes_unwrap_len);
+-			} else {
++				parse_len = aes_unwrap_len;
++			} else if ((EapolKeyInfo.KeyDescVer == KEY_DESC_TKIP) &&
++				   IS_CIPHER_TKIP(pSecConfig->PairwiseCipher)) {
+ 				TKIP_GTK_KEY_UNWRAP(&PTK[LEN_PTK_KCK],
+ 						pMsg->KeyDesc.KeyIv,
+ 						key_data_ptr,
+ 						key_data_len,
+ 						KEYDATA);
++			} else {
++				goto LabelErr;
+ 			}
+ 
+ 			if (!bWPA2 && (MsgType == EAPOL_GROUP_MSG_1))
+@@ -5092,19 +5234,14 @@ BOOLEAN WpaMessageSanity(
+ 		} else if ((MsgType == EAPOL_PAIR_MSG_2)
+ 					|| (MsgType == EAPOL_GROUP_MSG_2)
+ 					|| (MsgType == EAPOL_PAIR_MSG_3 && !bWPA2)) {
+-			if (key_data_len <= MAX_LEN_OF_RSNIE)
+-				NdisMoveMemory(KEYDATA, key_data_ptr, key_data_len);
++			NdisMoveMemory(KEYDATA, key_data_ptr, key_data_len);
+ 		} else { /* it may have PMKID to check in msg1 */
+ 			MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_WPA, DBG_LVL_DEBUG,
+ 				"The Key Data Length should be zero !!!\n");
+ 			goto LabelOK;
+ 		}
+ 
+-		/* Parse Key Data field to */
+-		/* 1. verify RSN IE for pairwise_msg_2_WPA1(WPA2) ,pairwise_msg_3_WPA1(WPA2)*/
+-		/* 2. verify KDE format for pairwise_msg_3_WPA2, group_msg_1_WPA2*/
+-		/* 3. update shared key for pairwise_msg_3_WPA2, group_msg_1_WPA1(WPA2)*/
+-		if (!WPAParseEapolKeyData(pAd, KEYDATA, key_data_len,
++		if (!WPAParseEapolKeyData(pAd, KEYDATA, parse_len,
+ 								  GroupKeyIndex, MsgType, bWPA2, pEntry))
+ 			goto LabelErr;
+ 	}
+@@ -5136,6 +5273,112 @@ LabelErr:
+ }
+ 
+ 
++/* Internal MLME payload only. Never log the handshake snapshot. */
++struct wpa_retry_event {
++	u8 addr[MAC_ADDR_LEN];
++	u16 wcid;
++	u32 allocation, exchange, serial;
++	u8 msg;
++	u8 retries;
++	u8 replay[LEN_KEY_DESC_REPLAY];
++};
++
++enum retry_phase { RETRY_IDLE, RETRY_ARMED, RETRY_POSTED, RETRY_DEFERRED };
++struct wpa_retry_slot {
++	struct wpa_retry_event event;
++	unsigned long due;
++	u8 phase;
++};
++
++static DEFINE_SPINLOCK(wpa_retry_lock);
++static bool retry_waiting[STA_DOMAINS];
++#ifdef HWIFI_SUPPORT
++static struct wpa_retry_slot *retry_slots[STA_DOMAINS];
++
++int wpa_retry_domain_init(unsigned int dev)
++{
++	retry_waiting[dev] = false;
++	retry_slots[dev] = kvcalloc(MAX_LEN_OF_MAC_TABLE, sizeof(*retry_slots[dev]), GFP_KERNEL);
++	return retry_slots[dev] ? 0 : -ENOMEM;
++}
++
++void wpa_retry_domain_exit(unsigned int dev)
++{
++	kvfree(retry_slots[dev]);
++	retry_slots[dev] = NULL;
++	retry_waiting[dev] = false;
++}
++#else
++static struct wpa_retry_slot retry_slots[MAX_NUM_OF_INF][MAX_LEN_OF_MAC_TABLE];
++#endif
++
++static struct wpa_retry_slot *retry_slot(unsigned int dev, u16 wcid)
++{
++	if (dev >= ARRAY_SIZE(retry_slots) || wcid >= MAX_LEN_OF_MAC_TABLE)
++		return NULL;
++	return &retry_slots[dev][wcid];
++}
++
++/* Fence old callbacks before changing the handshake, including same-row restarts. */
++void wpa_retry_reset(RTMP_ADAPTER *ad, MAC_TABLE_ENTRY *entry, bool start)
++{
++	struct wpa_retry_slot *slot = retry_slot(sta_domain(ad), entry->wcid);
++	unsigned long flags;
++
++	if (!slot)
++		return;
++	spin_lock_irqsave(&wpa_retry_lock, flags);
++	slot->phase = RETRY_IDLE;
++	if (start)
++		slot->event.exchange++;
++	spin_unlock_irqrestore(&wpa_retry_lock, flags);
++}
++
++void wpa_retry_arm(RTMP_ADAPTER *ad, MAC_TABLE_ENTRY *entry, unsigned long ms)
++{
++	struct wpa_retry_slot *slot = retry_slot(sta_domain(ad), entry->wcid);
++	PHANDSHAKE_PROFILE hs = &entry->SecConfig.Handshake;
++	struct wpa_retry_event *e;
++	unsigned long flags;
++
++	if (!slot)
++		return;
++	spin_lock_irqsave(&wpa_retry_lock, flags);
++	e = &slot->event;
++	e->serial++;
++	e->wcid = entry->wcid;
++	e->allocation = sta_allocation_id(sta_domain(ad), e->wcid);
++	e->msg = hs->MsgType;
++	e->retries = hs->MsgRetryCounter;
++	COPY_MAC_ADDR(e->addr, entry->Addr);
++	memcpy(e->replay, hs->ReplayCounter, sizeof(e->replay));
++	slot->due = jiffies + ms * OS_HZ / 1000;
++	slot->phase = RETRY_ARMED;
++	spin_unlock_irqrestore(&wpa_retry_lock, flags);
++	RTMPModTimer(&hs->MsgRetryTimer, ms);
++}
++
++static bool retry_matches(struct wpa_retry_slot *slot, const struct wpa_retry_event *e)
++{
++	return slot && slot->phase == RETRY_POSTED &&
++		slot->event.exchange == e->exchange && slot->event.serial == e->serial &&
++		slot->event.allocation == e->allocation;
++}
++
++static bool retry_claim(unsigned int dev, const struct wpa_retry_event *e)
++{
++	struct wpa_retry_slot *slot = retry_slot(dev, e->wcid);
++	unsigned long flags;
++	bool match;
++
++	spin_lock_irqsave(&wpa_retry_lock, flags);
++	match = retry_matches(slot, e);
++	if (match)
++		slot->phase = RETRY_IDLE;
++	spin_unlock_irqrestore(&wpa_retry_lock, flags);
++	return match;
++}
++
+ VOID WPABuildPairMsg1(
+ 	IN PRTMP_ADAPTER pAd,
+ 	IN struct _SECURITY_CONFIG *pSecConfig,
+@@ -5148,9 +5391,6 @@ VOID WPABuildPairMsg1(
+ 	PHANDSHAKE_PROFILE pHandshake4Way  = NULL;
+ 	UINT GroupMsg1Len = 0;
+ 
+-	MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_WPA, DBG_LVL_INFO,
+-		"===> wcid = %d\n", pEntry->wcid);
+-
+ 	if (RTMP_TEST_FLAG(pAd, fRTMP_ADAPTER_HALT_IN_PROGRESS)) {
+ 		MTWF_DBG(pAd, DBG_CAT_SEC, CATSEC_WPA, DBG_LVL_ERROR,
+ 			"[ERROR] : The interface is closed...\n");
+@@ -5163,17 +5403,19 @@ VOID WPABuildPairMsg1(
+ 		return;
+ 	}
+ 
++	MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_WPA, DBG_LVL_INFO,
++		"===> wcid = %d\n", pEntry->wcid);
++
+ #ifdef CONFIG_AP_SUPPORT
+ 	IF_DEV_CONFIG_OPMODE_ON_AP(pAd)
+ 	{
+-		BSS_STRUCT *pMbss = (BSS_STRUCT *)pEntry->wdev->func_dev;
+-
+-		if (pEntry->wdev != &pMbss->wdev) {
+-			MTWF_DBG(pAd, DBG_CAT_SEC, CATSEC_WPA, DBG_LVL_ERROR, "[ERROR] : cannot get binding wdev(%p).\n", pEntry->wdev);
++		if (!ap_wpa_handshake_identity_valid(pAd, pSecConfig, pEntry)) {
++			MTWF_DBG(pAd, DBG_CAT_SEC, CATSEC_WPA, DBG_LVL_WARN,
++				"Drop 4-way handshake with invalid AP/STA identity for entry %d\n",
++				pEntry->wcid);
+ 			return;
+ 		}
+ 	}
+-
+ #endif /* CONFIG_AP_SUPPORT */
+ 	pHandshake4Way = &pSecConfig->Handshake;
+ 	MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_WPA, DBG_LVL_INFO,
+@@ -5240,7 +5482,6 @@ VOID WPABuildPairMsg1(
+ 		}
+ 
+ 		hex_dump("PMKID", pSecConfig->pmkid, LEN_PMKID);
+-		hex_dump("PMK", pSecConfig->pmk_cache, pmk_len);
+ 
+ 		key_data_len_ptr = eapol_key_mic_data(pEapolFrame) + mic_len;
+ 		key_data_ptr = key_data_len_ptr + CONV_ARRARY_TO_UINT16(key_data_len_ptr) + 2;
+@@ -5301,7 +5542,10 @@ VOID WPABuildPairMsg1(
+ 
+ 				MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_SAE, DBG_LVL_INFO,
+ 					"[SAE]pmkid not found\n");
+-				if (!sae_get_pmk_cache(sae_cfg, pHandshake4Way->AAddr, pHandshake4Way->SAddr, is_mlo_connect, digest, NULL)) {
++				/* Bind fresh SAE key material to this accepted peer context. */
++				if (!sae_get_pmk_cache(sae_cfg, pHandshake4Way->AAddr,
++					pHandshake4Way->SAddr, is_mlo_connect, digest,
++					pSecConfig->PMK)) {
+ 					MTWF_DBG(pAd, DBG_CAT_SEC, CATSEC_SAE, DBG_LVL_ERROR, "derive pmkid fail\n");
+ 					os_free_mem(mpool);
+ 					return;
+@@ -5312,13 +5556,19 @@ VOID WPABuildPairMsg1(
+ 			if (IS_AKM_OWE(pSecConfig->AKMMap)) {
+ 				OWE_INFO *owe = &pSecConfig->owe;
+ 
++				if (!owe->pmkid) {
++					MTWF_DBG(pAd, DBG_CAT_SEC, CATSEC_WPA, DBG_LVL_ERROR,
++						"missing OWE PMKID!\n");
++					os_free_mem(mpool);
++					return;
++				}
+ 				NdisMoveMemory(key_data_ptr + 6, owe->pmkid, LEN_PMKID);
+ 			} else
+ #endif /*CONFIG_OWE_SUPPORT*/
+ 				NdisMoveMemory(key_data_ptr + 6, digest, LEN_PMKID);
+ 		} else {
+ 			NdisMoveMemory(key_data_ptr + 6, pSecConfig->pmkid, LEN_PMKID);
+-			NdisMoveMemory(&pSecConfig->PMK, pSecConfig->pmk_cache, LEN_PMK);
++			NdisMoveMemory(&pSecConfig->PMK, pSecConfig->pmk_cache, pmk_len);
+ 			MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_WPA, DBG_LVL_INFO,
+ 					"PMKID found for WPA2PSK/WPA3PSK\n");
+ 		}
+@@ -5348,10 +5598,10 @@ VOID WPABuildPairMsg1(
+ 					  GroupMsg1Len,
+ 					  (tr_entry->PortSecured == WPA_802_1X_PORT_SECURED) ? FALSE : TRUE);
+ 	/* Trigger Retry Timer*/
+-	RTMPModTimer(&pHandshake4Way->MsgRetryTimer, PEER_MSG1_RETRY_EXEC_INTV);
+-	/* Update State*/
++	STA_WPA_TRACE(pAd, pEntry, ST_M1, PEER_MSG1_RETRY_EXEC_INTV, pHandshake4Way);
+ 	pHandshake4Way->WpaState = AS_PTKSTART;
+ 	pHandshake4Way->GTKState = REKEY_NEGOTIATING;
++	wpa_retry_arm(pAd, pEntry, PEER_MSG1_RETRY_EXEC_INTV);
+ 	os_free_mem(mpool);
+ 	MTWF_DBG(pAd, DBG_CAT_SEC, CATSEC_WPA, DBG_LVL_INFO, "<=== send Msg1 of 4-way\n");
+ }
+@@ -5499,7 +5749,6 @@ VOID WPABuildPairMsg3(
+ 		os_move_mem(pSecConfig->HsUniGTK, HSClientGTK, LEN_MAX_GTK);
+ 		MTWF_DBG(pAd, DBG_CAT_SEC, CATSEC_WPA, DBG_LVL_INFO,
+ 			"Random unique GTK for each mobile device when dgaf disable\n");
+-		hex_dump("GTK", pSecConfig->HsUniGTK, 32);
+ 	}
+ 
+ #endif
+@@ -5608,7 +5857,8 @@ VOID WPABuildPairMsg3(
+ 					  (PUCHAR)pEapolFrame,
+ 					  GroupMsg1Len,
+ 					  (tr_entry->PortSecured == WPA_802_1X_PORT_SECURED) ? FALSE : TRUE);
+-	RTMPSetTimer(&pHandshake4Way->MsgRetryTimer, PEER_MSG3_RETRY_EXEC_INTV);
++	STA_WPA_TRACE(pAd, pEntry, ST_M3, PEER_MSG3_RETRY_EXEC_INTV, pHandshake4Way);
++	wpa_retry_arm(pAd, pEntry, PEER_MSG3_RETRY_EXEC_INTV);
+ 	os_free_mem(mpool);
+ 	MTWF_DBG(pAd, DBG_CAT_SEC, CATSEC_WPA, DBG_LVL_INFO, "<=== send Msg3 of 4-way\n");
+ }
+@@ -5671,6 +5921,7 @@ VOID WPABuildPairMsg4(
+ 	tr_entry = tr_entry_get(pAd, pEntry->wcid);
+ 	if (tr_entry == NULL) {
+ 		MTWF_DBG(pAd, DBG_CAT_SEC, CATSEC_WPA, DBG_LVL_ERROR, "tr_entry is NULL!\n");
++		os_free_mem(mpool);
+ 		return;
+ 	}
+ 
+@@ -5828,7 +6079,6 @@ VOID WPABuildPairMsg4(
+ 			MTWF_DBG(pAd, DBG_CAT_SEC, CATSEC_OWE, DBG_LVL_INFO,
+ 							"Store PMKID for MAC=>"MACSTR"\n", MAC2STR(pEntry->Addr));
+ 			hex_dump("PMK cache ID", owe->pmkid, LEN_PMKID);
+-			hex_dump("PMK key", pSecConfig->PMK, pmk_len);
+ 		}
+ 	}
+ #endif /*CONFIG_OWE_SUPPORT*/
+@@ -5935,9 +6185,9 @@ VOID WPABuildGroupMsg1(
+ 	/* Trigger Retry Timer*/
+ 	/* When group retry counter > limit, extend rekey time interval */
+ 	if (pHandshake4Way->MsgRetryCounter > GROUP_MSG1_RETRY_LIMIT)
+-		RTMPModTimer(&pHandshake4Way->MsgRetryTimer, GROUP_MSG1_RETRY_EXEC_EXTEND);
++		wpa_retry_arm(pAd, pEntry, GROUP_MSG1_RETRY_EXEC_EXTEND);
+ 	else
+-		RTMPModTimer(&pHandshake4Way->MsgRetryTimer, GROUP_MSG1_RETRY_EXEC_INTV);
++		wpa_retry_arm(pAd, pEntry, GROUP_MSG1_RETRY_EXEC_INTV);
+ 
+ 	MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_WPA, DBG_LVL_INFO, "<=== send out Group Message 1\n");
+ }
+@@ -6152,11 +6402,10 @@ VOID PeerPairMsg1Action(
+ 					  PTK,
+ 					  len_ptk);
+ 		NdisMoveMemory(pSecConfig->PTK, PTK, len_ptk);
+-		hex_dump("SHA384 PTK", PTK, len_ptk);
+ 	} else if (IS_AKM_OWE(pSecConfig->AKMMap)) {
+ 		INT key_len = LEN_PMK;
+ 
+-		if (len_ptk > LEN_AES_PTK)
++		if (pSecConfig->key_deri_alg == SEC_KEY_DERI_SHA384)
+ 			key_len = LEN_PMK_SHA384;
+ 		WpaDerivePTK_KDF_256_w_pmk_len(pSecConfig->PMK,
+ 					  pHandshake4Way->ANonce,		/* ANONCE*/
+@@ -6167,7 +6416,6 @@ VOID PeerPairMsg1Action(
+ 					  len_ptk,
+ 					  key_len);
+ 		NdisMoveMemory(pSecConfig->PTK, PTK, len_ptk);
+-		hex_dump("PTK", PTK, len_ptk);
+ 	} else if (IS_AKM_SAE(pSecConfig->AKMMap)) {
+ 		len_ptk = LEN_PTK_KCK + LEN_PTK_KEK;
+ 		len_ptk += sec_get_cipher_key_len(pSecConfig->PairwiseCipher);
+@@ -6192,7 +6440,6 @@ VOID PeerPairMsg1Action(
+ 					  PTK,
+ 					  len_ptk);   /* Must is 48 bytes */
+ 		NdisMoveMemory(pSecConfig->PTK, PTK, len_ptk);
+-		hex_dump("PTK", PTK, len_ptk);
+ 	} else
+ #endif /* DOT11W_PMF_SUPPORT */
+ 	{
+@@ -6253,6 +6500,14 @@ VOID PeerPairMsg2Action(
+ 
+ 	log_time_begin(LOG_TIME_UNIT_US, &tl);
+ 
++#ifdef CONFIG_AP_SUPPORT
++	IF_DEV_CONFIG_OPMODE_ON_AP(pAd)
++	{
++		if (!ap_wpa_handshake_identity_valid(pAd, pSecConfig, pEntry))
++			return;
++	}
++#endif /* CONFIG_AP_SUPPORT */
++
+ 	MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_WPA, DBG_LVL_INFO,
+ 		"===> wcid = %d\n", pEntry->wcid);
+ 
+@@ -6364,7 +6619,7 @@ VOID PeerPairMsg2Action(
+ 						   pFtCfg->FtMdId,
+ 						   pFtCfg->FtR0khId,
+ 						   pFtCfg->FtR0khIdLen,
+-						   pHandshake4Way->AAddr,
++						   pHandshake4Way->SAddr,
+ 						   FT_PMK_R0,
+ 						   FT_PMK_R0_NAME);
+ 
+@@ -6375,10 +6630,16 @@ VOID PeerPairMsg2Action(
+ 						   FT_PMK_R1,
+ 						   FT_PMK_R1_NAME);
+ 
+-			if (IS_CIPHER_TKIP_Entry(pEntry))
+-				ptk_len = 32 + 32;
+-			else
+-				ptk_len = 32 + 16;
++			{
++				UINT8 kck_kek_len = 32;
++
++				if (IS_AKM_SHA384(pSecConfig->AKMMap) ||
++					pSecConfig->key_deri_alg == SEC_KEY_DERI_SHA384)
++					kck_kek_len = LEN_PTK_KCK_SHA384 + LEN_PTK_KEK_SHA384;
++				ptk_len = min_t(UINT8,
++					kck_kek_len + sec_get_cipher_key_len(pEntry->SecConfig.PairwiseCipher),
++					LEN_MAX_PTK);
++			}
+ 
+ 			FT_DerivePTK(FT_PMK_R1,
+ 						 FT_PMK_R1_NAME,
+@@ -6403,12 +6664,11 @@ VOID PeerPairMsg2Action(
+ 			pHandshake4Way->SAddr,
+ 			PTK,
+ 			ptkLen);
+-		hex_dump("PTK SHA384", PTK, ptkLen);
+ 	} else
+ 	if (IS_AKM_OWE(pSecConfig->AKMMap)) {
+ 		INT key_len = LEN_PMK;
+ 
+-		if (ptkLen > LEN_AES_PTK)
++		if (pSecConfig->key_deri_alg == SEC_KEY_DERI_SHA384)
+ 			key_len = LEN_PMK_SHA384;
+ 		WpaDerivePTK_KDF_256_w_pmk_len(pSecConfig->PMK,
+ 			pHandshake4Way->ANonce,		/* ANONCE*/
+@@ -6418,7 +6678,6 @@ VOID PeerPairMsg2Action(
+ 			PTK,
+ 			ptkLen,
+ 			key_len);
+-		hex_dump("OWE PTK", PTK, ptkLen);
+ 	} else
+ 	if (IS_AKM_SAE(pSecConfig->AKMMap)) {
+ 		ptkLen = LEN_PTK_KCK + LEN_PTK_KEK;
+@@ -6430,7 +6689,6 @@ VOID PeerPairMsg2Action(
+ 					  pHandshake4Way->SAddr,
+ 					  PTK,
+ 					  ptkLen);   /* Must is 48 bytes */
+-		hex_dump("PTK", PTK, ptkLen);
+ 	} else
+ #ifdef DOT11W_PMF_SUPPORT
+ 	if (pSecConfig->key_deri_alg == SEC_KEY_DERI_SHA256) {
+@@ -6576,6 +6834,7 @@ skip_ptk:
+ 
+ 
+ 	/* delete retry timer*/
++	wpa_retry_reset(pAd, pEntry, false);
+ 	RTMPCancelTimer(&pHandshake4Way->MsgRetryTimer, &Cancelled);
+ 	pHandshake4Way->MsgRetryCounter = 0;
+ 	/* Change state*/
+@@ -6667,16 +6926,13 @@ VOID PeerPairMsg3Action(
+ #ifdef MAP_R3
+ 	if (IS_MAP_ENABLE(pAd) && IS_MAP_R3_ENABLE(pAd) && IS_MAP_CERT_ENABLE(pAd)) {
+ 		MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_WPA, DBG_LVL_INFO,
+-					 "Connection (%s) to ssid:%s - AKMMap=%s, Passphrase=%s, wcid=%d from=%02X:%02X:%02X:%02X:%02X:%02X\n\n",
++					 "Connection (%s) to ssid:%s - AKMMap=%s, wcid=%d from=%02X:%02X:%02X:%02X:%02X:%02X\n\n",
+ 					  RTMP_OS_NETDEV_GET_DEVNAME(pEntry->wdev->if_dev),
+ 					  pAd->StaCfg[pEntry->func_tb_idx].Ssid,
+ 					  GetAuthModeStr(pSecConfig->AKMMap),
+-					  pEntry->wdev->SecConfig.PSK,
+ 					  pEntry->wcid,
+ 					  PRINT_MAC(pEntry->wdev->if_addr));
+ 
+-		hex_dump("PMK", pEntry->SecConfig.PMK, pEntry->SecConfig.pmk_len);
+-		hex_dump("PTK", pEntry->SecConfig.PTK, pEntry->SecConfig.ptk_len);
+ 		wext_send_sta_info(pAd, pEntry->wdev, pEntry);
+ 	}
+ #endif /* MAP_R3 */
+@@ -6704,6 +6960,14 @@ VOID PeerPairMsg4Action(
+ 
+ 	log_time_begin(LOG_TIME_UNIT_US, &tl);
+ 
++#ifdef CONFIG_AP_SUPPORT
++	IF_DEV_CONFIG_OPMODE_ON_AP(pAd)
++	{
++		if (!ap_wpa_handshake_identity_valid(pAd, pSecConfig, pEntry))
++			return;
++	}
++#endif /* CONFIG_AP_SUPPORT */
++
+ 	MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_WPA, DBG_LVL_INFO,
+ 		"===> wcid = %d\n", pEntry->wcid);
+ 
+@@ -6763,9 +7027,11 @@ VOID PeerPairMsg4Action(
+ 		return;
+ 
+ 	/* 4. upgrade state */
++	wpa_retry_reset(pAd, pEntry, false);
+ 	RTMPCancelTimer(&pHandshake4Way->MsgRetryTimer, &Cancelled);
+ 	tr_entry = tr_entry_get(pAd, pEntry->wcid);
+ 	pEntry->PrivacyFilter = Ndis802_11PrivFilterAcceptAll;
++	STA_WPA_TRACE(pAd, pEntry, ST_DONE, 0, pHandshake4Way);
+ 	pHandshake4Way->WpaState = AS_PTKINITDONE;
+ 	pHandshake4Way->GTKState = REKEY_ESTABLISHED;
+ 
+@@ -6793,6 +7059,21 @@ VOID PeerPairMsg4Action(
+ 			pEntry->wcid, STATE_PORT_SECURE);
+ 	}
+ 
++#ifdef IAPP_SUPPORT
++	if (tr_entry && (tr_entry->PortSecured == WPA_802_1X_PORT_SECURED) &&
++	    pEntry->wdev && (pEntry->wdev->wdev_type == WDEV_TYPE_AP)) {
++#ifdef DOT11_EHT_BE
++		if (IS_ENTRY_MLO(pEntry)) {
++			if (pEntry->mlo.is_setup_link_entry)
++				IAPP_L2_Update_Frame_Send(pAd, pEntry->mlo.mld_addr,
++							  pEntry->wdev->wdev_idx);
++		} else
++#endif
++			IAPP_L2_Update_Frame_Send(pAd, pEntry->Addr,
++						  pEntry->wdev->wdev_idx);
++	}
++#endif /* IAPP_SUPPORT */
++
+ #ifdef WSC_AP_SUPPORT
+ 
+ 	if (pAd->ApCfg.MBSSID[pEntry->func_tb_idx].wdev.WscControl.WscConfMode != WSC_DISABLE)
+@@ -6902,14 +7183,11 @@ VOID PeerPairMsg4Action(
+ 					NdisMoveMemory(&PMK_key[14], pSecConfig->Handshake.SAddr, MAC_ADDR_LEN);
+ 					if (IS_AKM_SHA384(pSecConfig->AKMMap) ||
+ 					   (pSecConfig->key_deri_alg == SEC_KEY_DERI_SHA384)) {
+-						RT_HMAC_SHA384(pSecConfig->PTK, LEN_PTK_KCK_SHA384, PMK_key, 20, digest, LEN_PMKID);
+-					}
+-#ifdef OCE_FILS_SUPPORT
+-					/* Todo: why PMF sha256 didn't use it before ? */
+-					else if (IS_AKM_FILS_SHA256(pSecConfig->AKMMap)) {
++						RT_HMAC_SHA384(pSecConfig->PMK, pmk_len, PMK_key, 20, digest, LEN_PMKID);
++					} else if (IS_AKM_SHA256(pSecConfig->AKMMap) ||
++						   (pSecConfig->key_deri_alg == SEC_KEY_DERI_SHA256)) {
+ 						RT_HMAC_SHA256(pSecConfig->PMK, pmk_len, PMK_key, 20, digest, LEN_PMKID);
+ 					}
+-#endif /* OCE_FILS_SUPPORT */
+ 					else
+ 						RT_HMAC_SHA1(pSecConfig->PMK, pmk_len, PMK_key, 20, digest, SHA1_DIGEST_SIZE);
+ 				}
+@@ -6918,6 +7196,7 @@ VOID PeerPairMsg4Action(
+ 					is_mlo_connect = TRUE;
+ #endif
+ 
++				OS_SEM_LOCK(&PD_GET_PMKID_PTR(pAd->physical_dev)->pmkid_lock);
+ 				RTMPAddPMKIDCache(PD_GET_PMKID_PTR(pAd->physical_dev),
+ 						  pSecConfig->Handshake.AAddr,
+ 						  pSecConfig->Handshake.SAddr,
+@@ -6927,17 +7206,10 @@ VOID PeerPairMsg4Action(
+ 						  is_mlo_connect,
+ 						  pmk_len,
+ 						  pAd->ApCfg.MBSSID[pEntry->func_tb_idx].PMKCachePeriod);
++				OS_SEM_UNLOCK(&PD_GET_PMKID_PTR(pAd->physical_dev)->pmkid_lock);
+ 				MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_WPA, DBG_LVL_INFO, "Calc PMKID="MACSTR"\n", MAC2STR(digest));
+ 			}
+ #endif /* DOT1X_SUPPORT */
+-#if defined(DOT11_SAE_SUPPORT) && !defined(RT_CFG80211_SUPPORT)
+-			else if (IS_AKM_WPA3PSK(pSecConfig->AKMMap)) {
+-				struct __SAE_CFG *sae_cfg = PD_GET_SAE_CFG_PTR(pAd->physical_dev);
+-
+-				set_sae_instance_removable(sae_cfg, pSecConfig->Handshake.AAddr,
+-					pSecConfig->Handshake.SAddr);
+-			}
+-#endif
+ #if defined(CONFIG_OWE_SUPPORT) && !defined(RT_CFG80211_SUPPORT)
+ 			else if (IS_AKM_OWE(pSecConfig->AKMMap)) {
+ 				INT CacheIdx;/* Key cache */
+@@ -6977,6 +7249,40 @@ VOID PeerPairMsg4Action(
+ 				}
+ 			}
+ #endif /*CONFIG_OWE_SUPPORT*/
++#if defined(DOT11_SAE_SUPPORT) && !defined(RT_CFG80211_SUPPORT)
++		if (IS_AKM_SAE(pSecConfig->AKMMap)) {
++			struct __SAE_CFG *sae_cfg = PD_GET_SAE_CFG_PTR(pAd->physical_dev);
++			struct _NDIS_AP_802_11_PMKID *pmkid_cache =
++				PD_GET_PMKID_PTR(pAd->physical_dev);
++			UCHAR is_mlo_connect = FALSE;
++			UCHAR sae_pmkid[LEN_PMKID] = {0};
++			INT cache_idx;
++
++#ifdef DOT11_EHT_BE
++			if (pEntry->mlo.mlo_en)
++				is_mlo_connect = TRUE;
++#endif
++			if (sae_cfg && pmkid_cache &&
++			    !is_pmkid_cache_in_sec_config(pSecConfig) &&
++			    sae_get_pmk_cache(sae_cfg, pHandshake4Way->AAddr,
++					      pHandshake4Way->SAddr, is_mlo_connect,
++					      sae_pmkid, NULL)) {
++				cache_idx = RTMPValidatePMKIDCache(pmkid_cache,
++							    pHandshake4Way->AAddr,
++							    pHandshake4Way->SAddr,
++							    sae_pmkid,
++							    is_mlo_connect);
++				if (cache_idx != INVALID_PMKID_IDX)
++					store_pmkid_cache_in_sec_config(pAd, pEntry,
++									cache_idx);
++			}
++			if (sae_cfg)
++				sae_delete_accepted_instance(sae_cfg,
++							     pHandshake4Way->AAddr,
++							     pHandshake4Way->SAddr,
++							     is_mlo_connect);
++		}
++#endif
+ #if defined(MWDS) || defined(CONFIG_BS_SUPPORT) || defined(CONFIG_MAP_SUPPORT) || defined(WAPP_SUPPORT) || defined(QOS_R1)
+ 		if (tr_entry && (tr_entry->PortSecured == WPA_802_1X_PORT_SECURED)) {
+ #ifdef MWDS
+@@ -7140,16 +7446,13 @@ VOID PeerPairMsg4Action(
+ 
+ #ifdef MAP_R3
+ 	MTWF_DBG(pAd, DBG_CAT_SEC, CATSEC_WPA, DBG_LVL_INFO,
+-				 "Connection (%s) to ssid:%s - AKMMap=%s, Passphrase=%s, wcid=%d from=%02X:%02X:%02X:%02X:%02X:%02X\n\n",
++				 "Connection (%s) to ssid:%s - AKMMap=%s, wcid=%d from=%02X:%02X:%02X:%02X:%02X:%02X\n\n",
+ 				  RTMP_OS_NETDEV_GET_DEVNAME(pEntry->wdev->if_dev),
+ 				  pAd->ApCfg.MBSSID[pEntry->func_tb_idx].Ssid,
+ 				  GetAuthModeStr(pSecConfig->AKMMap),
+-				  pEntry->wdev->SecConfig.PSK,
+ 				  pEntry->wcid,
+ 				  PRINT_MAC(pEntry->Addr));
+ 
+-	hex_dump("PMK", pEntry->SecConfig.PMK, pEntry->SecConfig.pmk_len);
+-	hex_dump("PTK", pEntry->SecConfig.PTK, pEntry->SecConfig.ptk_len);
+ 	wext_send_sta_info(pAd, pEntry->wdev, pEntry);
+ #endif /* MAP_R3 */
+ 	log_time_end(LOG_TIME_CONNECTION, "peer_msg4", DBG_LVL_INFO, &tl);
+@@ -7179,6 +7482,8 @@ VOID PeerGroupMsg1Action(
+ 	if (pHeader->FC.SubType == SUBTYPE_QDATA)
+ 		hdr_len += LENGTH_802_11_QOS_FIELD;
+ 
++	if (Elem->MsgLen < (hdr_len + LENGTH_802_1_H + MIN_LEN_OF_EAPOL_KEY_MSG))
++		return;
+ 	/* skip 802.11_header(24-byte) and LLC_header(8) */
+ 	pReceiveEapol = (PEAPOL_PACKET) &Elem->Msg[hdr_len + LENGTH_802_1_H];
+ 	EapolLen = Elem->MsgLen - hdr_len - LENGTH_802_1_H;
+@@ -7247,6 +7552,13 @@ VOID PeerGroupMsg2Action(
+ 	unsigned char hdr_len = LENGTH_802_11;
+ 
+ 	MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_WPA, DBG_LVL_INFO, "===>\n");
++#ifdef CONFIG_AP_SUPPORT
++	IF_DEV_CONFIG_OPMODE_ON_AP(pAd)
++	{
++		if (!ap_wpa_handshake_identity_valid(pAd, pSecConfig, pEntry))
++			return;
++	}
++#endif /* CONFIG_AP_SUPPORT */
+ 	/* pointer to 802.11 header*/
+ 	pHeader = (PHEADER_802_11)Elem->Msg;
+ 
+@@ -7257,6 +7569,8 @@ VOID PeerGroupMsg2Action(
+ 	if (pHeader->FC.SubType == SUBTYPE_QDATA)
+ 		hdr_len += LENGTH_802_11_QOS_FIELD;
+ 
++	if (Elem->MsgLen < (hdr_len + LENGTH_802_1_H + MIN_LEN_OF_EAPOL_KEY_MSG))
++		return;
+ 	/* skip 802.11_header(24-byte) and LLC_header(8) */
+ 	pReceiveEapolM2 = (PEAPOL_PACKET) &Elem->Msg[hdr_len + LENGTH_802_1_H];
+ 	EapolLen = Elem->MsgLen - hdr_len - LENGTH_802_1_H;
+@@ -7284,6 +7598,7 @@ VOID PeerGroupMsg2Action(
+ 
+ 		return;
+ 	}
++	wpa_retry_reset(pAd, pEntry, false);
+ 	RTMPCancelTimer(&pHandshake4Way->MsgRetryTimer, &Cancelled);
+ 	pSecConfig->Handshake.GTKState = REKEY_ESTABLISHED;
+ 
+@@ -7362,10 +7677,15 @@ static VOID WpaEAPOLStartAction(
+ 	struct wifi_dev *wdev;
+ 	struct wifi_dev_ops *ops;
+ 	struct time_log tl;
++#ifdef WSC_AP_SUPPORT
++	WSC_CTRL *wsc_ctrl;
++#endif /* WSC_AP_SUPPORT */
+ 
+ 	log_time_begin(LOG_TIME_UNIT_US, &tl);
+ 
+ 	wdev = Elem->wdev;
++	if (!wdev || !wdev->wdev_ops)
++		return;
+ 	ops = wdev->wdev_ops;
+ 
+ 	MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_KEY, DBG_LVL_INFO,
+@@ -7380,18 +7700,24 @@ static VOID WpaEAPOLStartAction(
+ 
+ #ifdef WSC_AP_SUPPORT
+ 
+-		/*
+-		    a WSC enabled AP must ignore EAPOL-Start frames received from clients that associated to
+-		    the AP with an RSN IE or SSN IE indicating a WPA2-PSK/WPA-PSK authentication method in
+-		    the assication request.  <<from page52 in Wi-Fi Simple Config Specification version 1.0g>>
+-		*/
+-		if (pEntry &&
+-			(pEntry->func_tb_idx == MAIN_MBSSID) &&
+-			(pAd->ApCfg.MBSSID[pEntry->func_tb_idx].wdev.WscControl.WscConfMode != WSC_DISABLE) &&
+-			(IS_AKM_PSK_Entry(pEntry)) && pEntry->bWscCapable) {
+-			MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_KEY, DBG_LVL_INFO,
+-				"WPS enabled AP: Ignore EAPOL-Start frames received from clients.\n");
+-			return;
++		/* Active WPS candidates stay in the WSC state machine, not WPA-PSK. */
++		if (pEntry && (pEntry->func_tb_idx < pAd->ApCfg.BssidNum)) {
++			wsc_ctrl = &pAd->ApCfg.MBSSID[pEntry->func_tb_idx].wdev.WscControl;
++			if ((wsc_ctrl->WscConfMode != WSC_DISABLE) &&
++				(wsc_ctrl->bWscTrigger == TRUE) &&
++				(wsc_ctrl->Wsc2MinsTimerRunning == TRUE) &&
++				(IS_AKM_PSK_Entry(pEntry)) && pEntry->bWscCapable &&
++				(MAC_ADDR_EQUAL(wsc_ctrl->EntryAddr, ZERO_MAC_ADDR) ||
++				 MAC_ADDR_EQUAL(wsc_ctrl->EntryAddr, pEntry->Addr))
++#ifdef WSC_V2_SUPPORT
++				&& (!wsc_ctrl->WscV2Info.bEnableWpsV2 ||
++				    wsc_ctrl->WscV2Info.bWpsEnable)
++#endif /* WSC_V2_SUPPORT */
++			   ) {
++				MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_KEY, DBG_LVL_INFO,
++					"WPS enabled AP: Ignore EAPOL-Start for active WPS candidate.\n");
++				return;
++			}
+ 		}
+ 
+ #endif /* WSC_AP_SUPPORT */
+@@ -7408,6 +7734,15 @@ static VOID WpaEAPOLStartAction(
+ 
+ 	pSecConfig = &pEntry->SecConfig;
+ 
++#ifdef CONFIG_AP_SUPPORT
++	IF_DEV_CONFIG_OPMODE_ON_AP(pAd)
++	{
++		if (wdev->wdev_type == WDEV_TYPE_AP &&
++		    !ap_wpa_handshake_identity_valid(pAd, pSecConfig, pEntry))
++			return;
++	}
++#endif /* CONFIG_AP_SUPPORT */
++
+ 	tr_entry = tr_entry_get(pAd, pEntry->wcid);
+ 	MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_KEY, DBG_LVL_INFO,
+ 		"PortSecured(%d), WpaState(%d),AKM(0x%x),is_cache(%d)\n",
+@@ -7421,6 +7756,7 @@ static VOID WpaEAPOLStartAction(
+ 			|| (IS_AKM_WPA3_192BIT(pSecConfig->AKMMap) && (is_pmkid_cache_in_sec_config(pSecConfig)))
+ 			|| (IS_AKM_OWE(pSecConfig->AKMMap) && (is_pmkid_cache_in_sec_config(pSecConfig))))) {
+ 		pEntry->PrivacyFilter = Ndis802_11PrivFilter8021xWEP;
++		wpa_retry_reset(pAd, pEntry, true);
+ 		NdisZeroMemory(pSecConfig->Handshake.ReplayCounter, LEN_KEY_DESC_REPLAY);
+ 		pSecConfig->Handshake.MsgRetryCounter = 0;
+ #ifndef RT_CFG80211_SUPPORT
+@@ -7468,11 +7804,14 @@ static VOID WpaEAPOLKeyAction(
+ 		hdr_len += LENGTH_802_11_QOS_FIELD;
+ 
+ 
++	if (Elem->MsgLen < (hdr_len + LENGTH_802_1_H + MIN_LEN_OF_EAPOL_KEY_MSG))
++		return;
+ 	pEapol_packet = (PEAPOL_PACKET)&Elem->Msg[hdr_len + LENGTH_802_1_H];
+ 	eapol_len = CONV_ARRARY_TO_UINT16(pEapol_packet->Body_Len) + LENGTH_EAPOL_H;
+ 	MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_KEY, DBG_LVL_INFO, "Receive EAPoL-Key frame from "MACSTR"\n", MAC2STR(pHeader->Addr2));
+ 
+-	if (eapol_len > Elem->MsgLen - hdr_len - LENGTH_802_1_H) {
++	if (eapol_len < MIN_LEN_OF_EAPOL_KEY_MSG ||
++	    eapol_len > Elem->MsgLen - hdr_len - LENGTH_802_1_H) {
+ 		MTWF_DBG(pAd, DBG_CAT_SEC, CATSEC_KEY, DBG_LVL_ERROR, "The length of EAPoL packet is invalid from "MACSTR"\n", MAC2STR(pHeader->Addr2));
+ 		return;
+ 	}
+@@ -7533,30 +7872,11 @@ static VOID WpaEAPOLKeyAction(
+ 	pSecConfig = &pEntry->SecConfig;
+ 	pHandshake4Way = &pSecConfig->Handshake;
+ 
+-	/* The value 1 shall be used for all EAPOL-Key frames to and from a STA when */
+-	/* neither the group nor pairwise ciphers are CCMP for Key Descriptor 1.*/
+-	if (IS_CIPHER_TKIP(pSecConfig->PairwiseCipher) && (peerKeyInfo.KeyDescVer != KEY_DESC_TKIP)) {
+-		MTWF_DBG(pAd, DBG_CAT_SEC, CATSEC_KEY, DBG_LVL_ERROR, "Key descripter version not match(TKIP) from "MACSTR"\n", MAC2STR(pHeader->Addr2));
+-		return;
+-	}
+-
+-#ifdef DOT11W_PMF_SUPPORT
+-	else if ((pSecConfig->key_deri_alg == SEC_KEY_DERI_SHA256) &&
+-		!(peerKeyInfo.KeyDescVer == KEY_DESC_EXT || peerKeyInfo.KeyDescVer == KEY_DESC_NOT_DEFINED))
++	if (!wpa_key_desc_ver_valid(pSecConfig, pEntry, peerKeyInfo.KeyDescVer)) {
+ 		MTWF_DBG(pAd, DBG_CAT_SEC, CATSEC_KEY, DBG_LVL_ERROR,
+-			"[PMF] Key descripter version not match(AES-128/NOT_DEFINED)\n");
+-
+-#endif  /* DOT11W_PMF_SUPPORT */
+-	/* The value 2 shall be used for all EAPOL-Key frames to and from a STA when */
+-	/* either the pairwise or the group cipher is AES-CCMP for Key Descriptor 2 or 3.*/
+-	else if ((peerKeyInfo.KeyDescVer == KEY_DESC_AES)
+-			 && (!(IS_CIPHER_TKIP(pSecConfig->PairwiseCipher)
+-				   || IS_CIPHER_CCMP128(pSecConfig->PairwiseCipher)
+-				   || IS_CIPHER_CCMP256(pSecConfig->PairwiseCipher)
+-				   || IS_CIPHER_GCMP128(pSecConfig->PairwiseCipher)
+-				   || IS_CIPHER_GCMP256(pSecConfig->PairwiseCipher)))) {
+-		MTWF_DBG(pAd, DBG_CAT_SEC, CATSEC_KEY, DBG_LVL_ERROR, "Key descripter version not match peerKeyInfo.KeyDescVer=%d, PairwiseCipher=0x%x  from "MACSTR"\n"
+-				 , peerKeyInfo.KeyDescVer, pSecConfig->PairwiseCipher, MAC2STR(pHeader->Addr2));
++			"Key descriptor version mismatch ver=%d AKM=0x%x PairwiseCipher=0x%x from "MACSTR"\n",
++			peerKeyInfo.KeyDescVer, pSecConfig->AKMMap, pSecConfig->PairwiseCipher,
++			MAC2STR(pHeader->Addr2));
+ 		return;
+ 	}
+ 
+@@ -7566,6 +7886,9 @@ static VOID WpaEAPOLKeyAction(
+ 		/* An EAPOL-Key frame that is sent by the Supplicant in response to an EAPOL-*/
+ 		/* Key frame from the Authenticator must not have the Ack bit set.*/
+ 		if (peerKeyInfo.KeyAck == 1) {
++			/* Enforce Supplicant role: AP client entries cannot trigger M1/M3/G1. */
++			if (IS_ENTRY_CLIENT(pEntry))
++				return;
+ 			/* The frame is snet by Authenticator. So the Supplicant side shall handle this.*/
+ 			/*
+ 				IOT with 3COM 3CRWE454G72, Mode : WL-525 : According to 802.11i spec, actually we don't need to check the peerKeyInfo.Secure == 0 form peer RootAP
+@@ -7609,18 +7932,29 @@ static VOID WpaEAPOLKeyAction(
+ 					PeerGroupMsg1Action(pAd, pEntry, &pEntry->SecConfig, Elem);
+ 			}
+ 		} else {
++			/* Enforce Authenticator role: ApCli Peer-AP cannot trigger AP handlers. */
++			if (!IS_ENTRY_CLIENT(pEntry))
++				return;
+ 			/* The frame is snet by Supplicant.So the Authenticator side shall handle this. */
+ #ifdef CONFIG_AP_SUPPORT
+ 			if ((peerKeyInfo.KeyMic == 1) && (peerKeyInfo.Request == 1)
+ 				&& (peerKeyInfo.Error == 1)) {
+-				/* The Supplicant uses a single Michael MIC Failure Report frame */
+-				/* to report a MIC failure event to the Authenticator. */
+-				/* A Michael MIC Failure Report is an EAPOL-Key frame with */
+-				/* the following Key Information field bits set to 1: */
+-				/* MIC bit, Error bit, Request bit, Secure bit.*/
+-				MTWF_DBG(pAd, DBG_CAT_SEC, CATSEC_KEY, DBG_LVL_ERROR,
+-					"Received an Michael MIC Failure Report, active countermeasure\n");
+-				RTMP_HANDLE_COUNTER_MEASURE(pAd, pEntry);
++				/*
++				 * Only invoke TKIP countermeasures on encrypted TKIP sessions whose
++				 * EAPOL-Key MIC has been verified.
++				 */
++				if ((IS_CIPHER_TKIP_Entry(pEntry) ||
++				     IS_CIPHER_TKIP(pEntry->wdev->SecConfig.GroupCipher)) &&
++				    (pHeader->FC.Wep == 1) &&
++				    WpaMessageSanity(pAd, pEapol_packet,
++						     Elem->MsgLen - hdr_len - LENGTH_802_1_H,
++						     EAPOL_GROUP_MSG_2,
++						     &pEntry->SecConfig, pEntry,
++						     pEntry->SecConfig.PTK)) {
++					MTWF_DBG(pAd, DBG_CAT_SEC, CATSEC_KEY, DBG_LVL_ERROR,
++						"Received verified Michael MIC Failure Report, active countermeasure\n");
++					RTMP_HANDLE_COUNTER_MEASURE(pAd, pEntry);
++				}
+ 			} else
+ #endif /* CONFIG_AP_SUPPORT */
+ {
+@@ -7642,10 +7976,13 @@ static VOID WpaEAPOLKeyAction(
+ 					UINT8 mic_len = LEN_KEY_DESC_MIC;
+ 					UINT8 *key_data_len_ptr = NULL;
+ 
+-					if (IS_AKM_SHA384(pEntry->SecConfig.AKMMap))
++					if (IS_AKM_SHA384(pEntry->SecConfig.AKMMap) ||
++					    (pEntry->SecConfig.key_deri_alg == SEC_KEY_DERI_SHA384))
+ 						mic_len = LEN_KEY_DESC_MIC_SHA384;
+ 
+-					key_data_len_ptr = pEapol_packet->KeyDesc.KeyMicAndData + mic_len;
++					key_data_len_ptr = eapol_key_mic_data(pEapol_packet) + mic_len;
++					if ((key_data_len_ptr + 2) > (Elem->Msg + Elem->MsgLen))
++						return;
+ 
+ 					if (CONV_ARRARY_TO_UINT16(key_data_len_ptr) == 0)
+ 						PeerPairMsg4Action(pAd, pEntry, &pEntry->SecConfig, Elem);
+@@ -7747,6 +8084,7 @@ static VOID wpa_2way_action(
+ 	if (sec_config->Handshake.GTKState == REKEY_NEGOTIATING)
+ 		return;
+ 
++	wpa_retry_reset(ad, pEntry, true);
+ 	sec_config->Handshake.MsgRetryCounter = 0;
+ 	sec_config->Handshake.GTKState = REKEY_NEGOTIATING;
+ 	WPABuildGroupMsg1(ad, sec_config, pEntry);
+@@ -7769,19 +8107,33 @@ VOID WPAStartFor2WayExec(
+ 
+ 
+ 
+-static VOID WpaEAPOLRetryAction(
+-	IN PRTMP_ADAPTER pAd,
+-	IN MLME_QUEUE_ELEM * Elem)
++static bool wpa_retry_current(const struct wpa_retry_event *event,
++	PHANDSHAKE_PROFILE hs, u16 wcid, u32 allocation)
++{
++	if (event->wcid != wcid || event->allocation != allocation ||
++	    event->msg != hs->MsgType || event->retries != hs->MsgRetryCounter ||
++	    !NdisEqualMemory(event->replay, hs->ReplayCounter, sizeof(event->replay)))
++		return false;
++	switch (hs->MsgType) {
++	case EAPOL_PAIR_MSG_1:
++		return hs->WpaState == AS_PTKSTART;
++	case EAPOL_PAIR_MSG_3:
++		return hs->WpaState == AS_PTKINIT_NEGOTIATING;
++	case EAPOL_GROUP_MSG_1:
++		return hs->GTKState == REKEY_NEGOTIATING;
++	default:
++		return false;
++	}
++}
++
++static void wpa_dispatch_retry(RTMP_ADAPTER *pAd, struct wifi_dev *wdev,
++	struct wpa_retry_event event)
+ {
+ 	MAC_TABLE_ENTRY *pEntry = NULL;
+ 	UCHAR retryLimit;
+-	struct wifi_dev *wdev;
+-	struct wifi_dev_ops *ops;
++	struct wifi_dev_ops *ops = wdev->wdev_ops;
+ 
+-	wdev = Elem->wdev;
+-	ops = wdev->wdev_ops;
+-
+-	ops->mac_entry_lookup(pAd, Elem->Msg, Elem->wdev, &pEntry);
++	ops->mac_entry_lookup(pAd, event.addr, wdev, &pEntry);
+ 
+ 	MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_WPA, DBG_LVL_INFO,
+ 		"===>\n");
+@@ -7792,14 +8144,14 @@ static VOID WpaEAPOLRetryAction(
+ 
+ 		MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_WPA, DBG_LVL_INFO,
+ 				"===> STA"MACSTR"), WpaState=%d,  MsgType=%d\n",
+-				MAC2STR(Elem->Msg), pHandshake->WpaState, pHandshake->MsgType);
++				MAC2STR(event.addr), pHandshake->WpaState, pHandshake->MsgType);
+ 
+-		if ((pHandshake->MsgType == EAPOL_PAIR_MSG_1 && pHandshake->WpaState >= AS_PTKINIT_NEGOTIATING)
+-			|| (pHandshake->MsgType == EAPOL_PAIR_MSG_3 && pHandshake->WpaState >= AS_PTKINITDONE)) {
++		if (pEntry->wdev != wdev || pEntry->pAd != pAd ||
++		    pEntry->EntryDelState == ENTRY_STATE_SYNC ||
++		    !wpa_retry_current(&event, pHandshake, pEntry->wcid,
++				       sta_allocation_id(sta_domain(pAd), pEntry->wcid)) ||
++		    !retry_claim(sta_domain(pAd), &event))
+ 			return;
+-		}
+-
+-		pHandshake->MsgRetryCounter++;
+ 
+ 		if (IS_AKM_PSK(pSecConfig->AKMMap) || IS_AKM_1X(pSecConfig->AKMMap)) {
+ 			if (pHandshake->MsgType == EAPOL_PAIR_MSG_1) {
+@@ -7813,7 +8165,14 @@ static VOID WpaEAPOLRetryAction(
+ 				else
+ #endif /* CONFIG_MAP_SUPPORT */
+ 					retryLimit = PEER_MSG1_RETRY_LIMIT;
+-				if (pHandshake->MsgRetryCounter > retryLimit) {
++#ifdef DOT11_EHT_BE
++				/* One extra M1 opportunity for AP MLO. Preserve the larger MAP budget. */
++				if (IS_ENTRY_MLO(pEntry) && wdev->wdev_type == WDEV_TYPE_AP &&
++				    retryLimit == PEER_MSG1_RETRY_LIMIT)
++					retryLimit++;
++#endif
++				if (pHandshake->MsgRetryCounter >= retryLimit) {
++					STA_WPA_TRACE(pAd, pEntry, ST_TIMEOUT1, retryLimit, pHandshake);
+ 					pHandshake->WpaState = AS_INITIALIZE;
+ 					pHandshake->GTKState = REKEY_FAILURE;
+ 					/* send wireless event - for pairwise key handshaking timeout */
+@@ -7832,12 +8191,15 @@ static VOID WpaEAPOLRetryAction(
+ #endif
+ 				} else {
+ #ifndef RT_CFG80211_SUPPORT
++					pHandshake->MsgRetryCounter++;
++					STA_WPA_TRACE(pAd, pEntry, ST_RETRY, 0, pHandshake);
+ 					WPABuildPairMsg1(pAd, &pEntry->SecConfig, pEntry);
+ #endif /* RT_CFG80211_SUPPORT */
+ 					MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_WPA, DBG_LVL_INFO, "ReTry MSG1 of 4-way Handshake, Counter=%d\n", pHandshake->MsgRetryCounter);
+ 				}
+ 			} else if (pHandshake->MsgType == EAPOL_PAIR_MSG_3) {
+-				if (pHandshake->MsgRetryCounter > PEER_MSG3_RETRY_LIMIT) {
++				if (pHandshake->MsgRetryCounter >= PEER_MSG3_RETRY_LIMIT) {
++					STA_WPA_TRACE(pAd, pEntry, ST_TIMEOUT3, PEER_MSG3_RETRY_LIMIT, pHandshake);
+ 					pHandshake->WpaState = AS_INITIALIZE;
+ 					pHandshake->GTKState = REKEY_FAILURE;
+ 					/* send wireless event - for pairwise key handshaking timeout */
+@@ -7852,14 +8214,18 @@ static VOID WpaEAPOLRetryAction(
+ 									REASON_4_WAY_TIMEOUT, 0, REASON_4_WAY_TIMEOUT);
+ #endif
+ 				} else {
++					pHandshake->MsgRetryCounter++;
++					STA_WPA_TRACE(pAd, pEntry, ST_RETRY, 0, pHandshake);
+ 					WPABuildPairMsg3(pAd, &pEntry->SecConfig, pEntry);
+ 					MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_WPA, DBG_LVL_INFO, "ReTry MSG3 of 4-way Handshake, Counter = %d\n", pHandshake->MsgRetryCounter);
+ 				}
+ 			} else if (pHandshake->MsgType == EAPOL_GROUP_MSG_1) {
+-				if (pHandshake->MsgRetryCounter > GROUP_MSG1_RETRY_LIMIT) {
++				if (pHandshake->MsgRetryCounter >= GROUP_MSG1_RETRY_LIMIT) {
+ 					pHandshake->GTKState = REKEY_FAILURE;
+ 					MTWF_DBG(pAd, DBG_CAT_SEC, CATSEC_WPA, DBG_LVL_ERROR, "Group rekey timeout from "MACSTR"\n", MAC2STR(pHandshake->SAddr));
+ 				} else {
++					pHandshake->MsgRetryCounter++;
++					STA_WPA_TRACE(pAd, pEntry, ST_RETRY, 0, pHandshake);
+ 					WPABuildGroupMsg1(pAd, &pEntry->SecConfig, pEntry);
+ 					MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_WPA, DBG_LVL_INFO, "ReTry MSG1 of 2-way Handshake, Counter = %d\n", pHandshake->MsgRetryCounter);
+ 				}
+@@ -7869,6 +8235,57 @@ static VOID WpaEAPOLRetryAction(
+ }
+ 
+ 
++static VOID WpaEAPOLRetryAction(
++	IN PRTMP_ADAPTER pAd,
++	IN MLME_QUEUE_ELEM * Elem)
++{
++	struct wpa_retry_event event;
++
++	if (!Elem->wdev || Elem->MsgLen != sizeof(event))
++		return;
++	memcpy(&event, Elem->Msg, sizeof(event));
++	wpa_dispatch_retry(pAd, Elem->wdev, event);
++}
++
++/* Queue pressure must not strand a one-shot timer. The same MLME thread
++ * consumes at most one deferred arm per row, after servicing queued frames.
++ */
++void wpa_retry_drain(RTMP_ADAPTER *ad)
++{
++	unsigned int dev = sta_domain(ad);
++	unsigned long flags;
++	u16 id;
++
++	if (dev >= ARRAY_SIZE(retry_waiting) || !READ_ONCE(retry_waiting[dev]))
++		return;
++	spin_lock_irqsave(&wpa_retry_lock, flags);
++	WRITE_ONCE(retry_waiting[dev], false);
++	spin_unlock_irqrestore(&wpa_retry_lock, flags);
++	for (id = 1; id < MAX_LEN_OF_MAC_TABLE; id++) {
++		struct wpa_retry_slot *slot = &retry_slots[dev][id];
++		struct wpa_retry_event event;
++		struct wifi_dev *wdev;
++		MAC_TABLE_ENTRY *entry;
++
++		spin_lock_irqsave(&wpa_retry_lock, flags);
++		if (slot->phase != RETRY_DEFERRED) {
++			spin_unlock_irqrestore(&wpa_retry_lock, flags);
++			continue;
++		}
++		event = slot->event;
++		slot->phase = RETRY_POSTED;
++		spin_unlock_irqrestore(&wpa_retry_lock, flags);
++		if (!VALID_UCAST_ENTRY_WCID(ad, id) ||
++		    event.allocation != sta_allocation_id(dev, id))
++			continue;
++		entry = entry_get(ad, id);
++		wdev = entry->wdev;
++		if (entry->pAd == ad && wdev && wdev->if_up_down_state &&
++		    !RTMP_TEST_FLAG(ad, fRTMP_ADAPTER_HALT_IN_PROGRESS | fRTMP_ADAPTER_NIC_NOT_EXIST))
++			wpa_dispatch_retry(ad, wdev, event);
++	}
++}
++
+ VOID WPAHandshakeMsgRetryExec(
+ 	IN PVOID SystemSpecific1,
+ 	IN PVOID FunctionContext,
+@@ -7876,10 +8293,34 @@ VOID WPAHandshakeMsgRetryExec(
+ 	IN PVOID SystemSpecific3)
+ {
+ 	MAC_TABLE_ENTRY *pEntry = (MAC_TABLE_ENTRY *)FunctionContext;
+-	struct _RTMP_ADAPTER *ad = (struct _RTMP_ADAPTER *) pEntry->pAd;
++	struct _RTMP_ADAPTER *ad;
++	struct wpa_retry_event event;
++	struct wpa_retry_slot *slot;
++	unsigned long flags;
+ 
+-	MlmeEnqueueWithWdev(ad, WPA_STATE_MACHINE, MT2_EAPOLRetry, MAC_ADDR_LEN,
+-		&pEntry->Addr, 0, pEntry->wdev, FALSE, NULL);
++	if (!pEntry || !pEntry->pAd || !pEntry->wdev)
++		return;
++	ad = pEntry->pAd;
++	slot = retry_slot(sta_domain(ad), pEntry->wcid);
++	spin_lock_irqsave(&wpa_retry_lock, flags);
++	if (!slot || slot->phase != RETRY_ARMED || time_before(jiffies, slot->due) ||
++	    slot->event.allocation != sta_allocation_id(sta_domain(ad), pEntry->wcid)) {
++		spin_unlock_irqrestore(&wpa_retry_lock, flags);
++		return;
++	}
++	event = slot->event;
++	slot->phase = RETRY_POSTED;
++	spin_unlock_irqrestore(&wpa_retry_lock, flags);
++	if (!MlmeEnqueueWithWdev(ad, WPA_STATE_MACHINE, MT2_EAPOLRetry, sizeof(event),
++				&event, 0, pEntry->wdev, FALSE, NULL)) {
++		spin_lock_irqsave(&wpa_retry_lock, flags);
++		if (retry_matches(slot, &event)) {
++			slot->phase = RETRY_DEFERRED;
++			WRITE_ONCE(retry_waiting[sta_domain(ad)], true);
++		}
++		spin_unlock_irqrestore(&wpa_retry_lock, flags);
++		STA_TRACE(ad, event.wcid, ST_RETRY_DEFER, event.serial, U16_MAX, U8_MAX);
++	}
+ 	RTMP_MLME_HANDLER(ad);
+ }
+ #endif /* RT_CFG80211_SUPPORT */
+diff --git a/mt_wifi/common/security/crypt_biginteger.c b/mt_wifi/common/security/crypt_biginteger.c
+--- a/mt_wifi/common/security/crypt_biginteger.c
++++ b/mt_wifi/common/security/crypt_biginteger.c
+@@ -17,6 +17,8 @@
+ #include "rt_config.h"
+ #ifdef LINUX
+ #include <linux/time.h>
++#include <linux/random.h>
++#include <linux/string.h>
+ #endif
+ 
+ 
+@@ -319,34 +321,9 @@ VOID BigInteger_Print (
+ 	DEBUGPRINT("\n\n");
+ }
+ 
+-static UCHAR randombyte(void)
+-{
+-	ULONG i;
+-	UCHAR R = 0, Result;
+-	static ULONG ShiftReg;
+-
+-	if (ShiftReg == 0)
+-		NdisGetSystemUpTime((ULONG *)&ShiftReg);
+-
+-	for (i = 0; i < 8; i++) {
+-		if (ShiftReg & 0x00000001) {
+-			ShiftReg = ((ShiftReg ^ LFSR_MASK) >> 1) | 0x80000000;
+-			Result = 1;
+-		} else {
+-			ShiftReg = ShiftReg >> 1;
+-			Result = 0;
+-		}
+-
+-		R = (R << 1) | Result;
+-	}
+-
+-	return R;
+-}
+-
+ INT BigInteger_rand_range(IN BIG_INTEGER * range, INOUT BIG_INTEGER * r)
+ {
+ 	UINT8 *rand = NULL;
+-	UINT32 i;
+ 	UINT32 iter = 0;
+ 	UINT32 range_len = 0;
+ 	BIG_INTEGER *rand_bi = NULL;
+@@ -355,6 +332,9 @@ INT BigInteger_rand_range(IN BIG_INTEGER * range, INOUT BIG_INTEGER * r)
+ 		return 0;
+ 
+ 	range_len = BigInteger_getlen(range);
++	if (range_len == 0)
++		return 0;
++
+ 	os_alloc_mem(NULL, (UCHAR **)&rand, range_len);
+ 	if (!rand) {
+ 		DEBUGPRINT("==> %s(), fail\n", __func__);
+@@ -362,10 +342,7 @@ INT BigInteger_rand_range(IN BIG_INTEGER * range, INOUT BIG_INTEGER * r)
+ 	}
+ 
+ 	for (iter = 0; iter < 100; iter++) {
+-		for (i = 0; i < range_len; i++)
+-			rand[i] = randombyte();
+-
+-		hex_dump_with_lvl("rand:", (char *)rand, range_len, DBG_LVL_DEBUG);
++		get_random_bytes(rand, range_len);
+ 		BigInteger_Bin2BI(rand, range_len, &rand_bi);
+ 		if (BigInteger_is_zero(rand_bi)
+ 			|| BigInteger_is_one(rand_bi)
+@@ -374,12 +351,14 @@ INT BigInteger_rand_range(IN BIG_INTEGER * range, INOUT BIG_INTEGER * r)
+ 		} else {
+ 			BigInteger_Copy(rand_bi, &r);
+ 			BigInteger_Free(&rand_bi);
++			memzero_explicit(rand, range_len);
+ 			os_free_mem(rand);
+ 			return 1;
+ 		}
+ 	}
+ 
+ 	BigInteger_Free(&rand_bi);
++	memzero_explicit(rand, range_len);
+ 	os_free_mem(rand);
+ 	return 0;
+ 
+diff --git a/mt_wifi/common/security/mlo_sec.c b/mt_wifi/common/security/mlo_sec.c
+--- a/mt_wifi/common/security/mlo_sec.c
++++ b/mt_wifi/common/security/mlo_sec.c
+@@ -32,13 +32,15 @@ u8 *build_mlo_link_kde(
+ 
+ 	sae_group = &entry->wdev->SecConfig;
+ 
+-	buf[len] = sae_group->RSNE_EID[1][0];
+-	len += 1;
+-	buf[len] = sae_group->BCN_RSNE_Len[1];
+-	len += 1;
+-
+-	NdisMoveMemory(buf + len, &sae_group->BCN_RSNE_Content[1][0], sae_group->BCN_RSNE_Len[1]);
+-	len += sae_group->BCN_RSNE_Len[1];
++	if (sae_group->BCN_RSNE_Len[1]) {
++		buf[len] = sae_group->RSNE_EID[1][0];
++		len += 1;
++		buf[len] = sae_group->BCN_RSNE_Len[1];
++		len += 1;
++		NdisMoveMemory(buf + len, &sae_group->BCN_RSNE_Content[1][0],
++			       sae_group->BCN_RSNE_Len[1]);
++		len += sae_group->BCN_RSNE_Len[1];
++	}
+ 
+ 	rsnxe_len = build_rsnxe_ie(entry->wdev, sae_group, buf + len);
+ 	len += rsnxe_len;
+@@ -99,7 +101,11 @@ int parse_mlo_link_kde(
+ 		if (!is_rsnxe_existed)
+ 			*rsnxe = NULL;
+ 		else if (is_rsne_existed) {
+-			eid = (EID_STRUCT *)buf + 1 + MAC_ADDR_LEN;
++			if (buf_len < (1 + MAC_ADDR_LEN + 2))
++				return -1;
++			eid = (EID_STRUCT *)(buf + 1 + MAC_ADDR_LEN);
++			if (buf_len < (1 + MAC_ADDR_LEN + 2 + (u32)eid->Len))
++				return -1;
+ 			*rsnxe = buf + 1 + MAC_ADDR_LEN + eid->Len + 2;
+ 		} else
+ 			*rsnxe = buf + 1 + MAC_ADDR_LEN;
+@@ -172,10 +178,11 @@ u8 *build_mlo_igtk_kde(
+ 	WPA_ConstructKdeHdr(KDE_MLO_IGTK, igtk_len + 9, buf);
+ 
+ 	*(buf + 6) = pmf_cfg->IGTK_KeyIdx;
++	*(buf + 7) = 0;
+ 	NdisMoveMemory(buf + 8, &pmf_cfg->IPN[idx][0], LEN_WPA_TSC);
+ 	*(buf + 14) = (link_id << 4);
+ 
+-	NdisMoveMemory(buf + 15, pmf_cfg->IGTK, igtk_len);
++	NdisMoveMemory(buf + 15, &pmf_cfg->IGTK[idx][0], igtk_len);
+ 	*offset += 15 + igtk_len;
+ 
+ 	return buf + 15 + igtk_len;
+@@ -211,12 +218,13 @@ u8 *build_mlo_bigtk_kde(
+ 	WPA_ConstructKdeHdr(KDE_MLO_BIGTK, bigtk_len + 9, buf);
+ 
+ 	*(buf + 6) = bcn_prot_cfg->bigtk_key_idx;
++	*(buf + 7) = 0;
+ 	/* Get Group TxTsc form Asic*/
+ 	AsicGetTxTsc((struct _RTMP_ADAPTER *)entry->pAd, entry->wdev, pn_type_mask, tx_tsc);
+ 	NdisMoveMemory(buf + 8, tx_tsc, LEN_WPA_TSC);
+ 	*(buf + 14) = (link_id << 4);
+ 
+-	NdisMoveMemory(buf + 15, bcn_prot_cfg->bigtk, bigtk_len);
++	NdisMoveMemory(buf + 15, &bcn_prot_cfg->bigtk[idx][0], bigtk_len);
+ 	*offset += 15 + bigtk_len;
+ 
+ 	return (buf + 15 + bigtk_len);
+diff --git a/mt_wifi/common/security/pmf/pmf.c b/mt_wifi/common/security/pmf/pmf.c
+--- a/mt_wifi/common/security/pmf/pmf.c
++++ b/mt_wifi/common/security/pmf/pmf.c
+@@ -43,7 +43,11 @@ VOID PMF_PeerAction(
+ 	IN PRTMP_ADAPTER pAd,
+ 	IN MLME_QUEUE_ELEM * Elem)
+ {
+-	UCHAR Action = Elem->Msg[LENGTH_802_11+1];
++	UCHAR Action;
++
++	if (Elem->MsgLen < LENGTH_802_11 + 2)
++		return;
++	Action = Elem->Msg[LENGTH_802_11 + 1];
+ 
+ 	MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_PMF, DBG_LVL_WARN, "[PMF] Action=%d\n", Action);
+ 
+@@ -77,6 +81,9 @@ VOID PMF_MlmeSAQueryReq(
+ 		return;
+ 	}
+ 
++	if (pEntry->pAd)
++		pAd = (PRTMP_ADAPTER)pEntry->pAd;
++
+ 	pPmfCfg = &pEntry->SecConfig.PmfCfg;
+ 
+ 	if (pPmfCfg) {
+@@ -108,9 +115,11 @@ VOID PMF_MlmeSAQueryReq(
+ 			} else
+ #endif /* APCLI_SUPPORT */
+ 			{
++				UCHAR *sa_bssid = pEntry->wdev ? pEntry->wdev->bssid :
++					pAd->ApCfg.MBSSID[pEntry->func_tb_idx].wdev.bssid;
++
+ 				MgtMacHeaderInit(pAd, &SAQReqHdr, SUBTYPE_ACTION, 0, pEntry->Addr,
+-								 pAd->ApCfg.MBSSID[pEntry->func_tb_idx].wdev.bssid,
+-								 pAd->ApCfg.MBSSID[pEntry->func_tb_idx].wdev.bssid);
++						 sa_bssid, sa_bssid);
+ 			}
+ 		}
+ #endif /* CONFIG_AP_SUPPORT */
+@@ -160,7 +169,11 @@ VOID PMF_PeerSAQueryReqAction(
+ 	IN PRTMP_ADAPTER pAd,
+ 	IN MLME_QUEUE_ELEM * Elem)
+ {
+-	UCHAR Action = Elem->Msg[LENGTH_802_11+1];
++	UCHAR Action;
++
++	if (Elem->MsgLen < LENGTH_802_11 + 4)
++		return;
++	Action = Elem->Msg[LENGTH_802_11 + 1];
+ 
+ 	if (Action == ACTION_SAQ_REQUEST) {
+ 		PMAC_TABLE_ENTRY pEntry = NULL;
+@@ -227,8 +240,12 @@ VOID PMF_PeerSAQueryReqAction(
+ 				STA_TR_ENTRY *tr_entry = NULL;
+ 
+ 				pEntry->SecConfig.wait_csa_sa_query = FALSE;
++				if (pEntry->wdev && pEntry->wdev->wdev_type == WDEV_TYPE_AP &&
++				    IS_ENTRY_CLIENT(pEntry))
++					WifiSysUpdatePortSecur(pAd, pEntry, NULL);
+ 				tr_entry = tr_entry_get(pAd, pEntry->tr_tb_idx);
+-				tr_entry->PortSecured = WPA_802_1X_PORT_SECURED;
++				if (tr_entry)
++					tr_entry->PortSecured = WPA_802_1X_PORT_SECURED;
+ 			}
+ 		}
+ 
+@@ -290,7 +307,11 @@ VOID PMF_PeerSAQueryRspAction(
+ 	IN PRTMP_ADAPTER pAd,
+ 	IN MLME_QUEUE_ELEM * Elem)
+ {
+-	UCHAR Action = Elem->Msg[LENGTH_802_11+1];
++	UCHAR Action;
++
++	if (Elem->MsgLen < LENGTH_802_11 + 4)
++		return;
++	Action = Elem->Msg[LENGTH_802_11 + 1];
+ 
+ 	if (Action == ACTION_SAQ_RESPONSE) {
+ 		PMAC_TABLE_ENTRY pEntry = NULL;
+@@ -320,9 +341,9 @@ VOID PMF_PeerSAQueryRspAction(
+ 
+ 		pPmfCfg = &pEntry->SecConfig.PmfCfg;
+ 
+-		if (pPmfCfg->UsePMFConnect == FALSE) {
++		if (pPmfCfg->UsePMFConnect == FALSE || pHeader->Hdr.FC.Wep == 0) {
+ 			MTWF_DBG(pAd, DBG_CAT_SEC, CATSEC_PMF, DBG_LVL_ERROR,
+-				"[PMF] : Entry is not PMF capable, STA("MACSTR")\n",
++				"[PMF] : Unprotected or non-PMF SAQ rsp, STA("MACSTR")\n",
+ 				 MAC2STR(pHeader->Hdr.Addr2));
+ 			return;
+ 		}
+@@ -424,7 +445,7 @@ BOOLEAN PMF_AddBIPMIC(
+ 	PPMF_CFG pPmfCfg = NULL;
+ 	UCHAR apidx = 0;
+ 	ULONG TmpLen;
+-	UCHAR res_buf[LEN_PMF_MMIE];
++	UCHAR res_buf[LEN_PMF_MMIE] = {0};
+ 	UCHAR EID, ELen;
+ 	UINT mmie_len = 0;
+ 
+@@ -508,6 +529,10 @@ BOOLEAN PMF_CalculateBIPCMAC(
+ 		return FALSE;
+ 	}
+ 
++	if (FrameLen > (MAX_MGMT_PKT_LEN - LEN_PMF_BIP_AAD_HDR)) {
++		os_free_mem(m_buf);
++		return FALSE;
++	}
+ 	/* Initialize the buffer */
+ 	NdisZeroMemory(m_buf, MAX_MGMT_PKT_LEN);
+ 	/* Construct the concatenation */
+@@ -560,6 +585,10 @@ BOOLEAN PMF_CalculateBIPGMAC(
+ 	nonce[MAC_ADDR_LEN + 4] = pIPN[1];
+ 	nonce[MAC_ADDR_LEN + 5] = pIPN[0];
+ 
++	if (FrameLen > (MAX_MGMT_PKT_LEN - LEN_PMF_BIP_AAD_HDR)) {
++		os_free_mem(m_buf);
++		return FALSE;
++	}
+ 	/* Initialize the buffer */
+ 	NdisZeroMemory(m_buf, MAX_MGMT_PKT_LEN);
+ 	/* Construct the concatenation */
+@@ -746,7 +775,12 @@ BOOLEAN PMF_ExtractIGTKKDE(
+ 	PPMF_IGTK_KDE igtk_kde_ptr;
+ 	UINT8 offset = 0;
+ 
++	if (buf_len < (2 + LEN_WPA_TSC))
++		return FALSE;
+ 	igtk_kde_ptr = (PPMF_IGTK_KDE) pBuf;
++	if (igtk_kde_ptr->KeyID[1] != 0 ||
++	    (igtk_kde_ptr->KeyID[0] != 4 && igtk_kde_ptr->KeyID[0] != 5))
++		return FALSE;
+ 	*IGTK_KeyIdx = igtk_kde_ptr->KeyID[0];
+ 	offset += 2;
+ 	NdisMoveMemory(IPN, igtk_kde_ptr->IPN, LEN_WPA_TSC);
+@@ -889,6 +923,10 @@ UINT PMF_RsnCapableValidation(
+ 				MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_PMF, DBG_LVL_ERROR, "[PMF] : PMF policy violation for case 7\n");
+ 				return MLME_ROBUST_MGMT_POLICY_VIOLATION;
+ 			}
++		} else if ((self_MFPC == FALSE) && (peer_MFPR == TRUE)) {
++			MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_PMF, DBG_LVL_ERROR,
++				 "[PMF] : Peer requires PMF while self is non-PMF\n");
++			return MLME_ROBUST_MGMT_POLICY_VIOLATION;
+ 		}
+ 
+ 		if ((self_MFPC == TRUE) && (peer_MFPC == TRUE)) {
+@@ -939,10 +977,7 @@ UINT PMF_RsnCapableValidation(
+ 	/* Group Management Cipher Suite */
+ 	if (pSecConfigEntry->PmfCfg.UsePMFConnect == TRUE) {
+ 		if (end_field < RSN_FIELD_GROUP_MGMT_CIPHER
+-			&& (IS_CIPHER_BIP_CMAC128(self_igtk_cipher)
+-				|| IS_CIPHER_BIP_CMAC256(self_igtk_cipher)
+-				|| IS_CIPHER_BIP_GMAC128(self_igtk_cipher)
+-				|| IS_CIPHER_BIP_GMAC256(self_igtk_cipher))) {
++			&& IS_CIPHER_BIP_CMAC128(self_igtk_cipher)) {
+ 			pSecConfigEntry->PmfCfg.igtk_cipher = self_igtk_cipher;
+ 			MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_PMF, DBG_LVL_NOTICE,
+ 			"[PMF] set pSecConfigEntry->PmfCfg.igtk_cipher to self_igtk_cipher\n");
+@@ -1029,12 +1064,16 @@ INT PMF_RobustFrameClassify(
+ 	case SUBTYPE_DEAUTH:
+ 		break;
+ 
++	case SUBTYPE_ACTION_NO_ACK:
++		if (!IsRx)
++			return NORMAL_FRAME;
++		fallthrough;
+ 	case SUBTYPE_ACTION: {
+-		if  ((IsRx == FALSE)
+-			 || (IsRx && (pHdr->FC.Wep == 0))) {
++		if ((IsRx == FALSE)
++			|| (IsRx && (pHdr->FC.Wep == 0))) {
+ 			if (frame_len < (octet_idx + 1))
+ 				return NORMAL_FRAME;
+-			Category = (UCHAR) (pHdr->Octet[octet_idx]);
++			Category = (UCHAR)(pHdr->Octet[octet_idx] & 0x7F);
+ 
+ 			switch (Category) {
+ 			/* Refer to IEEE 802.11w Table7-24 */
+@@ -1079,7 +1118,7 @@ INT PMF_RobustFrameClassify(
+ 	}
+ 
+ 	if (pHdr->Addr1[0] & 0x01) { /* Broadcast frame */
+-		UINT8 offset_mmie;
++		UINT16 offset_mmie;
+ 		PPMF_CFG pPmfCfg = NULL;
+ 		UINT mmie_len = 0;
+ #ifdef CONFIG_STA_SUPPORT
+@@ -1377,12 +1416,10 @@ INT PMF_EncapBIPAction(
+ 			pHdr->FC.Wep = 0;
+ 			return PMF_ENCAP_BIP_FAILURE;
+ 		} else if (IS_CIPHER_BIP_GMAC128(pPmfCfg->igtk_cipher)) {
+-			hex_dump_with_lvl("PMF IGTK", (UCHAR *)pKey, LEN_BIP128_IGTK, DBG_LVL_INFO);
+ 			hex_dump_with_lvl("PMF IPN", (UCHAR *)pMMIE->IPN, 6, DBG_LVL_INFO);
+ 			hex_dump_with_lvl("PMF AAD", (UCHAR *)aad_hdr, LEN_PMF_BIP_AAD_HDR, DBG_LVL_INFO);
+ 			PMF_CalculateBIPGMAC(pAd, pMgmtFrame, pMMIE->IPN, aad_hdr, pFrameBody, body_len, pKey, LEN_BIP128_IGTK, BIP_MIC);
+ 		} else if (IS_CIPHER_BIP_GMAC256(pPmfCfg->igtk_cipher)) {
+-			hex_dump_with_lvl("PMF IGTK", (UCHAR *)pKey, LEN_BIP256_IGTK, DBG_LVL_INFO);
+ 			hex_dump_with_lvl("PMF IPN", (UCHAR *)pMMIE->IPN, 6, DBG_LVL_INFO);
+ 			hex_dump_with_lvl("PMF AAD", (UCHAR *)aad_hdr, LEN_PMF_BIP_AAD_HDR, DBG_LVL_INFO);
+ 			PMF_CalculateBIPGMAC(pAd, pMgmtFrame, pMMIE->IPN, aad_hdr, pFrameBody, body_len, pKey, LEN_BIP256_IGTK, BIP_MIC);
+@@ -1443,7 +1480,7 @@ INT PMF_ExtractBIPAction(
+ 
+ 	if (pEntry == NULL) {
+ 		MTWF_DBG(pAd, DBG_CAT_SEC, CATSEC_PMF, DBG_LVL_ERROR, "the entry doesn't exist !\n");
+-		return PMF_STATUS_SUCCESS;
++		return PMF_EXTRACT_BIP_FAILURE;
+ 	}
+ 
+ #ifdef CONFIG_STA_SUPPORT
+@@ -1507,9 +1544,29 @@ INT PMF_ExtractBIPAction(
+ 	    the intended group of recipients and construct the MMIE (see 7.3.2.55)
+ 	    with the MIC field masked to zero and the KeyID field set to the
+ 	    corresponding IGTK KeyID value. */
++	if (pMMIE->KeyID[1] != 0 ||
++	    (pMMIE->KeyID[0] != 4 && pMMIE->KeyID[0] != 5))
++		return PMF_EXTRACT_BIP_FAILURE;
+ 	if (pMMIE->KeyID[0] == 5)
+ 		idx = 1;
+ 
++	/* Reject stale BIP IPN replay (little-endian 48-bit counter). */
++	{
++		INT k;
++		BOOLEAN replay = TRUE;
++
++		for (k = LEN_WPA_TSC - 1; k >= 0; k--) {
++			if (pMMIE->IPN[k] > pPmfCfg->IPN[idx][k]) {
++				replay = FALSE;
++				break;
++			}
++			if (pMMIE->IPN[k] < pPmfCfg->IPN[idx][k])
++				break;
++		}
++		if (replay)
++			return PMF_EXTRACT_BIP_FAILURE;
++	}
++
+ 	pKey = &pPmfCfg->IGTK[idx][0];
+ 	/* store the MIC value of the received frame */
+ 	NdisMoveMemory(rcvd_mic, pMMIE->MIC, pmf_bip_mic_len);
+@@ -1532,13 +1589,11 @@ INT PMF_ExtractBIPAction(
+ 				"[PMF] : HW check and no need to check\n");
+ 			return PMF_STATUS_SUCCESS;
+ 		} else if (IS_CIPHER_BIP_GMAC128(pPmfCfg->igtk_cipher)) {
+-			hex_dump_with_lvl("PMF IGTK", (UCHAR *)pKey, LEN_BIP128_IGTK, DBG_LVL_INFO);
+ 			hex_dump_with_lvl("PMF IPN", (UCHAR *)pMMIE->IPN, 6, DBG_LVL_INFO);
+ 			hex_dump_with_lvl("PMF AAD", (UCHAR *)aad_hdr, LEN_PMF_BIP_AAD_HDR, DBG_LVL_INFO);
+ 			PMF_CalculateBIPGMAC(pAd, pMgmtFrame, pMMIE->IPN, aad_hdr,
+ 				pMgmtFrame + LENGTH_802_11, body_len, pKey, LEN_BIP128_IGTK, cal_mic);
+ 		} else if (IS_CIPHER_BIP_GMAC256(pPmfCfg->igtk_cipher)) {
+-			hex_dump_with_lvl("PMF IGTK", (UCHAR *)pKey, LEN_BIP256_IGTK, DBG_LVL_INFO);
+ 			hex_dump_with_lvl("PMF IPN", (UCHAR *)pMMIE->IPN, 6, DBG_LVL_INFO);
+ 			hex_dump_with_lvl("PMF AAD", (UCHAR *)aad_hdr, LEN_PMF_BIP_AAD_HDR, DBG_LVL_INFO);
+ 			PMF_CalculateBIPGMAC(pAd, pMgmtFrame, pMMIE->IPN, aad_hdr,
+@@ -1558,6 +1613,7 @@ INT PMF_ExtractBIPAction(
+ 		return PMF_EXTRACT_BIP_FAILURE;
+ 	}
+ 
++	NdisMoveMemory(&pPmfCfg->IPN[idx][0], pMMIE->IPN, LEN_WPA_TSC);
+ 	return PMF_STATUS_SUCCESS;
+ }
+ #endif /* SOFT_ENCRYPT || SOFT_BIP_GMAC */
+@@ -1644,8 +1700,8 @@ int mac_table_delete_callback_pmf_deauth(
+ 	}
+ 	callback_arg = arg;
+ 	if (txs_info->txs_sts == TXS_STS_OK) {
+-		ret =  MacTableDeleteEntry(callback_arg->pAd, callback_arg->pEntry->wcid,
+-				callback_arg->pInfo->addr);
++		ret =  MacTableDeleteEntry(callback_arg->pAd, callback_arg->wcid,
++				callback_arg->addr);
+ 		if (!ret) {
+ 			ret = -EBUSY;
+ 			goto err2;
+@@ -1654,16 +1710,16 @@ int mac_table_delete_callback_pmf_deauth(
+ 		MTWF_DBG(NULL, DBG_CAT_MLME, CATMLME_AUTH, DBG_LVL_ERROR,
+ 				"TXS_STS_NG\n");
+ 		/* Remove MacEntry when TXS_STS_NG */
+-		MacTableDeleteEntry(callback_arg->pAd, callback_arg->pEntry->wcid,
+-			callback_arg->pInfo->addr);
++		MacTableDeleteEntry(callback_arg->pAd, callback_arg->wcid,
++			callback_arg->addr);
+ 		ret = -EINVAL;
+ 		goto err2;
+ 	} else if (txs_info->txs_sts == TXS_STS_TO) {
+ 		MTWF_DBG(NULL, DBG_CAT_MLME, CATMLME_AUTH, DBG_LVL_ERROR,
+ 				"TXS_STS_TO\n");
+ 		/* Remove MacEntry when TXS_STS_TO */
+-		MacTableDeleteEntry(callback_arg->pAd, callback_arg->pEntry->wcid,
+-			callback_arg->pInfo->addr);
++		MacTableDeleteEntry(callback_arg->pAd, callback_arg->wcid,
++			callback_arg->addr);
+ 		ret = -EINVAL;
+ 		goto err2;
+ 	}
+@@ -1804,10 +1860,21 @@ BOOLEAN PMF_PerformRxFrameAction(RTMP_ADAPTER *pAd, struct _RX_BLK *pRxBlk)
+ 	STA_TR_ENTRY *tr_entry = NULL;
+ 	FRAME_CONTROL *FC = (FRAME_CONTROL *)pRxBlk->FC;
+ 	PHEADER_802_11 pHdr = (HEADER_802_11 *)pRxBlk->FC;
+-	UCHAR Category = (UCHAR) (pHdr->Octet[(pHdr->FC.Order ? 4 : 0)]);
++	UCHAR Category = 0;
+ 
+ 	pMgmtFrame = (PUCHAR)FC;
+ 	mgmt_len = pRxBlk->MPDUtotalByteCnt;
++	if (mgmt_len < LENGTH_802_11)
++		return FALSE;
++	if ((FC->Type == FC_TYPE_MGMT) &&
++	    ((FC->SubType == SUBTYPE_ACTION) ||
++	     (FC->SubType == SUBTYPE_ACTION_NO_ACK))) {
++		UINT min_len = LENGTH_802_11 + (pHdr->FC.Order ? 5 : 1);
++
++		if (mgmt_len < min_len)
++			return FALSE;
++		Category = (UCHAR)(pHdr->Octet[(pHdr->FC.Order ? 4 : 0)] & 0x7F);
++	}
+ 
+ 	if (VALID_UCAST_ENTRY_WCID(pAd, pRxBlk->wcid)) {
+ 		pEntry = entry_get(pAd, pRxBlk->wcid);
+@@ -1850,6 +1917,9 @@ BOOLEAN PMF_PerformRxFrameAction(RTMP_ADAPTER *pAd, struct _RX_BLK *pRxBlk)
+ 			break;
+ 
+ 		case NOT_ROBUST_GROUP_FRAME:
++			if (pEntry && IS_ENTRY_CLIENT(pEntry) &&
++			    (pEntry->SecConfig.PmfCfg.UsePMFConnect == TRUE))
++				return FALSE;
+ #ifdef APCLI_SUPPORT
+ 
+ 			/* H/W Decrypt case won't fall into below case */
+@@ -1863,13 +1933,6 @@ BOOLEAN PMF_PerformRxFrameAction(RTMP_ADAPTER *pAd, struct _RX_BLK *pRxBlk)
+ 
+ 		case NOT_ROBUST_UNICAST_FRAME:
+ 
+-			if (pEntry && IS_AKM_WPA2PSK(pEntry->SecConfig.AKMMap)) {
+-				MTWF_DBG(pAd, DBG_CAT_SEC, CATSEC_PMF, DBG_LVL_INFO,
+-					"[PMF] : NOT_ROBUST_UNICAST_FRAME, FC->SubType=%d Category %u (wcid=%d)\n",
+-					FC->SubType, Category, pRxBlk->wcid);
+-				return FALSE;
+-			}
+-
+ 			if (pEntry) {
+ 				if (((FC->SubType == SUBTYPE_DISASSOC) || (FC->SubType == SUBTYPE_DEAUTH))
+ 					&& (pEntry->SecConfig.PmfCfg.UsePMFConnect == TRUE) && (tr_entry)
+@@ -2076,7 +2139,7 @@ INT Set_PMF_Config(
+ 		/*set pmf capable*/
+ 		if (config_bitmap & BIT(0)) {
+ 			pAd->ApCfg.MBSSID[apidx].wdev.SecConfig.PmfCfg.Desired_MFPC = pmf_capable;
+-			MTWF_DBG(pAd, DBG_CAT_SEC, CATSEC_PMF, DBG_LVL_ERROR,
++			MTWF_DBG(pAd, DBG_CAT_SEC, CATSEC_PMF, DBG_LVL_INFO,
+ 				"[PMF] :: apidx=%d, Desired MFPC=%d\n",
+ 				apidx, pAd->ApCfg.MBSSID[apidx].wdev.SecConfig.PmfCfg.Desired_MFPC);
+ 		}
+@@ -2174,7 +2237,7 @@ INT Set_PMFMFPC_Proc(
+ 		else
+ 			pAd->ApCfg.MBSSID[apidx].wdev.SecConfig.PmfCfg.Desired_MFPC = FALSE;
+ 
+-		MTWF_DBG(pAd, DBG_CAT_SEC, CATSEC_PMF, DBG_LVL_ERROR, "[PMF] :: apidx=%d, Desired MFPC=%d\n"
++		MTWF_DBG(pAd, DBG_CAT_SEC, CATSEC_PMF, DBG_LVL_INFO, "[PMF] :: apidx=%d, Desired MFPC=%d\n"
+ 				 , apidx, pAd->ApCfg.MBSSID[apidx].wdev.SecConfig.PmfCfg.Desired_MFPC);
+ 	}
+ #endif /* CONFIG_AP_SUPPORT */
+@@ -2528,7 +2591,10 @@ INT Set_ApCliPMFMFPC_Proc(
+ #ifdef DPP_SUPPORT
+ 		|| IS_AKM_DPP_Entry(wdev)
+ #endif /* DPP_SUPPORT */
+-		) && IS_CIPHER_AES_Entry(wdev)) {
++		) && (IS_CIPHER_CCMP128(wdev->SecConfig.PairwiseCipher) ||
++		      IS_CIPHER_CCMP256(wdev->SecConfig.PairwiseCipher) ||
++		      IS_CIPHER_GCMP128(wdev->SecConfig.PairwiseCipher) ||
++		      IS_CIPHER_GCMP256(wdev->SecConfig.PairwiseCipher))) {
+ 		pPmfCfg->PMFSHA256 = pPmfCfg->Desired_PMFSHA256;
+ 
+ 		if (pPmfCfg->Desired_MFPC) {
+@@ -2542,7 +2608,7 @@ INT Set_ApCliPMFMFPC_Proc(
+ 		MTWF_DBG(pAd, DBG_CAT_SEC, CATSEC_PMF, DBG_LVL_ERROR,
+ 			"[PMF]: Security is not WPA2/WPA2PSK AES\n");
+ 
+-	MTWF_DBG(pAd, DBG_CAT_SEC, CATSEC_PMF, DBG_LVL_ERROR,
++	MTWF_DBG(pAd, DBG_CAT_SEC, CATSEC_PMF, DBG_LVL_INFO,
+ 		"[PMF]: MFPC=%d, MFPR=%d, SHA256=%d\n",
+ 		pPmfCfg->MFPC, pPmfCfg->MFPR, pPmfCfg->PMFSHA256);
+ 	return TRUE;
+@@ -2592,7 +2658,10 @@ INT Set_ApCliPMFMFPR_Proc(
+ 	if ((IS_AKM_WPA2_Entry(wdev) || IS_AKM_WPA2PSK_Entry(wdev)
+ 		|| IS_AKM_WPA3PSK_Entry(wdev)
+ 		|| IS_AKM_OWE_Entry(wdev)
+-		) && IS_CIPHER_AES_Entry(wdev)) {
++		) && (IS_CIPHER_CCMP128(wdev->SecConfig.PairwiseCipher) ||
++		      IS_CIPHER_CCMP256(wdev->SecConfig.PairwiseCipher) ||
++		      IS_CIPHER_GCMP128(wdev->SecConfig.PairwiseCipher) ||
++		      IS_CIPHER_GCMP256(wdev->SecConfig.PairwiseCipher))) {
+ 		pPmfCfg->PMFSHA256 = pPmfCfg->Desired_PMFSHA256;
+ 
+ 		if (pPmfCfg->Desired_MFPC) {
+@@ -2606,7 +2675,7 @@ INT Set_ApCliPMFMFPR_Proc(
+ 		MTWF_DBG(pAd, DBG_CAT_SEC, CATSEC_PMF, DBG_LVL_ERROR,
+ 			"[PMF]: Security is not WPA2/WPA2PSK AES\n");
+ 
+-	MTWF_DBG(pAd, DBG_CAT_SEC, CATSEC_PMF, DBG_LVL_ERROR,
++	MTWF_DBG(pAd, DBG_CAT_SEC, CATSEC_PMF, DBG_LVL_INFO,
+ 		"[PMF]: MFPC=%d, MFPR=%d, SHA256=%d\n",
+ 		pPmfCfg->MFPC, pPmfCfg->MFPR, pPmfCfg->PMFSHA256);
+ 	return TRUE;
+@@ -2717,8 +2786,6 @@ VOID insert_bigtk_kde(
+ 	OUT PULONG pFrameLen)
+ {
+ 	insert_igtk_kde(pAd, apidx, KDE_BIGTK, pFrameBuf, pFrameLen);
+-	hex_dump_with_cat_and_lvl("bigtk kde", pFrameBuf,
+-		LEN_KDE_HDR + 8 + LEN_BIP128_IGTK, DBG_CAT_SEC, CATSEC_BCNPROT, DBG_LVL_INFO); /* todo: change to trace*/
+ }
+ 
+ UCHAR get_bigtk_table_idx(struct bcn_protection_cfg *bcn_prot_cfg)
+diff --git a/mt_wifi/common/security/wpa3/bn_lib.c b/mt_wifi/common/security/wpa3/bn_lib.c
+--- a/mt_wifi/common/security/wpa3/bn_lib.c
++++ b/mt_wifi/common/security/wpa3/bn_lib.c
+@@ -6378,27 +6378,10 @@ end:
+ 
+ static UCHAR randombyte(void)
+ {
+-	ULONG i;
+-	UCHAR R, Result;
+-	static ULONG ShiftReg;
+-	R = 0;
+-
+-	if (ShiftReg == 0)
+-		NdisGetSystemUpTime((ULONG *)&ShiftReg);
+-
+-	for (i = 0; i < 8; i++) {
+-		if (ShiftReg & 0x00000001) {
+-			ShiftReg = ((ShiftReg ^ LFSR_MASK) >> 1) | 0x80000000;
+-			Result = 1;
+-		} else {
+-			ShiftReg = ShiftReg >> 1;
+-			Result = 0;
+-		}
+-
+-		R = (R << 1) | Result;
+-	}
++	UCHAR val = 0;
+ 
+-	return R;
++	get_random_bytes(&val, sizeof(val));
++	return val;
+ }
+ 
+ static int bnrand(int pseudorand, BIGNUM *rnd, int bits, int top, int bottom)
+@@ -6406,7 +6389,6 @@ static int bnrand(int pseudorand, BIGNUM *rnd, int bits, int top, int bottom)
+ 	unsigned char *buf = NULL;
+ 	int ret = 0, bit, bytes, mask;
+ 	ULONG tim;
+-	UINT32 i;
+ 
+ 	if (bits == 0) {
+ 		if (top != BN_RAND_TOP_ANY || bottom != BN_RAND_BOTTOM_ANY)
+@@ -6432,8 +6414,7 @@ static int bnrand(int pseudorand, BIGNUM *rnd, int bits, int top, int bottom)
+ 	/* make a random number and set the top and bottom bits */
+ 	NdisGetSystemUpTime((ULONG *)(&tim));
+ 
+-	for (i = 0; i < bytes; i++)
+-		buf[i] = randombyte();
++	get_random_bytes(buf, bytes);
+ 
+ 	if (pseudorand == 2) {
+ 		/*
+diff --git a/mt_wifi/common/security/wpa3/ecc.c b/mt_wifi/common/security/wpa3/ecc.c
+--- a/mt_wifi/common/security/wpa3/ecc.c
++++ b/mt_wifi/common/security/wpa3/ecc.c
+@@ -217,7 +217,8 @@ VOID ecc_point_init(
+ 		os_alloc_mem(NULL, (UCHAR **)ec_point_res, sizeof(BIG_INTEGER_EC_POINT));
+ 
+ 		if (*ec_point_res == NULL) {
+-			panic("ecc_point_init alloc fail\n");
++			MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_ECC, DBG_LVL_ERROR,
++				 "ecc_point_init alloc fail\n");
+ 			return;
+ 		}
+ 
+@@ -253,7 +254,8 @@ VOID ecc_point_copy(
+ 		ecc_point_init(ec_point_res);
+ 
+ 		if (*ec_point_res == NULL) {
+-			panic("ecc_point_init alloc fail\n");
++			MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_ECC, DBG_LVL_ERROR,
++				 "ecc_point_init alloc fail\n");
+ 			return;
+ 		}
+ 	}
+@@ -1282,7 +1284,7 @@ UCHAR asn1_get_pub_key_from_sub_pub_key_info(
+ 	UINT32 len;
+ 	EC_GROUP_INFO_BI *ec_group_bi;
+ 
+-	if (asn1[0] != ASN1_TAG_SEQUENCE_ENCODING) {
++	if (!asn1 || asn1_len < 6 || asn1[0] != ASN1_TAG_SEQUENCE_ENCODING) {
+ 		fail_reason = 1;
+ 		goto Fail;
+ 	}
+@@ -1324,6 +1326,10 @@ UCHAR asn1_get_pub_key_from_sub_pub_key_info(
+ 	ec_group_bi = get_ecc_group_info_bi(*group_id);
+ 	*group_bi = ec_group_bi;
+ 
++	if (!ec_group_bi || (UINT32)(4 + asn1[3] + 4) > asn1_len) {
++		fail_reason = 6;
++		goto Fail;
++	}
+ 	c_idx = 4 + asn1[3];
+ 
+ 	if (asn1[c_idx++] != ASN1_TAG_BITSTRING_ENCODING) {
+@@ -1331,7 +1337,15 @@ UCHAR asn1_get_pub_key_from_sub_pub_key_info(
+ 		goto Fail;
+ 	}
+ 
++	if (asn1[c_idx] < 2) {
++		fail_reason = 7;
++		goto Fail;
++	}
+ 	len = asn1[c_idx++] - 2;
++	if ((UINT32)c_idx + 2 + len > asn1_len) {
++		fail_reason = 7;
++		goto Fail;
++	}
+ 
+ 	if (asn1[c_idx] != 0x0 || (asn1[c_idx + 1] != 0x2 && asn1[c_idx + 1] != 0x3)) {
+ 		fail_reason = 7;
+@@ -1347,9 +1361,18 @@ UCHAR asn1_get_pub_key_from_sub_pub_key_info(
+ 	}
+ 
+ 	ecc_point_init(pub_key);
++	if (!(*pub_key)) {
++		fail_reason = 9;
++		goto Fail;
++	}
+ 	SAE_BN_BIN2BI(asn1 + c_idx + 2, ec_group_bi->ec_group->prime_len, &((*pub_key)->x));
+ 
+-	ecc_point_find_by_x(ec_group_bi, (*pub_key)->x, &((*pub_key)->y), TRUE);
++	if (!ecc_point_find_by_x(ec_group_bi, (*pub_key)->x, &((*pub_key)->y), TRUE) ||
++	    !(*pub_key)->y) {
++		ecc_point_free(pub_key);
++		fail_reason = 10;
++		goto Fail;
++	}
+ 	if ((SAE_BN_IS_ODD((*pub_key)->y) && asn1[c_idx + 1] == 2)
+ 		|| (!SAE_BN_IS_ODD((*pub_key)->y) && asn1[c_idx + 1] == 3))
+ 		SAE_BN_MOD_SUB_QUICK(ec_group_bi->prime, (*pub_key)->y, ec_group_bi->prime, &((*pub_key)->y));
+@@ -1444,13 +1467,18 @@ UCHAR asn1_get_sig_from_ecdsa_sig_value(
+ 	UCHAR i;
+ 	UINT32 sig_len = 0;
+ 
+-	if (asn1[0] != ASN1_TAG_SEQUENCE_ENCODING) {
++	if (!asn1 || asn1_len < 6 || asn1[0] != ASN1_TAG_SEQUENCE_ENCODING) {
+ 		fail_reason = 1;
+ 		goto Fail;
+ 	}
+ 
+ 	if (asn1[1] & 0x80) {
+ 		length_bytes = asn1[1] & 0x7f;
++		if (length_bytes == 0 || length_bytes > 2 ||
++		    (UINT32)(2 + length_bytes) > asn1_len) {
++			fail_reason = 2;
++			goto Fail;
++		}
+ 
+ 		for (i = 0; i < length_bytes; i++) {
+ 			sig_len <<= 8;
+@@ -1466,19 +1494,28 @@ UCHAR asn1_get_sig_from_ecdsa_sig_value(
+ 		goto Fail;
+ 	}
+ 
+-	if (asn1[2 + length_bytes] != ASN1_TAG_INTEGER_ENCODING) {
++	if ((UINT32)(4 + length_bytes) > asn1_len ||
++	    asn1[2 + length_bytes] != ASN1_TAG_INTEGER_ENCODING) {
+ 		fail_reason = 4;
+ 		goto Fail;
+ 	}
+ 
+ 	len = asn1[3 + length_bytes];
+ 	c_idx = 4 + length_bytes;
+-	if (asn1[c_idx] == 0 && asn1[c_idx + 1] & 0x80) {
++	if (len == 0 || (UINT32)c_idx + len >= asn1_len) {
++		fail_reason = 4;
++		goto Fail;
++	}
++	if (len >= 2 && asn1[c_idx] == 0 && (asn1[c_idx + 1] & 0x80)) {
+ 		c_idx++;
+ 		len--;
+ 	}
+ 
+ 	SAE_BN_BIN2BI(asn1 + c_idx, len, sig_r);
++	if ((UINT32)c_idx + len + 2 >= asn1_len) {
++		fail_reason = 5;
++		goto Fail;
++	}
+ 	c_idx += len;
+ 
+ 	if (asn1[c_idx++] != ASN1_TAG_INTEGER_ENCODING) {
+@@ -1487,7 +1524,11 @@ UCHAR asn1_get_sig_from_ecdsa_sig_value(
+ 	}
+ 
+ 	len = asn1[c_idx++];
+-	if (asn1[c_idx] == 0 && asn1[c_idx + 1] & 0x80) {
++	if (len == 0 || (UINT32)c_idx + len > asn1_len) {
++		fail_reason = 5;
++		goto Fail;
++	}
++	if (len >= 2 && asn1[c_idx] == 0 && (asn1[c_idx + 1] & 0x80)) {
+ 		c_idx++;
+ 		len--;
+ 	}
+@@ -1578,7 +1619,7 @@ UCHAR asn1_get_private_key(
+ 		*group_id = 20;
+ 	} else if (len2 == sizeof(asn1_secp521r1_oid) &&
+ 		NdisEqualMemory(asn1 + c_idx, asn1_secp521r1_oid, len2)) {
+-		if (len != 64) {
++		if (len != 66 && len != 64) {
+ 			fail_reason = 7;
+ 			goto Fail;
+ 		}
+diff --git a/mt_wifi/common/security/wpa3/owe.c b/mt_wifi/common/security/wpa3/owe.c
+--- a/mt_wifi/common/security/wpa3/owe.c
++++ b/mt_wifi/common/security/wpa3/owe.c
+@@ -13,6 +13,18 @@ static inline UINT16 GET_LE16(const UCHAR *a)
+ 	return (a[1] << 8) | a[0];
+ }
+ 
++static UINT owe_group_public_key_len(UINT16 group)
++{
++	switch (group) {
++	case ECDH_GROUP_256:
++		return 32;
++	case ECDH_GROUP_384:
++		return 48;
++	default:
++		return 0;
++	}
++}
++
+ static UINT owe_process_peer_pubkey(OWE_INFO *owe, UCHAR *peer_pub_key, UCHAR pubkey_len)
+ {
+ 	SAE_BN *peer_pubkey_bn = NULL;
+@@ -24,17 +36,21 @@ static UINT owe_process_peer_pubkey(OWE_INFO *owe, UCHAR *peer_pub_key, UCHAR pu
+ 		ecc_point_free((BIG_INTEGER_EC_POINT **)&owe->peer_pub_key);
+ 
+ 	ecc_point_init(&peer_pub_point);
++	if (!peer_pub_point)
++		return 0;
+ 	SAE_BN_BIN2BI((UINT8 *)peer_pub_key,
+ 				pubkey_len,
+ 				&peer_pubkey_bn);
+ 
+ 	SAE_BN_COPY(peer_pubkey_bn, &peer_pub_point->x);
+ 
+-	while (peer_pub_point->y == NULL)
+-		ecc_point_find_by_x(ec_group_bi, peer_pub_point->x, &peer_pub_point->y, TRUE);
+-
+-	if (ecc_point_is_on_curve(ec_group_bi, peer_pub_point) == FALSE) {
+-		MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_OWE, DBG_LVL_ERROR, "point is not on curve\n");
++	/* Reject non-residue x coordinates instead of spinning forever. */
++	if (ecc_point_find_by_x(ec_group_bi, peer_pub_point->x, &peer_pub_point->y, TRUE) == FALSE ||
++	    peer_pub_point->y == NULL ||
++	    ecc_point_is_on_curve(ec_group_bi, peer_pub_point) == FALSE) {
++		MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_OWE, DBG_LVL_ERROR,
++			 "invalid OWE peer public key point\n");
++		ecc_point_free(&peer_pub_point);
+ 		goto err;
+ 	}
+ 	SAE_ECC_SET_Z_TO_1(peer_pub_point);
+@@ -51,27 +67,37 @@ err:
+ 
+ INT owe_calculate_secret(OWE_INFO *owe, SAE_BN **secret)
+ {
+-	BIG_INTEGER_EC_POINT *peer_pub = (BIG_INTEGER_EC_POINT *)owe->peer_pub_key;
+-	SAE_BN *priv_key = owe->priv_key;
++	BIG_INTEGER_EC_POINT *peer_pub;
++	SAE_BN *priv_key;
+ 	BIG_INTEGER_EC_POINT *secret_point = NULL;
+-	EC_GROUP_INFO_BI *ec_group_bi = (EC_GROUP_INFO_BI *)owe->group_info_bi;
++	EC_GROUP_INFO_BI *ec_group_bi;
+ 	INT ret = 0;
+ 
+-	ECC_POINT_MUL(peer_pub, priv_key, ec_group_bi, &secret_point);
+-	SAE_ECC_3D_to_2D(ec_group_bi, secret_point);
++	if (!owe || !secret)
++		return 0;
++	peer_pub = (BIG_INTEGER_EC_POINT *)owe->peer_pub_key;
++	priv_key = owe->priv_key;
++	ec_group_bi = (EC_GROUP_INFO_BI *)owe->group_info_bi;
++	if (!peer_pub || !priv_key || !ec_group_bi)
++		return 0;
+ 
+-	if (secret_point == NULL) {
++	ECC_POINT_MUL(peer_pub, priv_key, ec_group_bi, &secret_point);
++	if (!secret_point) {
+ 		MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_OWE, DBG_LVL_ERROR,
+ 			 "can't output the common secret point\n");
+-		return ret;
++		return 0;
+ 	}
++	SAE_ECC_3D_to_2D(ec_group_bi, secret_point);
++	if (!secret_point->x)
++		goto out;
+ 
+ 	SAE_BN_COPY(secret_point->x, secret);
+-
+-	if (secret_point)
+-		ecc_point_free(&secret_point);
++	if (!*secret)
++		goto out;
+ 	ret = 1;
+ 
++out:
++	ecc_point_free(&secret_point);
+ 	return ret;
+ }
+ 
+@@ -80,8 +106,8 @@ static BIG_INTEGER_EC_POINT *get_owe_pub_key(OWE_INFO *owe)
+ 	return (BIG_INTEGER_EC_POINT *)owe->pub_key;
+ }
+ 
+-static VOID owe_calculate_pmkid(OWE_INFO *owe,
+-				SAE_BN * my_pubkey,
++static INT owe_calculate_pmkid(OWE_INFO *owe,
++				SAE_BN *my_pubkey,
+ 				UCHAR *peer_pub,
+ 				UCHAR type,
+ 				UCHAR peer_pub_length,
+@@ -90,15 +116,22 @@ static VOID owe_calculate_pmkid(OWE_INFO *owe,
+ {
+ 	EC_GROUP_INFO *ec_group = NULL;
+ 	UCHAR *material = NULL;
++	UCHAR *new_pmkid = NULL;
+ 	UINT material_length = 0;
+ 	const UCHAR *_addr[2];
+ 	INT _len[2];
++	INT ret = 0;
++
++	if (!owe || !my_pubkey || !peer_pub || !pmkid)
++		return 0;
+ 
+ 	ec_group = (EC_GROUP_INFO *)owe->group_info;
++	if (!ec_group)
++		return 0;
+ 
+ 	if (os_alloc_mem(NULL, (UCHAR **)&material, ec_group->prime_len) == NDIS_STATUS_FAILURE) {
+ 		MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_OWE, DBG_LVL_ERROR,
+-				 "alloc buf for material failed...\n");
++			 "alloc buf for material failed...\n");
+ 		goto err;
+ 	}
+ 
+@@ -119,31 +152,37 @@ static VOID owe_calculate_pmkid(OWE_INFO *owe,
+ 	}
+ 
+ 	switch (group) {
+-	case ECDH_GROUP_521:
+-		break;
+ 	case ECDH_GROUP_384:
+ 		rt_sha384_vector(2, _addr, _len, pmkid);
+ 		break;
+ 	case ECDH_GROUP_256:
+-	default:
+ 		rt_sha256_vector(2, _addr, _len, pmkid);
++		break;
++	default:
++		goto err;
+ 	}
+ 
+ 	hex_dump("OWE PMKID:", pmkid, LEN_PMKID);
+ 
+-	if (owe->pmkid)
+-		os_free_mem(owe->pmkid);
+-
+-	if (os_alloc_mem(NULL, (UCHAR **)&owe->pmkid, LEN_PMKID) == NDIS_STATUS_FAILURE) {
++	if (os_alloc_mem(NULL, (UCHAR **)&new_pmkid, LEN_PMKID) == NDIS_STATUS_FAILURE) {
+ 		MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_OWE, DBG_LVL_ERROR,
+-				 "alloc pmkid failed...\n");
++			 "alloc pmkid failed...\n");
+ 		goto err;
+ 	}
+-	NdisMoveMemory(owe->pmkid, pmkid, LEN_PMKID);
++	NdisMoveMemory(new_pmkid, pmkid, LEN_PMKID);
++
++	if (owe->pmkid)
++		os_free_mem(owe->pmkid);
++	owe->pmkid = new_pmkid;
++	new_pmkid = NULL;
++	ret = 1;
+ 
+ err:
++	if (new_pmkid)
++		os_free_mem(new_pmkid);
+ 	if (material)
+ 		os_free_mem(material);
++	return ret;
+ }
+ 
+ INT process_ecdh_element(
+@@ -153,7 +192,7 @@ INT process_ecdh_element(
+ 	UCHAR ie_len,
+ 	UCHAR type)
+ {
+-	OWE_INFO *owe = &entry->SecConfig.owe;
++	OWE_INFO *owe;
+ 	UINT16 peer_group = 0;
+ 	UCHAR remain_len = 0;
+ 	UCHAR *pos = NULL;
+@@ -167,11 +206,25 @@ INT process_ecdh_element(
+ 	UINT sec_length = 0;
+ 	UCHAR prk[SHA512_DIGEST_SIZE], pmkid[SHA512_DIGEST_SIZE];
+ 	UCHAR hash_len = 0;
+-	struct _SECURITY_CONFIG *sec_config = &entry->SecConfig;
+-	BOOLEAN ret = MLME_SUCCESS;
++	UINT pubkey_len = 0;
++	struct _SECURITY_CONFIG *sec_config;
++	INT ret = MLME_UNSPECIFY_FAIL;
++
++	if (!entry || !ext_ie_ptr)
++		return MLME_INVALID_INFORMATION_ELEMENT;
++
++	owe = &entry->SecConfig.owe;
++	sec_config = &entry->SecConfig;
++	if (ext_ie_ptr->ext_ie_id != IE_WLAN_EXTENSION ||
++	    ext_ie_ptr->ext_id_ecdh != IE_EXTENSION_ID_ECDH ||
++	    ext_ie_ptr->length != ie_len)
++		return MLME_INVALID_INFORMATION_ELEMENT;
+ 
+-	if ((ext_ie_ptr->ext_ie_id == 0) && (ext_ie_ptr->length == 0))
+-		return MLME_SUCCESS;
++	if (ie_len < (1 + sizeof(peer_group))) {
++		MTWF_DBG(ad, DBG_CAT_SEC, CATSEC_OWE, DBG_LVL_ERROR,
++			 "ECDH IE too short (%u)\n", ie_len);
++		return MLME_UNSPECIFY_FAIL;
++	}
+ 
+ 	remain_len = ie_len - 1;/*the length which starts from group field directly.*/
+ 	pos = (UCHAR *)&ext_ie_ptr->group;/*start from group field directly.*/
+@@ -205,11 +258,20 @@ INT process_ecdh_element(
+ 	pos =  pos + sizeof(peer_group);
+ 	remain_len = remain_len - sizeof(peer_group);
+ 
++	pubkey_len = owe_group_public_key_len(peer_group);
++	if (pubkey_len == 0 || remain_len != pubkey_len)
++		return MLME_INVALID_INFORMATION_ELEMENT;
++
+ 	if (init_owe_group(owe, peer_group) == 0) {
+ 		MTWF_DBG(ad, DBG_CAT_SEC, CATSEC_OWE, DBG_LVL_ERROR,
+ 			 "init_owe_group failed. shall not happen!\n");
+ 		return MLME_UNSPECIFY_FAIL;
+ 	}
++	ec_group = (EC_GROUP_INFO *)owe->group_info;
++	if (!ec_group || ec_group->group_id != peer_group ||
++	    ec_group->prime_len != pubkey_len || !owe->group_info_bi ||
++	    ((EC_GROUP_INFO_BI *)owe->group_info_bi)->group_id != peer_group)
++		return MLME_UNSPECIFY_FAIL;
+ 
+ 	if (os_alloc_mem(NULL, (UCHAR **)&peer_pub, remain_len) == NDIS_STATUS_FAILURE) {
+ 		MTWF_DBG(ad, DBG_CAT_SEC, CATSEC_OWE, DBG_LVL_ERROR,
+@@ -220,7 +282,7 @@ INT process_ecdh_element(
+ 	if (owe_process_peer_pubkey(owe, peer_pub, remain_len) == 0) {
+ 		MTWF_DBG(ad, DBG_CAT_SEC, CATSEC_OWE, DBG_LVL_ERROR,
+ 				 "owe_process_peer_pubkey failed...\n");
+-		ret = MLME_UNSPECIFY_FAIL;
++		ret = MLME_INVALID_INFORMATION_ELEMENT;
+ 		goto LabelErr;
+ 	}
+ 
+@@ -256,7 +318,11 @@ INT process_ecdh_element(
+ 		goto LabelErr;
+ 	}
+ 
+-	owe_calculate_pmkid(owe, my_pubkey->x, peer_pub, type, remain_len, peer_group, pmkid);
++	if (!owe_calculate_pmkid(owe, my_pubkey->x, peer_pub, type, remain_len,
++				 peer_group, pmkid)) {
++		ret = MLME_UNSPECIFY_FAIL;
++		goto LabelErr;
++	}
+ 
+ 	/* C | A | group */
+ 	if (type == SUBTYPE_ASSOC_REQ) {
+@@ -298,8 +364,7 @@ INT process_ecdh_element(
+ 				   sec_config->PMK,
+ 				   LEN_PMK_SHA384);
+ 	}
+-	hex_dump("OWE PRK:", prk, hash_len);
+-	hex_dump("OWE PMK:", sec_config->PMK, hash_len);
++	ret = MLME_SUCCESS;
+ 
+ LabelErr:
+ 	if (sec_buf)
+@@ -353,7 +418,7 @@ INT build_owe_dh_ie(struct _RTMP_ADAPTER *ad,
+ 		  UCHAR *buf,
+ 		  UCHAR group)
+ {
+-	OWE_INFO *owe = &pentry->SecConfig.owe;
++	OWE_INFO *owe;
+ 
+ 	EC_GROUP_INFO *ec_group = NULL;
+ 	EC_GROUP_INFO_BI *ec_group_bi = NULL;
+@@ -365,18 +430,35 @@ INT build_owe_dh_ie(struct _RTMP_ADAPTER *ad,
+ 	UCHAR ext_ie = IE_EXTENSION_ID_ECDH;
+ 	UINT16 g = group;
+ 	UINT pub_buf_length = 0;
++	UINT expected_pub_len = owe_group_public_key_len(group);
++
++	if (!pentry || !buf || expected_pub_len == 0)
++		return 0;
+ 
++	owe = &pentry->SecConfig.owe;
+ 	ec_group = (EC_GROUP_INFO *)owe->group_info;
+ 	ec_group_bi = (EC_GROUP_INFO_BI *)owe->group_info_bi;
+ 
+ 	my_pub_key = (BIG_INTEGER_EC_POINT *)owe->pub_key;
+ 
++	if (!owe->inited || owe->last_try_group != group ||
++	    !ec_group || !ec_group_bi || !my_pub_key || !my_pub_key->x ||
++	    !owe->priv_key || ec_group->group_id != group ||
++	    ec_group->prime_len != expected_pub_len ||
++	    ec_group_bi->group_id != group) {
++		MTWF_DBG(ad, DBG_CAT_SEC, CATSEC_OWE, DBG_LVL_ERROR,
++			"OWE DH state does not match group %u\n", group);
++		return 0;
++	}
++
+ 	if (os_alloc_mem(NULL, (UCHAR **)&pub_buf, ec_group->prime_len) == NDIS_STATUS_FAILURE) {
+ 		MTWF_DBG(ad, DBG_CAT_SEC, CATSEC_OWE, DBG_LVL_ERROR,
+ 				 "alloc mem failed...\n");
+ 		goto err;
+ 	}
+ 	SAE_BN_BI2BIN_WITH_PAD(my_pub_key->x, pub_buf, &pub_buf_length, ec_group->prime_len);
++	if (pub_buf_length != expected_pub_len)
++		goto err;
+ 
+ 	NdisMoveMemory(buf + extend_length, &ie, sizeof(ie));
+ 	extend_length += 1;
+@@ -485,6 +567,10 @@ USHORT owe_pmkid_ecdh_process(RTMP_ADAPTER *pAd,
+ 		need_process_ecdh_ie = TRUE;
+ 
+ 	if (need_process_ecdh_ie == TRUE) {
++		if (!ecdh_ie || ecdh_ie->ext_ie_id != IE_WLAN_EXTENSION ||
++		    ecdh_ie->length == 0 || ecdh_ie_length == 0)
++			return MLME_INVALID_INFORMATION_ELEMENT;
++
+ 		ret = process_ecdh_element(pAd,
+ 						pEntry,
+ 						ecdh_ie,
+@@ -505,16 +591,23 @@ BOOLEAN extract_pair_owe_bss_info(UCHAR *owe_vendor_ie,
+ {
+ 	BOOLEAN ret = TRUE;
+ 	BOOLEAN has_band_ch_info = FALSE;
+-	UCHAR local_ssid_len = *(owe_vendor_ie + MAC_ADDR_LEN);
++	UCHAR local_ssid_len;
+ 	UCHAR ssid_field_len = sizeof(UCHAR);
+-	UCHAR at_least_length = local_ssid_len + MAC_ADDR_LEN + ssid_field_len;
++	UCHAR at_least_length;
+ 	UCHAR *pos = owe_vendor_ie;
+ 
+-	/*Sanity check length information*/
+-	if (owe_vendor_ie_len < (local_ssid_len + MAC_ADDR_LEN)) {
++	if (!owe_vendor_ie || owe_vendor_ie_len < (MAC_ADDR_LEN + ssid_field_len)) {
++		ret = FALSE;
++		goto end;
++	}
++	local_ssid_len = *(owe_vendor_ie + MAC_ADDR_LEN);
++	at_least_length = local_ssid_len + MAC_ADDR_LEN + ssid_field_len;
++
++	/* Sanity check length information including 32B SSID cap. */
++	if (local_ssid_len > MAX_LEN_OF_SSID || owe_vendor_ie_len < at_least_length) {
+ 		ret = FALSE;
+ 		goto end;
+-	} else if (owe_vendor_ie_len > at_least_length)
++	} else if (owe_vendor_ie_len > (at_least_length + 1))
+ 		has_band_ch_info = TRUE;/*remain length */
+ 
+ 	NdisMoveMemory(pair_bssid, pos, MAC_ADDR_LEN);
+diff --git a/mt_wifi/common/security/wpa3/sae.c b/mt_wifi/common/security/wpa3/sae.c
+--- a/mt_wifi/common/security/wpa3/sae.c
++++ b/mt_wifi/common/security/wpa3/sae.c
+@@ -2,6 +2,10 @@
+ #if defined(DOT11_SAE_SUPPORT) || defined(SUPP_SAE_SUPPORT)
+ #include "rt_config.h"
+ #include "security/ecc.h"
++#ifdef LINUX
++#include <linux/random.h>
++#include <linux/string.h>
++#endif
+ 
+ BUILD_TIMER_FUNCTION(sae_auth_retransmit);
+ 
+@@ -90,7 +94,8 @@ INT show_sae_info_proc(RTMP_ADAPTER *pAd, RTMP_STRING *arg)
+ 			 pSaeIns->sae_retry_timer.State);
+ 
+ 		MTWF_PRINT("\tconnect_type=%d, is_pwd_id_only = %d, removable = %d, pwd_id = %s\n",
+-			 pSaeIns->connect_type, pSaeIns->is_pwd_id_only, pSaeIns->removable, pSaeIns->pwd_id_ptr->pwd_id);
++			 pSaeIns->connect_type, pSaeIns->is_pwd_id_only, pSaeIns->removable,
++			 pSaeIns->pwd_id_ptr ? (char *)pSaeIns->pwd_id_ptr->pwd_id : "NULL");
+ 
+ 		if (pSaeIns->valid && pSaeIns->pParentSaeCfg == NULL)
+ 			MTWF_DBG(pAd, DBG_CAT_SEC, CATSEC_SAE, DBG_LVL_ERROR,
+@@ -210,7 +215,6 @@ INT sae_pk_set_pri_key_overwrite(
+ 
+ 	str_to_bin(arg, private_key_override, &private_key_len);
+ 
+-	hex_dump_with_lvl("private_key_override", private_key_override, private_key_len, 1);
+ 
+ 	return TRUE;
+ }
+@@ -379,6 +383,10 @@ VOID sae_cfg_deinit(
+ /*******************************/
+ /* sae insntance operation related api*/
+ /*******************************/
++static VOID delete_instance(
++	IN SAE_CFG * pSaeCfg,
++	IN SAE_INSTANCE * pSaeIns);
++
+ static UCHAR delete_all_removable_sae_instance(
+ 	IN SAE_CFG * pSaeCfg)
+ {
+@@ -386,26 +394,33 @@ static UCHAR delete_all_removable_sae_instance(
+ 	SAE_INSTANCE *pSaeIns = NULL;
+ 	UINT32 del_ins_cnt = 0;
+ 
++	if (!pSaeCfg)
++		return FALSE;
++
++	NdisAcquireSpinLock(&pSaeCfg->sae_cfg_lock);
+ 	/* for (i = 0; i < WTBL_MAX_NUM(pAd); i++) */
+ 	for (i = 0; i < PD_GET_HW_WTBL_MAX(pSaeCfg->ph_dev); i++) {
+ 		pSaeIns = &pSaeCfg->sae_ins[i];
+ 
+-		if (pSaeCfg->sae_ins[i].valid == FALSE)
++		if (pSaeIns->valid == FALSE)
+ 			continue;
+ 
+ 		if (pSaeIns->same_mac_ins) {
+-			if (pSaeIns->same_mac_ins->valid == TRUE) {
+-				delete_sae_instance(pSaeIns->same_mac_ins);
++			SAE_INSTANCE *peer_ins = pSaeIns->same_mac_ins;
++
++			pSaeIns->same_mac_ins = NULL;
++			if (peer_ins->valid == TRUE) {
++				delete_instance(pSaeCfg, peer_ins);
+ 				del_ins_cnt++;
+ 			}
+-			pSaeIns->same_mac_ins = NULL;
+ 		}
+ 
+-		if (pSaeIns->removable == TRUE) {
+-			delete_sae_instance(pSaeIns);
++		if (pSaeIns->valid == TRUE && pSaeIns->removable == TRUE) {
++			delete_instance(pSaeCfg, pSaeIns);
+ 			del_ins_cnt++;
+ 		}
+ 	}
++	NdisReleaseSpinLock(&pSaeCfg->sae_cfg_lock);
+ 
+ 	if (del_ins_cnt != 0)
+ 		return TRUE;
+@@ -535,7 +550,7 @@ SAE_INSTANCE *create_sae_instance(
+ 		return NULL;
+ 	}
+ 
+-	if ((pSaeCfg->total_ins == PD_GET_HW_WTBL_MAX(pSaeCfg->ph_dev)) &&
++	if ((pSaeCfg->total_ins >= PD_GET_HW_WTBL_MAX(pSaeCfg->ph_dev)) &&
+ 		(delete_all_removable_sae_instance(pSaeCfg) == FALSE)) {
+ 		return NULL;
+ 	}
+@@ -564,9 +579,12 @@ static VOID delete_instance(
+ {
+ 	BOOLEAN Cancelled;
+ 
+-	RTMPReleaseTimer(&pSaeIns->sae_retry_timer, &Cancelled);
++	if (!pSaeCfg || !pSaeIns || pSaeIns->valid == FALSE)
++		return;
++
+ 	pSaeIns->valid = FALSE;
+ 	pSaeIns->removable = FALSE;
++	RTMPReleaseTimer(&pSaeIns->sae_retry_timer, &Cancelled);
+ 	if (pSaeIns->group_op)
+ 		pSaeIns->group_op->sae_group_deinit(pSaeIns);
+ 
+@@ -589,7 +607,8 @@ static VOID delete_instance(
+ 		pSaeIns->key_auth = NULL;
+ 	}
+ 	NdisZeroMemory(pSaeIns, sizeof(SAE_INSTANCE));
+-	pSaeCfg->total_ins--;
++	if (pSaeCfg->total_ins > 0)
++		pSaeCfg->total_ins--;
+ }
+ 
+ 
+@@ -676,6 +695,52 @@ UCHAR set_sae_instance_removable(
+ 	return TRUE;
+ }
+ 
++VOID sae_delete_accepted_instance(
++	IN SAE_CFG *pSaeCfg,
++	IN UCHAR *own_mac,
++	IN UCHAR *peer_mac,
++	IN UCHAR is_mlo_connect)
++{
++	UINT32 i;
++	UINT32 ins_cnt = 0;
++
++	MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_SAE, DBG_LVL_DEBUG, "\n");
++
++	if (!pSaeCfg || !own_mac || !peer_mac) {
++		MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_SAE, DBG_LVL_ERROR,
++			 "delete accepted fail with null input\n");
++		return;
++	}
++
++	NdisAcquireSpinLock(&pSaeCfg->sae_cfg_lock);
++
++	for (i = 0; i < PD_GET_HW_WTBL_MAX(pSaeCfg->ph_dev); i++) {
++		SAE_INSTANCE *ins = &pSaeCfg->sae_ins[i];
++		BOOLEAN match;
++
++		if (ins->valid == FALSE)
++			continue;
++
++		if (is_mlo_connect)
++			match = (ins->is_mlo_connect &&
++				 RTMPEqualMemory(ins->mld_own_mac, own_mac, MAC_ADDR_LEN) &&
++				 RTMPEqualMemory(ins->mld_peer_mac, peer_mac, MAC_ADDR_LEN));
++		else
++			match = (RTMPEqualMemory(ins->own_mac, own_mac, MAC_ADDR_LEN) &&
++				 RTMPEqualMemory(ins->peer_mac, peer_mac, MAC_ADDR_LEN));
++
++		if (match && ins->state == SAE_ACCEPTED)
++			delete_instance(pSaeCfg, ins);
++		else
++			ins_cnt++;
++
++		if (ins_cnt >= pSaeCfg->total_ins)
++			break;
++	}
++
++	NdisReleaseSpinLock(&pSaeCfg->sae_cfg_lock);
++}
++
+ VOID sae_ins_init(
+ 	IN RTMP_ADAPTER * pAd,
+ 	IN SAE_CFG *pSaeCfg,
+@@ -816,22 +881,32 @@ VOID sae_auth_retransmit(
+ {
+ 	SAE_INSTANCE *pSaeIns = (SAE_INSTANCE *) FunctionContext;
+ 	RALINK_TIMER_STRUCT *pTimer = (RALINK_TIMER_STRUCT *) SystemSpecific3;
+-	RTMP_ADAPTER *pAd = (RTMP_ADAPTER *)pTimer->pAd;
++	RTMP_ADAPTER *pAd = pTimer ? (RTMP_ADAPTER *)pTimer->pAd : NULL;
+ 	struct wifi_dev *wdev = NULL;
+ 	UCHAR ret;
++
++	if (!pSaeIns || !pTimer || !pAd)
++		return;
++
+ 	MTWF_DBG(pAd, DBG_CAT_SEC, CATSEC_SAE, DBG_LVL_DEBUG, "\n");
+ 
++	if (!pSaeIns->valid || pSaeIns->removable)
++		return;
++
+ 	wdev = wdev_search_by_address(pAd, pSaeIns->own_mac);
+-	if (sae_check_big_sync(pSaeIns)) /* ellis */ {
++	if (pSaeIns->sync > DOT11RSNASAESYNC) {
++		pSaeIns->removable = TRUE;
+ 		if (wdev)
+ 			MlmeEnqueueWithWdev(pAd, AUTH_FSM, AUTH_FSM_AUTH_TIMEOUT, 0, NULL, 0, wdev, FALSE, NULL);
+ 		return;
+ 	}
++	pSaeIns->sync++;
+ 
+ 	switch (pSaeIns->state) {
+ 	case SAE_COMMITTED:
+ 		ret = sae_send_auth_commit(pAd, pSaeIns);
+-		sae_set_retransmit_timer(pSaeIns);
++		if (ret == TRUE)
++			sae_set_retransmit_timer(pSaeIns);
+ 		break;
+ 
+ 	case SAE_CONFIRMED:
+@@ -840,7 +915,8 @@ VOID sae_auth_retransmit(
+ 		  * transmit it to the peer, and set the t0 (retransmission) timer
+ 		  */
+ 		ret = sae_send_auth_confirm(pAd, pSaeIns);
+-		sae_set_retransmit_timer(pSaeIns);
++		if (ret == TRUE)
++			sae_set_retransmit_timer(pSaeIns);
+ 		break;
+ 
+ 	default:
+@@ -999,8 +1075,14 @@ UCHAR sae_handle_auth(
+ 
+ 	switch (auth_seq) {
+ 	case SAE_COMMIT_SEQ:
++		if (auth_status == MLME_ANTI_CLOGGING_TOKEN_REQ ||
++		    auth_status == MLME_FINITE_CYCLIC_GROUP_NOT_SUPPORTED) {
++			if (!wdev || wdev->wdev_type == WDEV_TYPE_AP ||
++			    !pSaeIns || pSaeIns->state != SAE_COMMITTED)
++				goto unfinished;
++		}
+ 		if (!IS_SAE_COMMIT_STATUS_SUCCESS(auth_status)) {
+-			if (!pSaeIns)
++			if (!pSaeIns || pSaeIns->state == SAE_ACCEPTED)
+ 				goto unfinished;
+ 
+ 			/* 12.4.8.6.3 Upon receipt of a Com event, the protocol instance shall check the Status of the Authentication frame. If the
+@@ -1008,8 +1090,7 @@ UCHAR sae_handle_auth(
+ 			  * process.
+ 			  */
+ 			/* comments: it's not expected to receive the rejection commit msg in NOTHING/ACCEPTED state */
+-			if (pSaeIns->state == SAE_NOTHING
+-				|| pSaeIns->state == SAE_ACCEPTED) {
++			if (pSaeIns->state == SAE_NOTHING) {
+ 				delete_sae_instance(pSaeIns);
+ 				pSaeIns = NULL;
+ 				goto unfinished;
+@@ -1079,11 +1160,18 @@ UCHAR sae_handle_auth(
+ 			  * indicating rejection with the finite cyclic group field set to the rejected group, and shall send the parent process a Del event
+ 			  */
+ 			if (pSaeIns->state == SAE_NOTHING) {
++				if (msg_len < LENGTH_802_11 + 8) {
++					delete_sae_instance(pSaeIns);
++					pSaeIns = NULL;
++					goto unfinished;
++				}
+ 				NdisMoveMemory(data, &Fr->Octet[6], 2); /* copy peer group id */
+ 				data_len = 2;
+ 				if (pSaeIns->connect_type == SAE_CONNECTION_TYPE_LOOPING) {
+ 					delete_sae_instance(pSaeIns);
+ 					pSaeIns = NULL;
++				} else {
++					pSaeIns->removable = TRUE;
+ 				}
+ 				break;
+ 			}
+@@ -1119,7 +1207,12 @@ UCHAR sae_handle_auth(
+ 			pSaeIns = NULL;
+ 			break;
+ 		} else if (res == SAE_SILENTLY_DISCARDED) {
+-			sae_set_retransmit_timer(pSaeIns);
++			if (pSaeIns->state == SAE_NOTHING) {
++				delete_sae_instance(pSaeIns);
++				pSaeIns = NULL;
++			} else {
++				sae_set_retransmit_timer(pSaeIns);
++			}
+ 			goto unfinished;
+ 		} else if (res != MLME_SUCCESS) {
+ 			if ((pSaeIns->state == SAE_NOTHING) || (pSaeIns->state == SAE_COMMITTED)) {
+@@ -1185,6 +1278,11 @@ UCHAR sae_handle_auth(
+ 
+ 		if (!token && sae_using_anti_clogging(pSaeCfg)) {
+ 			sae_build_token_req(pAd, pSaeIns, data, &data_len);
++			/* Free temporary SAE instance so anti-clogging flood cannot exhaust table. */
++			if (pSaeIns->state == SAE_NOTHING) {
++				delete_sae_instance(pSaeIns);
++				pSaeIns = NULL;
++			}
+ 			res = MLME_ANTI_CLOGGING_TOKEN_REQ;
+ 			break;
+ 		}
+@@ -1192,9 +1290,16 @@ UCHAR sae_handle_auth(
+ 		if (pSaeIns->connect_type == SAE_CONNECTION_TYPE_SAEPK)
+ 			pSaeIns->sae_pk_ptr = sae_pk;
+ 
++		if (pSaeIns->state == SAE_NOTHING)
++			pSaeIns->removable = FALSE;
++
+ 		res = sae_sm_step(pAd, pSaeIns, auth_seq);
+ 		MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_SAE, DBG_LVL_DEBUG,
+ 			"SAE_COMMIT_SEQ, res(sae_sm_step) = %d\n", res);
++		if (res != MLME_SUCCESS && pSaeIns->state == SAE_NOTHING) {
++			delete_sae_instance(pSaeIns);
++			pSaeIns = NULL;
++		}
+ 		break;
+ 
+ 	case SAE_CONFIRM_SEQ:
+@@ -1204,6 +1309,12 @@ UCHAR sae_handle_auth(
+ 		/* 12.4.8.6.5 Rejection frames received in Confirmed state shall be silently discarded */
+ 		/* Comment: It is not clear in spec about how to handle confirm message with error status. */
+ 		if (auth_status != MLME_SUCCESS) {
++			if (pSaeIns->state == SAE_CONFIRMED) {
++				sae_set_retransmit_timer(pSaeIns);
++				goto unfinished;
++			}
++			if (pSaeIns->state == SAE_ACCEPTED)
++				goto unfinished;
+ 			MTWF_DBG(pAd, DBG_CAT_SEC, CATSEC_SAE, DBG_LVL_ERROR,
+ 					 "receive error status auth confirm msg, so delete the instance\n");
+ 			delete_sae_instance(pSaeIns);
+@@ -1262,7 +1373,6 @@ UCHAR sae_handle_auth(
+ 		ecc_point_dump_time();
+ 		if (pmk) {
+ 			*pmk = pSaeIns->pmk;
+-			hex_dump_with_lvl("sae success, pmk:", (char *)*pmk, LEN_PMK, DBG_LVL_INFO);
+ 		}
+ 		if (mlo_ie && pSaeIns->is_mlo_connect) {
+ 			*mlo_ie = pSaeIns->mlo_ie_ptr;
+@@ -1486,6 +1596,7 @@ UCHAR sae_get_pmk_cache(
+ 	}
+ 
+ 	if (pSaeIns->state != SAE_ACCEPTED
++		|| pSaeIns->removable == TRUE
+ 		|| !pSaeIns->own_commit_scalar
+ 		|| !pSaeIns->peer_commit_scalar) {
+ 		MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_SAE, DBG_LVL_ERROR,
+@@ -1503,7 +1614,8 @@ UCHAR sae_get_pmk_cache(
+ 	}
+ 
+ 	if (pmk)
+-		NdisMoveMemory(pmk, pSaeIns->pmk, LEN_PMK);
++		NdisMoveMemory(pmk, pSaeIns->pmk,
++			       pSaeIns->pmk_len ? pSaeIns->pmk_len : LEN_PMK);
+ 
+ 	return TRUE;
+ }
+@@ -1517,11 +1629,12 @@ static VOID sae_renew_token_key(
+ 
+ 	NdisGetSystemUpTime(&cur_time);
+ 
+-	if (cur_time > (pSaeCfg->last_token_key_time + TOKEN_REKEY_INTERVAL) &&
+-		(cur_time - TOKEN_REKEY_INTERVAL) > pSaeCfg->last_token_key_time) {
+-		pSaeCfg->last_token_key_time = cur_time;
+-		for (i = 0; i < SAE_TOKEN_KEY_LEN; i++)
+-			pSaeCfg->token_key[i] = MtRandom8();
++	if (pSaeCfg->last_token_key_time == 0 ||
++	    (cur_time > (pSaeCfg->last_token_key_time + TOKEN_REKEY_INTERVAL) &&
++	     (cur_time - TOKEN_REKEY_INTERVAL) > pSaeCfg->last_token_key_time)) {
++		(void)i;
++		pSaeCfg->last_token_key_time = cur_time ? cur_time : 1;
++		get_random_bytes(pSaeCfg->token_key, SAE_TOKEN_KEY_LEN);
+ 	}
+ }
+ 
+@@ -1625,6 +1738,8 @@ USHORT sae_parse_commit(
+ 	UCHAR *pos = &Fr->Octet[6];
+ 	UCHAR *end = msg + msg_len;
+ 	MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_SAE, DBG_LVL_DEBUG, "\n");
++	if (end - pos < 2)
++		return MLME_UNSPECIFY_FAIL;
+ 	/* Check Finite Cyclic Group */
+ 	NdisMoveMemory(&sae_group, pos, 2); /* ellis bigendian */
+ 	sae_group = cpu2le16(sae_group);
+@@ -1921,9 +2036,12 @@ USHORT sae_parse_password_identifier(
+ 		struct pwd_id_list *list = NULL;
+ 
+ 		DlListForEach(list, &pSaeIns->pwd_id_list_head->list, struct pwd_id_list, list) {
+-			if (RTMPEqualMemory(list->pwd_id, pSaeIns->peer_pwd_id, pSaeIns->peer_pwd_id_len)) {
++			if (strlen(list->pwd_id) == pSaeIns->peer_pwd_id_len &&
++			    RTMPEqualMemory(list->pwd_id, pSaeIns->peer_pwd_id, pSaeIns->peer_pwd_id_len)) {
+ 				pSaeIns->psk = list->pwd;
+ 				pSaeIns->pwd_id_ptr = list;
++				/* Advance past Password Identifier IE before parsing trailing H2E/MLO IEs. */
++				*pos = *pos + 2 + (*pos)[1];
+ 				return MLME_SUCCESS;
+ 			}
+ 		}
+@@ -2208,7 +2326,9 @@ UCHAR sae_derive_key(
+ 	UCHAR keyseed[MAX_SAE_KCK_LEN];
+ 	UCHAR *val = NULL;
+ 	UINT32 val_len = SAE_MAX_PRIME_LEN;
+-	UCHAR keys[MAX_SAE_KCK_LEN * 2 + LEN_PMK] = {0};
++	UCHAR keys[MAX_SAE_KCK_LEN * 2 + LEN_MAX_PMK] = {0};
++	UINT32 pmk_len = LEN_PMK;
++	struct wifi_dev *wdev = (struct wifi_dev *)pSaeIns->wdev;
+ 	SAE_BN *tmp = NULL;
+ 	UCHAR res = TRUE;
+ 	UINT32 hash_len;
+@@ -2231,7 +2351,6 @@ UCHAR sae_derive_key(
+ 	hkdf_extract(salt, salt_len, k,
+ 				   pSaeIns->prime_len, keyseed, hash_len);
+ 
+-	hex_dump_with_lvl("keyseed:", (char *)keyseed, hash_len, SAE_DEBUG_LEVEL);
+ 
+ 	/* KCK || PMK = KDF-512(keyseed, "SAE KCK and PMK",
+ 	  *                      (commit-scalar + peer-commit-scalar) modulo r)
+@@ -2246,7 +2365,6 @@ UCHAR sae_derive_key(
+ 	SAE_BN_INIT(&tmp);
+ 	SAE_BN_MOD_ADD(pSaeIns->own_commit_scalar, pSaeIns->peer_commit_scalar, pSaeIns->order, &tmp);
+ 	SAE_BN_BI2BIN_WITH_PAD(tmp, val, &val_len, pSaeIns->prime_len);
+-	hex_dump_with_lvl("(commit-scalar + peer-commit-scalar) modulo r:", (char *)val, val_len, SAE_DEBUG_LEVEL);
+ 
+ 	if (val_len < pSaeIns->prime_len) {
+ 		SAE_BN_FREE(&tmp);
+@@ -2254,17 +2372,18 @@ UCHAR sae_derive_key(
+ 		goto Free;
+ 	}
+ 
++	if (wdev && IS_AKM_SAE_EXT(wdev->SecConfig.AKMMap))
++		pmk_len = (hash_len > LEN_MAX_PMK) ? LEN_MAX_PMK : hash_len;
++
+ 	if (pSaeIns->connect_type == SAE_CONNECTION_TYPE_SAEPK
+ 		&& !(pSaeIns->sae_pk_ptr->sae_pk_test_ctrl & SAE_PK_CFG_TAKE_H2E_AS_SAEPK)) {
+-		sae_kdf_hash(keyseed, hash_len, (UINT8 *)"SAE-PK keys", 11, val, val_len, keys, hash_len * 2 + LEN_PMK);
+-		NdisCopyMemory(pSaeIns->kek, keys + hash_len + LEN_PMK, hash_len);
++		sae_kdf_hash(keyseed, hash_len, (UINT8 *)"SAE-PK keys", 11, val, val_len, keys, hash_len * 2 + pmk_len);
++		NdisCopyMemory(pSaeIns->kek, keys + hash_len + pmk_len, hash_len);
+ 	} else
+-		sae_kdf_hash(keyseed, hash_len, (UINT8 *)"SAE KCK and PMK", 15, val, val_len, keys, hash_len + LEN_PMK);
++		sae_kdf_hash(keyseed, hash_len, (UINT8 *)"SAE KCK and PMK", 15, val, val_len, keys, hash_len + pmk_len);
+ 	NdisCopyMemory(pSaeIns->kck, keys, hash_len);
+-	NdisCopyMemory(pSaeIns->pmk, keys + hash_len, LEN_PMK);
+-	hex_dump_with_lvl("kck:", (char *)pSaeIns->kck, hash_len, SAE_DEBUG_LEVEL);
+-	hex_dump_with_lvl("pmk:", (char *)pSaeIns->pmk, LEN_PMK, SAE_DEBUG_LEVEL);
+-	hex_dump_with_lvl("kek:", (char *)pSaeIns->kek, hash_len, SAE_DEBUG_LEVEL);
++	NdisCopyMemory(pSaeIns->pmk, keys + hash_len, pmk_len);
++	pSaeIns->pmk_len = (UINT8)pmk_len;
+ 	pSaeIns->kck_kek_len = hash_len;
+ Free:
+ 	SAE_BN_RELEASE_BACK_TO_POOL(&tmp);
+@@ -2311,7 +2430,6 @@ VOID sae_send_auth(
+ 	MiniportMMRequest(pAd, 0, pOutBuffer, FrameLen, NULL);
+ 	MlmeFreeMemory(pOutBuffer);
+ }
+-struct common_ies cmm_ies = {0};
+ UCHAR sae_send_auth_commit(
+ 	IN RTMP_ADAPTER *pAd,
+ 	IN SAE_INSTANCE *pSaeIns)
+@@ -2404,8 +2522,14 @@ UCHAR sae_send_auth_commit(
+ #ifdef DOT11_EHT_BE
+ 	if (pSaeIns->is_mlo_connect) {
+ 		UCHAR *tmp = pos;
++		struct common_ies *cmm_ies_tmp = NULL;
+ 
+-		pos += eht_add_auth_rsp_ies(pSaeIns->wdev, pos, 0, &cmm_ies);
++		os_alloc_mem(NULL, (UCHAR **)&cmm_ies_tmp, sizeof(*cmm_ies_tmp));
++		if (cmm_ies_tmp) {
++			os_zero_mem(cmm_ies_tmp, sizeof(*cmm_ies_tmp));
++			pos += eht_add_auth_rsp_ies(pSaeIns->wdev, pos, 0, cmm_ies_tmp);
++			os_free_mem(cmm_ies_tmp);
++		}
+ 		hex_dump_with_cat_and_lvl("mlo ie", tmp, (UINT)(pos - tmp), DBG_CAT_SEC, CATSEC_SAE, DBG_LVL_INFO);
+ 	}
+ #endif
+@@ -2476,8 +2600,14 @@ UCHAR sae_send_auth_confirm(
+ #ifdef DOT11_EHT_BE
+ 	if (pSaeIns->is_mlo_connect) {
+ 		UCHAR *tmp = pos;
++		struct common_ies *cmm_ies_tmp = NULL;
+ 
+-		pos += eht_add_auth_rsp_ies(pSaeIns->wdev, pos, 0, &cmm_ies);
++		os_alloc_mem(NULL, (UCHAR **)&cmm_ies_tmp, sizeof(*cmm_ies_tmp));
++		if (cmm_ies_tmp) {
++			os_zero_mem(cmm_ies_tmp, sizeof(*cmm_ies_tmp));
++			pos += eht_add_auth_rsp_ies(pSaeIns->wdev, pos, 0, cmm_ies_tmp);
++			os_free_mem(cmm_ies_tmp);
++		}
+ 		hex_dump_with_cat_and_lvl("mlo ie(conferm)", tmp, (UINT)(pos - tmp), DBG_CAT_SEC, CATSEC_SAE, DBG_LVL_INFO);
+ 	}
+ #endif
+@@ -2519,7 +2649,7 @@ USHORT sae_parse_confirm(
+ 		"confirm fail:SAE_SILENTLY_DISCARDED due to peer_send_confirm=%d, ast_peer_sc=%d\n",
+ 		peer_send_confirm, pSaeIns->last_peer_sc);
+ 		pSaeIns->peer_send_confirm = peer_send_confirm;
+-		/* return SAE_SILENTLY_DISCARDED; */
++		return SAE_SILENTLY_DISCARDED;
+ 	} else
+ 		pSaeIns->peer_send_confirm = peer_send_confirm;
+ 
+@@ -2584,13 +2714,13 @@ SAE_BN *sae_gen_rand(
+ 	IN SAE_INSTANCE *pSaeIns)
+ {
+ 	UINT8 *rand = NULL;
+-	UINT32 i;
+ 	SAE_BN *rand_bi = NULL;
+ 	UINT32 iter = 0;
+ 
+ 	MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_SAE, DBG_LVL_DEBUG, "\n");
+ 
+-	if (!pSaeIns->order)
++	if (!pSaeIns->order || pSaeIns->order_len == 0 ||
++	    pSaeIns->order_len > SAE_MAX_PRIME_LEN)
+ 		return NULL;
+ 
+ 	os_alloc_mem(NULL, (UCHAR **)&rand, SAE_MAX_PRIME_LEN);
+@@ -2598,8 +2728,7 @@ SAE_BN *sae_gen_rand(
+ 		return NULL;
+ 
+ 	for (iter = 0; iter < 100; iter++) {
+-		for (i = 0; i < pSaeIns->order_len; i++)
+-			rand[i] = MtRandom8();
++		get_random_bytes(rand, pSaeIns->order_len);
+ 
+ 		/* group 21 ec_group21_order[0] = 0x01 */
+ 		if (is_sae_group_ecc(pSaeIns->group)) {
+@@ -2609,7 +2738,6 @@ SAE_BN *sae_gen_rand(
+ 				rand[0] &= BITS(0, group_info->prime_len_bit % 8 - 1);
+ 		}
+ 
+-		hex_dump_with_lvl("rand:", (char *)rand, pSaeIns->order_len, SAE_DEBUG_LEVEL);
+ 		SAE_BN_BIN2BI(rand, pSaeIns->order_len, &rand_bi);
+ 
+ 		if (SAE_BN_IS_ZERO(rand_bi)
+@@ -2617,6 +2745,7 @@ SAE_BN *sae_gen_rand(
+ 			|| SAE_BN_UCMP(rand_bi, pSaeIns->order) >= 0)
+ 			continue;
+ 		else {
++			memzero_explicit(rand, SAE_MAX_PRIME_LEN);
+ 			os_free_mem(rand);
+ 			return rand_bi;
+ 		}
+@@ -2625,6 +2754,7 @@ SAE_BN *sae_gen_rand(
+ 	MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_SAE, DBG_LVL_ERROR,
+ 			 "gen rand fail\n");
+ 	SAE_BN_FREE(&rand_bi);
++	memzero_explicit(rand, SAE_MAX_PRIME_LEN);
+ 	os_free_mem(rand);
+ 	return NULL;
+ }
+@@ -2640,15 +2770,15 @@ USHORT sae_group_allowed(
+ 		UINT32 i;
+ 
+ 		if (wpa3_test_ctrl == 5) {
+-			for (i = 0; allowed_groups[i] > 0; i++)
++			for (i = 0; i < MAX_SIZE_OF_ALLOWED_GROUP && allowed_groups[i] > 0; i++)
+ 				allowed_groups[i] = fixed_group_id;
+ 		}
+ 
+-		for (i = 0; allowed_groups[i] > 0; i++)
++		for (i = 0; i < MAX_SIZE_OF_ALLOWED_GROUP && allowed_groups[i] > 0; i++)
+ 			if (allowed_groups[i] == group)
+ 				break;
+ 
+-		if (allowed_groups[i] != group) {
++		if (i >= MAX_SIZE_OF_ALLOWED_GROUP || allowed_groups[i] != group) {
+ 			MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_SAE, DBG_LVL_ERROR,
+ 					"unsupport group id = %d\n", group);
+ 			return MLME_FINITE_CYCLIC_GROUP_NOT_SUPPORTED;
+@@ -2944,7 +3074,7 @@ VOID sae_derive_pt(
+ 	tmp = *pt_list;
+ 	tmp2 = *pt_list;
+ 
+-	for (i = 0; allowed_groups[i] > 0; i++) {
++	for (i = 0; i < MAX_SIZE_OF_ALLOWED_GROUP && allowed_groups[i] > 0; i++) {
+ 		if (tmp2 == NULL) {
+ 			os_alloc_mem(NULL, (UCHAR **)&tmp2, sizeof(struct sae_pt));
+ 			if (tmp2 == NULL)
+@@ -2963,7 +3093,7 @@ VOID sae_derive_pt(
+ 		struct pwd_id_list *list = NULL;
+ 
+ 		DlListForEach(list, &pwd_id_list_head->list, struct pwd_id_list, list) {
+-			for (i = 0; allowed_groups[i] > 0; i++) {
++			for (i = 0; i < MAX_SIZE_OF_ALLOWED_GROUP && allowed_groups[i] > 0; i++) {
+ 				if (tmp2 == NULL) {
+ 					os_alloc_mem(NULL, (UCHAR **)&tmp2, sizeof(struct sae_pt));
+ 					if (tmp2 == NULL)
+@@ -3299,7 +3429,7 @@ UCHAR is_sae_pk_element(
+ {
+ 	KDE_HDR *kde = (KDE_HDR *)pos;
+ 
+-	if (end - pos < kde->Len + 2)
++	if ((end - pos < (LONG)sizeof(KDE_HDR)) || (end - pos < (LONG)(kde->Len + 2)))
+ 		return FALSE;
+ 
+ 	if (kde->Type != IE_VENDOR_SPECIFIC ||
+@@ -3671,8 +3801,6 @@ static VOID sae_pk_base32_encode(
+ 		pwd_base[i] = lowercase_base32(val);
+ 	}
+ 
+-	hex_dump_with_cat_and_lvl("pwd_base", pwd_base, sae_pk->lambda,
+-						DBG_CAT_SEC, CATSEC_SAE, DBG_LVL_INFO);
+ }
+ 
+ static VOID sae_pk_base32_decode(
+@@ -3941,25 +4069,25 @@ UCHAR sae_pk_init_for_supplicant(
+ 
+ 	if (!is_sae_pk_pwd_format(psk)) {
+ 		MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_SAE, DBG_LVL_ERROR,
+-			 "wrong password format, psk = %s\n", psk);
++			 "wrong password format\n");
+ 		return FALSE;
+ 	}
+ 
+ 	if (!sae_pk_verhoeff_checksum_verify(psk)) {
+ 		MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_SAE, DBG_LVL_ERROR,
+-			 "wrong checksum, psk = %s\n", psk);
++			 "wrong checksum\n");
+ 		return FALSE;
+ 	}
+ 	sae_pk_del_separators(psk, pwd);
+ 	sae_pk->lambda = strlen(pwd);
+ 	if (sae_pk->lambda < SAE_PK_AUTO_GEN_DEF_LAMBDA) {
+ 		MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_SAE, DBG_LVL_ERROR,
+-			 "Password length is not valid, psk and Len is = %s %ld\n", psk, strlen(pwd));
++			 "Password length is not valid, length=%ld\n", strlen(pwd));
+ 		return FALSE;
+ 	}
+ 	if (!sae_pk_pwd_sec_encode_check(pwd)) {
+ 		MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_SAE, DBG_LVL_ERROR,
+-			"wrong Sec Encoding, pwd = %s\n", pwd);
++			"wrong password encoding\n");
+ 		return FALSE;
+ 	}
+ 	if (sae_pk->finger_print)
+@@ -3980,7 +4108,6 @@ UCHAR sae_pk_init_ecc(
+ 	INOUT UCHAR *psk)
+ {
+ 	EC_GROUP_INFO_BI *ec_group_bi = NULL;
+-	UCHAR i;
+ 	UCHAR *modifier; /* 128-bit */
+ 	UCHAR finger_print[SAE_PK_MAX_FINGER_PRINT_BYTES_LEN];
+ 	UINT32 len;
+@@ -3998,7 +4125,7 @@ UCHAR sae_pk_init_ecc(
+ 		sae_pk->lambda = strlen(pwd);
+ 		if (sae_pk->lambda < SAE_PK_AUTO_GEN_DEF_LAMBDA) {
+ 			MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_SAE, DBG_LVL_ERROR,
+-				"Password length is not valid, psk and Len is  = %s %ld\n", psk, strlen(pwd));
++				"Password length is not valid, length=%ld\n", strlen(pwd));
+ 			return FALSE;
+ 		}
+ 		os_alloc_mem(NULL, (UCHAR **) &sae_pk->finger_print, SAE_PK_MAX_FINGER_PRINT_BYTES_LEN);
+@@ -4008,7 +4135,7 @@ UCHAR sae_pk_init_ecc(
+ 		sae_pk_base32_decode(sae_pk, pwd, sae_pk->finger_print);
+ 		if (!sae_pk_verhoeff_checksum_verify(psk)) {
+ 			MTWF_DBG(ad, DBG_CAT_SEC, CATSEC_SAE, DBG_LVL_INFO,
+-				"warning! wrong checksum, psk = %s\n", psk);
++				"warning! wrong checksum\n");
+ 		}
+ 	} else {
+ 		MTWF_DBG(ad, DBG_CAT_SEC, CATSEC_SAE, DBG_LVL_INFO,
+@@ -4076,10 +4203,8 @@ UCHAR sae_pk_init_ecc(
+ 
+ 	if (sae_pk->fixed_start_modifier)
+ 		os_move_mem(modifier, sae_pk->fixed_start_modifier, SAE_PK_MODIFIER_BYTES_LEN);
+-	else {
+-		for (i = 0; i < SAE_PK_MODIFIER_BYTES_LEN; i++)
+-			modifier[i] = MtRandom8();
+-	}
++	else
++		get_random_bytes(modifier, SAE_PK_MODIFIER_BYTES_LEN);
+ 
+ 	sae_pk->modifier = modifier;
+ 
+@@ -4114,7 +4239,7 @@ UCHAR sae_pk_init_ecc(
+ 			return FALSE;
+ 	}
+ 
+-	MTWF_DBG(ad, DBG_CAT_SEC, CATSEC_SAE, DBG_LVL_INFO, "\x1b[32m password = %s\x1b[m\n", psk);
++	MTWF_DBG(ad, DBG_CAT_SEC, CATSEC_SAE, DBG_LVL_INFO, "SAE-PK password check completed\n");
+ 
+ 	return TRUE;
+ }
+@@ -4211,14 +4336,20 @@ VOID sae_group_deinit_ecc(
+ 	peer_element = (BIG_INTEGER_EC_POINT *)pSaeIns->peer_commit_element;
+ 	pwe = (BIG_INTEGER_EC_POINT *)pSaeIns->pwe;
+ 
+-	if (own_element)
++	if (own_element) {
+ 		ecc_point_free(&own_element);
++		pSaeIns->own_commit_element = NULL;
++	}
+ 
+-	if (peer_element)
++	if (peer_element) {
+ 		ecc_point_free(&peer_element);
++		pSaeIns->peer_commit_element = NULL;
++	}
+ 
+-	if (pwe)
++	if (pwe) {
+ 		ecc_point_free(&pwe);
++		pSaeIns->pwe = NULL;
++	}
+ }
+ 
+ 
+@@ -4433,7 +4564,21 @@ USHORT sae_parse_commit_element_ecc(
+ 	  * to the ¡§point at the infinity.¡¨ If either of those conditions does not hold, element validation fails; otherwise,
+ 	  * element validation succeeds.
+ 	  */
++	if (!ec_group_bi || !ec_group_bi->prime ||
++	    !peer_element_x || !peer_element_y ||
++	    SAE_BN_UCMP(peer_element_x, ec_group_bi->prime) >= 0 ||
++	    SAE_BN_UCMP(peer_element_y, ec_group_bi->prime) >= 0) {
++		MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_SAE, DBG_LVL_ERROR,
++			 "Invalid peer commit element coordinate\n");
++		res = MLME_UNSPECIFY_FAIL;
++		goto fail;
++	}
++
+ 	ecc_point_init(&peer_element);
++	if (!peer_element) {
++		res = MLME_UNSPECIFY_FAIL;
++		goto fail;
++	}
+ 	SAE_BN_COPY(peer_element_x, &peer_element->x);
+ 	SAE_BN_COPY(peer_element_y, &peer_element->y);
+ 	SAE_ECC_SET_Z_TO_1(peer_element);
+@@ -4661,7 +4806,6 @@ USHORT sae_derive_pwe_ecc(
+ 	for (counter = 1; counter <= k || !res; counter++) {
+ 		UCHAR shift_idx;
+ 		SAE_BN *y = NULL;
+-		UINT32 i;
+ 		UINT8 lsb_pwd_seed;
+ 		UINT8 lsb_y;
+ 		UCHAR has_y;
+@@ -4680,28 +4824,28 @@ USHORT sae_derive_pwe_ecc(
+ 		hkdf_extract(addrs, sizeof(addrs), msg, msg_len, pwd_seed, sizeof(pwd_seed));
+ 		lsb_pwd_seed = pwd_seed[SHA256_DIGEST_SIZE - 1] & BIT0;
+ 
+-		hex_dump_with_lvl("pwd_seed:", (char *)pwd_seed, sizeof(pwd_seed), SAE_DEBUG_LEVEL);
+ 		/*  z = len(p)
+ 		     pwd-value = KDF-z(pwd-seed, ¡§SAE Hunting and Pecking¡¨, p) */
+ 		KDF_256_bit_len(pwd_seed, sizeof(pwd_seed), (UINT8 *)"SAE Hunting and Pecking", 23,
+ 			(UINT8 *)ec_group->prime, ec_group->prime_len,
+ 			pwd_value, pSaeIns->prime_len, ec_group->prime_len_bit, FALSE);
+ 
+-		hex_dump_with_lvl("pwd_value:", (char *)pwd_value, pSaeIns->prime_len, SAE_DEBUG_LEVEL);
+ 		/* pwd-value should be less than prime */
+ 		shift_idx = ec_group->prime_len - (pSaeIns->prime_len);
+ 
+ 		if (NdisCmpMemory(pwd_value, ec_group->prime + shift_idx,
+-						  pSaeIns->prime_len) == 1)
++						  pSaeIns->prime_len) >= 0)
+ 			continue;
+ 
+ 		/* x = pwd-value
+ 		    y^2 = x^3 + ax + b */
+ 		SAE_BN_BIN2BI(pwd_value, pSaeIns->prime_len, &x);
+-		has_y = ecc_point_find_by_x(ec_group_bi, x, &y, (res == NULL));
++		has_y = ecc_point_find_by_x(ec_group_bi, x, &y, TRUE);
+ 
+-		if (has_y == FALSE)
++		if (has_y == FALSE) {
++			SAE_BN_FREE(&y);
+ 			continue;
++		}
+ 
+ 		if (!res) {
+ 			ecc_point_init(&res);
+@@ -4740,8 +4884,7 @@ USHORT sae_derive_pwe_ecc(
+ 			SAE_BN_FREE(&y);
+ 
+ 			/* base = new-random-number */
+-			for (i = 0; i < base_len; i++)
+-				base[i] = MtRandom8();
++			get_random_bytes(base, base_len);
+ 		}
+ 	}
+ 
+@@ -4868,7 +5011,6 @@ USHORT sae_derive_pwe_ffc(
+ 	}
+ 
+ 
+-	hex_dump_with_lvl("psk:", (char *)pSaeIns->psk, strlen(pSaeIns->psk), SAE_DEBUG_LEVEL);
+ 	dh_group = (DH_GROUP_INFO *)pSaeIns->group_info;
+ 	/* dh_group_bi->prime == pSaeIns->prime, dh_group_bi->order == pSaeIns->order */
+ 	dh_group_bi = (DH_GROUP_INFO_BI *)pSaeIns->group_info_bi;
+@@ -4893,7 +5035,6 @@ USHORT sae_derive_pwe_ffc(
+ 				password || counter) */
+ 		NdisMoveMemory(msg, pSaeIns->psk, strlen(pSaeIns->psk));
+ 		len += strlen(pSaeIns->psk);
+-		hex_dump_with_lvl("msg:", (char *)msg, strlen(pSaeIns->psk), SAE_DEBUG_LEVEL);
+ 		if (pSaeIns->pwd_id_ptr) {
+ 			NdisMoveMemory(msg + len,
+ 				pSaeIns->pwd_id_ptr->pwd_id, strlen(pSaeIns->pwd_id_ptr->pwd_id));
+@@ -4902,24 +5043,21 @@ USHORT sae_derive_pwe_ffc(
+ 		NdisMoveMemory(msg + len, &counter, sizeof(counter));
+ 		msg_len = len + sizeof(counter);
+ 		hex_dump_with_lvl("addr:", (char *)addrs, 2 * MAC_ADDR_LEN, SAE_DEBUG_LEVEL);
+-		hex_dump_with_lvl("msg:", (char *)msg, msg_len, SAE_DEBUG_LEVEL);
+ 		RT_HMAC_SHA256(addrs, sizeof(addrs), msg, msg_len, pwd_seed, sizeof(pwd_seed));
+ 		MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_SAE, DBG_LVL_INFO,
+ 			"z = len(p) = %d\n", SAE_BN_GET_LEN(pSaeIns->prime));
+ 
+-		hex_dump_with_lvl("pwd_seed:", (char *)pwd_seed, SHA256_DIGEST_SIZE, SAE_DEBUG_LEVEL);
+ 		hex_dump_with_lvl("prime:", (char *)dh_group->prime, dh_group->prime_len, SAE_DEBUG_LEVEL);
+ 		/*  z = len(p)
+ 		     pwd-value = KDF-z(pwd-seed, ¡§SAE Hunting and Pecking¡¨, p) */
+ 		KDF_256(pwd_seed, sizeof(pwd_seed), (UINT8 *)"SAE Hunting and Pecking", 23,
+ 			(UINT8 *)dh_group->prime, dh_group->prime_len,
+ 			pwd_value, pSaeIns->prime_len);
+-		hex_dump_with_lvl("pwd_value:", (char *)pwd_value, pSaeIns->prime_len, SAE_DEBUG_LEVEL);
+ 		/* pwd-value should be less than prime */
+ 		shift_idx = dh_group->prime_len - pSaeIns->prime_len;
+ 
+ 		if (NdisCmpMemory(pwd_value, dh_group->prime + shift_idx,
+-						  dh_group->prime_len) == 1)
++						  dh_group->prime_len) >= 0)
+ 			continue;
+ 
+ 		/* PWE = pwd-value^(p-1)/r modulo p */
+@@ -4997,7 +5135,6 @@ UCHAR sae_derive_k_ecc(
+ 
+ 	/* k = F(K) (= x coordinate) */
+ 	SAE_BN_BI2BIN_WITH_PAD(K->x, k, &len, pSaeIns->prime_len);
+-	hex_dump_with_lvl("k:", (char *)k, len, SAE_DEBUG_LEVEL2);
+ 	ecc_point_free(&K);
+ 	return TRUE;
+ }
+@@ -5044,13 +5181,12 @@ UCHAR sae_derive_k_ffc(
+ 
+ 	/* k = F(K) (= x coordinate) */
+ 	SAE_BN_BI2BIN_WITH_PAD(K, k, &len, pSaeIns->prime_len);
+-	hex_dump_with_lvl("k:", (char *)k, len, SAE_DEBUG_LEVEL);
+ Free:
+ 	SAE_BN_RELEASE_BACK_TO_POOL(&K);
+ 	SAE_BN_RELEASE_BACK_TO_POOL(&tmp);
+ 	SAE_BN_RELEASE_BACK_TO_POOL(&tmp2);
+ 	POOL_COUNTER_CHECK_END(sae_expected_cnt[6]);
+-	return TRUE;
++	return res;
+ }
+ 
+ USHORT sae_reflection_check_ecc(

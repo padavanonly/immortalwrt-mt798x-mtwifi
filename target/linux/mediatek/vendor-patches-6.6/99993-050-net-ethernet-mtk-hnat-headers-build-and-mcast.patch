@@ -1,0 +1,4547 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 16:00:00 +0800
+Subject: [PATCH] net: ethernet: mtk_hnat: consolidate headers, build, staging, and mcast
+
+Consolidate mtk_hnat Makefile, public/private headers, table allocator,
+stag handling, Wi-Fi/NPU multicast bridge, and multicast table SER fixes.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+diff --git a/drivers/net/ethernet/mediatek/mtk_hnat/Makefile b/drivers/net/ethernet/mediatek/mtk_hnat/Makefile
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/Makefile
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/Makefile
+@@ -2,3 +2,4 @@ ccflags-y=-Werror
+ obj-$(CONFIG_NET_MEDIATEK_HNAT)         += mtkhnat.o
+ mtkhnat-objs := hnat.o hnat_nf_hook.o hnat_debugfs.o hnat_mcast.o
+ mtkhnat-$(CONFIG_NET_DSA_MT7530)	+= hnat_stag.o
++CFLAGS_hnat_debugfs.o += -Os
+diff --git a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
+@@ -11,15 +11,22 @@
+  *   Copyright (C) 2016-2017 John Crispin <blogic@openwrt.org>
+  */
+ 
++#include <linux/atomic.h>
+ #include <linux/debugfs.h>
+ #include <linux/string.h>
+ #include <linux/if.h>
++#include <linux/if_arp.h>
+ #include <linux/if_ether.h>
++#include <linux/etherdevice.h>
++#include <linux/ip.h>
+ #include <net/netevent.h>
+ #include <linux/mod_devicetable.h>
++#include <linux/wait.h>
++#include <linux/workqueue.h>
+ #include "hnat_mcast.h"
+ #include "nf_hnat_mtk.h"
+ #include <net/dsa.h>
++#include <linux/phy.h>
+ /*--------------------------------------------------------------------------*/
+ /* Register Offset*/
+ /*--------------------------------------------------------------------------*/
+@@ -81,8 +88,8 @@
+ #define PPE_MCAST_H_E 0xE0
+ #define PPE_MCAST_L_F 0x100
+ #define PPE_MCAST_H_F 0x104
+-#define PPE_MCAST_L_10 0xC00
+-#define PPE_MCAST_H_10 0xC04
++#define PPE_MCAST_L_10 (-0x200)
++#define PPE_MCAST_H_10 (-0x200 + 0x4)
+ #define PPE_MTU_DRP 0x108
+ #define PPE_MTU_VLYR_0 0x10C
+ #define PPE_MTU_VLYR_1 0x110
+@@ -108,6 +115,7 @@
+ #define PPE_MIB_CAH_RDATA 0X160
+ #define PPE_SB_FIFO_DBG 0x170
+ #define PPE_SBW_CTRL 0x174
++#define PPE_CAH_DBG 0x190
+ 
+ #define GDMA1_FWD_CFG 0x500
+ #define GDMA2_FWD_CFG 0x1500
+@@ -126,6 +134,12 @@
+ #define QTX_SCH_MAX_RATE_WGHT_OFFSET	(12)
+ #define QTX_SCH_MAX_RATE_MAN_OFFSET	(4)
+ #define QTX_SCH_MAX_RATE_EXP_OFFSET	(0)
++#define QTX_SCH_MAX_RATE_EN_V3		BIT(26)
++#define QTX_SCH_MIN_RATE_MAN_V3_OFFSET	(19)
++#define QTX_SCH_MIN_RATE_EXP_V3_OFFSET	(16)
++#define QTX_SCH_MAX_RATE_WGHT_V3_OFFSET	(10)
++#define QTX_SCH_MAX_RATE_MAN_V3_OFFSET	(3)
++#define QTX_SCH_MAX_RATE_EXP_V3_OFFSET	(0)
+ 
+ /* QDMA Tx scheduler configuration */
+ #define QDMA_PAGE			(QDMA_BASE + 0x1f0)
+@@ -152,6 +166,7 @@
+ #define XMODE (0x3 << 18) /* RW */
+ #define TICK_SEL (0x1 << 24) /* RW */
+ #define DSCP_TRFC_ECN_EN (0x1 << 25) /* RW */
++#define IS_SP_TAG_EN (0x1 << 26) /* RW */
+ 
+ 
+ /*PPE_CAH_CTRL mask*/
+@@ -169,6 +184,12 @@
+ #define SRH_LNUM (0x7fff << 16) /* RW */
+ #define SRH_HIT (0x1 << 31) /* RW */
+ 
++/*PPE_MIB_SER_CR mask*/
++#define BIT_MIB_BUSY (1 << 16) /* RW */
++
++/*PPE_CAH_DBG mask*/
++#define CAH_DBG_BUSY (0xf << 0)
++
+ /*PPE_UNB_AGE mask*/
+ #define UNB_DLTA (0xff << 0) /* RW */
+ #define UNB_MNP (0xffff << 16) /* RW */
+@@ -207,6 +228,7 @@
+ #define SP_CMP_EN (0x1 << 25) /* RW */
+ #define NEW_IPV4_ID_INC_EN (0x1 << 20) /* RW */
+ 
++#define MC_P4_PPSE (0xf << 16) /* RW */
+ #define MC_P3_PPSE (0xf << 12) /* RW */
+ #define MC_P2_PPSE (0xf << 8) /* RW */
+ #define MC_P1_PPSE (0xf << 4) /* RW */
+@@ -826,6 +848,7 @@ struct hnat_ipv6_hnapt {
+ 	u32 smac_hi;
+ 	u16 pppoe_id;
+ 	u16 smac_lo;
++#if defined(CONFIG_MEDIATEK_NETSYS_V3)
+ 	u16 minfo;
+ 	u16 resv6;
+ 	u32 new_ipv6_ip0;
+@@ -844,6 +867,10 @@ struct hnat_ipv6_hnapt {
+ 	u32 resv9;
+ 	u32 resv10;
+ 	u32 resv11;
++#elif defined(CONFIG_MEDIATEK_NETSYS_V2)
++	u16 minfo;
++	struct hnat_winfo winfo;
++#endif
+ } __packed;
+ 
+ struct foe_entry {
+@@ -863,15 +890,23 @@ struct foe_entry {
+ /* If user wants to change default FOE entry number, both DEF_ETRY_NUM and
+  * DEF_ETRY_NUM_CFG need to be modified.
+  */
++#if defined(CONFIG_MEDIATEK_NETSYS_V3)
+ #define DEF_ETRY_NUM		32768
+ /* feasible values : 32768, 16384, 8192, 4096, 2048, 1024 */
+ #define DEF_ETRY_NUM_CFG	TABLE_32K
++#else
++#define DEF_ETRY_NUM		16384
++/* NETSYS_V2 14-bit RXD4 FOE index supports at most 16384 entries */
++#define DEF_ETRY_NUM_CFG	TABLE_16K
++#endif
++/* default BIND_RATE value: 30 packets per second */
++#define DEF_BIND_THRESHOLD	30
+ /* corresponding values : TABLE_32K, TABLE_16K, TABLE_8K, TABLE_4K, TABLE_2K,
+  * TABLE_1K
+  */
+ #define MAX_EXT_DEVS		(0x3fU)
+ #define MAX_IF_NUM		64
+-#define MAX_EXT_PREFIX_NUM	8
++#define MAX_EXT_PREFIX_NUM	16
+ #if defined(CONFIG_MEDIATEK_NETSYS_V3)
+ #define MAX_PPE_NUM		3
+ #elif defined(CONFIG_MEDIATEK_NETSYS_V2)
+@@ -880,6 +915,11 @@ struct foe_entry {
+ #define MAX_PPE_NUM		1
+ #endif
+ #define CFG_PPE_NUM		(hnat_priv->ppe_num)
++#define CFG_PPE_BIND_THRESHOLD	(hnat_priv->bind_threshold)
++#define skb_hnat_reason_ready_bind(skb)						\
++	(skb_hnat_reason(skb) == HIT_UNBIND_RATE_REACH ||			\
++	 (hnat_priv && CFG_PPE_BIND_THRESHOLD <= 1 &&				\
++	  skb_hnat_reason(skb) == HIT_UNBIND))
+ /* If the user wants to set skb->mark to prevent hardware acceleration
+  * for the packet flow.
+  */
+@@ -897,6 +937,75 @@ struct mib_entry {
+ struct hnat_accounting {
+ 	u64 bytes;
+ 	u64 packets;
++	int iif; /* ingress device ifindex */
++	int oif; /* egress device ifindex */
++};
++
++struct hnat_ct_cursor {
++	u64 reported_bytes;
++	u64 reported_packets;
++	u32 generation;
++	/* Elephant ownership tag, protected by entry_lock. */
++	u32 demoted_generation;
++};
++
++struct hnat_foe_nh_meta {
++	u8 valid;
++	u8 pkt_type;
++	u8 nh_family;
++	u8 orig_smac_valid;
++	int out_ifindex;
++	u8 bound_dmac[ETH_ALEN];
++	u8 orig_smac[ETH_ALEN];
++	union {
++		__be32 v4;
++		struct in6_addr v6;
++	} nh_addr;
++	union {
++		u32 v4_new_dip;
++		u32 v6_dip[4];
++	} flow_dip;
++};
++
++struct hnat_mib_pending {
++	u32 index;
++	u32 generation;
++	bool valid;
++	bool polling;
++};
++
++struct hnat_mib_ppe {
++	spinlock_t lock;
++	wait_queue_head_t idle;
++	struct hnat_mib_pending pending;
++	/* Changes whenever the live FOE/MIB tables are invalidated. */
++	u64 table_epoch;
++	bool stopping;
++};
++
++struct hnat_vif_delta {
++	u64 bytes;
++	u64 packets;
++	int iif;
++	int oif;
++};
++
++struct hnat_mib_token {
++	u32 generation;
++	u64 table_epoch;
++};
++
++struct hnat_mib_bind_guard {
++	unsigned long flags;
++	bool locked;
++	struct hnat_mib_token token;
++	struct hnat_vif_delta vif;
++};
++
++enum hnat_mib_op {
++	HNAT_MIB_OP_SNAPSHOT = 0,
++	HNAT_MIB_OP_CT_DELTA,
++	HNAT_MIB_OP_COUNT,
+ };
+ 
+ enum mtk_hnat_version {
+@@ -922,11 +1031,37 @@ struct map46 {
+ };
+ 
+ struct xlat_conf {
++	spinlock_t lock;
+ 	struct list_head map_list;
+ 	struct in6_addr prefix;
+ 	int prefix_len;
+ };
+ 
++/* hnat roaming uses a bounded static ring buffer */
++
++enum entry_cmp_flags {
++	ENTRY_CMP_SRC = BIT(0),
++	ENTRY_CMP_DST = BIT(1),
++	ENTRY_CMP_BOTH = ENTRY_CMP_SRC | ENTRY_CMP_DST,
++};
++
++struct pppoe_br_rule {
++	struct list_head list;
++	unsigned char smac[ETH_ALEN];
++	unsigned char dmac[ETH_ALEN];
++	char rx_dev[IFNAMSIZ];
++	u16 type;
++	u16 sid;
++};
++
++struct mcast_blist_data {
++	struct list_head list;
++	struct in6_addr ipv6;
++	bool is_ipv4;
++	u32 ipv4;
++	u32 mask;
++};
++
+ struct mtk_hnat {
+ 	struct device *dev;
+ 	void __iomem *fe_base;
+@@ -967,29 +1102,90 @@ struct mtk_hnat {
+ 	u16 fin_dlta;
+ 	u8 tcp_ka;
+ 	u8 udp_ka;
+-	u8 bind_rate;
+ 	struct net_device *g_ppdev;
+ 	struct net_device *g_wandev;
+ 	struct net_device *wifi_hook_if[MAX_IF_NUM];
+ 	struct extdev_entry *ext_if[MAX_EXT_DEVS];
++	struct net_device __rcu *ext_slot_dev[MAX_EXT_DEVS];
++	atomic_t ext_active_cnt;
+ 	const char *ext_if_prefix[MAX_EXT_PREFIX_NUM];
++	spinlock_t		ext_if_lock;
+ 	struct timer_list hnat_sma_build_entry_timer;
+ 	struct timer_list hnat_reset_timestamp_timer;
+ 	struct timer_list hnat_mcast_check_timer;
+ 	bool nf_stat_en;
++	struct list_head	pppoe_br_list;
++	struct list_head	mcast_blist_list;
+ 	spinlock_t		cah_lock;
++	bool ppe_cache_dirty[MAX_PPE_NUM]; /* protected by cah_lock */
++	bool ppe_cache_restore_enabled[MAX_PPE_NUM]; /* protected by cah_lock */
++	/* Protected by cah_lock, initialized blocked until the PPE is live. */
++	struct delayed_work ppe_cache_retry_work;
++	u8 ppe_cache_retry_count;
++	bool ppe_cache_retry_blocked;
++	bool ppe_cache_retry_stopping;
++	u64 ppe_cache_retry_scheduled;
++	u64 ppe_cache_retry_attempts;
++	u64 ppe_cache_retry_success;
++	u64 ppe_cache_retry_failure;
++	u64 ppe_cache_retry_deferred;
++
+ 	struct xlat_conf xlat;
+ 	spinlock_t		entry_lock;
++	spinlock_t		pppoe_br_lock;
++	struct delayed_work ppe_occupancy_work;
++	atomic64_t ppe_occupancy; /* bound entries in high 32 bits, total in low 32 */
++	bool ppe_occupancy_registered; /* protected by entry_lock */
++	bool ppe_occupancy_running; /* protected by entry_lock */
++	u32 ppe_occ_scanned_bound; /* protected by entry_lock */
++	u32 ppe_occ_total; /* protected by entry_lock */
++	u32 ppe_occ_epoch; /* protected by entry_lock */
++	u64 ppe_bind_seq; /* protected by entry_lock */
++	u64 ppe_occ_scan_seq; /* protected by entry_lock */
++	u64 ppe_prefill_seq; /* protected by entry_lock */
++	u64 ppe_prefill_scan_seq; /* protected by entry_lock */
++	bool ppe_has_prefill; /* protected by entry_lock */
++	bool ppe_occ_fast_queued; /* protected by entry_lock */
+ 	bool ipv6_en;
+ 	bool guest_en;
+ 	bool dscp_en;
+ 	bool macvlan_support;
+- };
++
++	struct hnat_ct_cursor *ct_cursor[MAX_PPE_NUM];
++	struct hnat_foe_nh_meta *nh_meta[MAX_PPE_NUM];
++	struct hnat_mib_ppe mib[MAX_PPE_NUM];
++	struct mtk_ppe_registry *ppe_owner;
++	atomic64_t hash_collision_cnt[MAX_PPE_NUM];
++	bool hash_collision_en;
++	bool qtx_sch_v3;
++};
++
++static inline u32 hnat_qtx_sch_cfg(const struct mtk_hnat *h,
++				   u32 min_man, u32 min_exp,
++				   u32 max_man, u32 max_exp, u32 wght)
++{
++	if (h && h->qtx_sch_v3)
++		return QTX_SCH_MIN_RATE_EN | QTX_SCH_MAX_RATE_EN_V3 |
++		       ((min_man & 0x7f) << QTX_SCH_MIN_RATE_MAN_V3_OFFSET) |
++		       ((min_exp & 0x7) << QTX_SCH_MIN_RATE_EXP_V3_OFFSET) |
++		       ((wght & 0x3f) << QTX_SCH_MAX_RATE_WGHT_V3_OFFSET) |
++		       ((max_man & 0x7f) << QTX_SCH_MAX_RATE_MAN_V3_OFFSET) |
++		       (max_exp & 0x7);
++
++	return QTX_SCH_MIN_RATE_EN | QTX_SCH_MAX_RATE_EN |
++	       ((min_man & 0x7f) << QTX_SCH_MIN_RATE_MAN_OFFSET) |
++	       ((min_exp & 0xf) << QTX_SCH_MIN_RATE_EXP_OFFSET) |
++	       ((max_man & 0x7f) << QTX_SCH_MAX_RATE_MAN_OFFSET) |
++	       ((max_exp & 0xf) << QTX_SCH_MAX_RATE_EXP_OFFSET) |
++	       ((wght & 0xf) << QTX_SCH_MAX_RATE_WGHT_OFFSET);
++}
+ 
+ struct extdev_entry {
+ 	char name[IFNAMSIZ];
+ 	struct net_device *dev;
+ 	u16 vlan_id;
++	u8 ext_slot_id;
++	bool dynamic_prefix;
+ };
+ 
+ struct tcpudphdr {
+@@ -1040,9 +1236,10 @@ enum FoeIpAct {
+ #define HASH_MODE_3 3
+ 
+ /*PPE_FLOW_CFG*/
+-#define BIT_FUC_FOE BIT(2)
+-#define BIT_FMC_FOE BIT(1)
+-#define BIT_FBC_FOE BIT(0)
++#define BIT_ALERT_TCP_FIN_RST_SYN BIT(0)
++#define BIT_MD_TOAP_BYP_CRSN0 BIT(1)
++#define BIT_MD_TOAP_BYP_CRSN1 BIT(2)
++#define BIT_MD_TOAP_BYP_CRSN2 BIT(3)
+ #define BIT_UDP_IP4F_NAT_EN BIT(7) /*Enable IPv4 fragment + UDP packet NAT*/
+ #define BIT_IPV6_3T_ROUTE_EN BIT(8)
+ #define BIT_IPV6_5T_ROUTE_EN BIT(9)
+@@ -1051,7 +1248,7 @@ enum FoeIpAct {
+ #define BIT_IPV4_NAT_EN BIT(12)
+ #define BIT_IPV4_NAPT_EN BIT(13)
+ #define BIT_IPV4_DSL_EN BIT(14)
+-#define BIT_MIB_BUSY BIT(16)
++#define BIT_IP_PROT_CHK_BLIST BIT(16)
+ #define BIT_IPV4_NAT_FRAG_EN BIT(17)
+ #define BIT_IPV4_HASH_GREK BIT(19)
+ #define BIT_IPV6_HASH_GREK BIT(20)
+@@ -1060,6 +1257,8 @@ enum FoeIpAct {
+ #define BIT_IPV6_NAT_EN BIT(23)
+ #define BIT_IPV6_NAPT_EN BIT(24)
+ #define BIT_CS0_RM_ALL_IP6_IP_EN BIT(25)
++#define BIT_L2_HASH_ETH BIT(29)
++#define BIT_L2_HASH_VID BIT(30)
+ 
+ /*GDMA_FWD_CFG value*/
+ #define BITS_GDM_UFRC_P_PPE (NR_PPE0_PORT << 12)
+@@ -1120,13 +1319,9 @@ enum FoeIpAct {
+ #define entry_hnat_is_bound(e) (e->bfib1.state == BIND)
+ #define entry_hnat_state(e) (e->bfib1.state)
+ 
+-#if defined(CONFIG_MEDIATEK_NETSYS_V2) || defined(CONFIG_MEDIATEK_NETSYS_V3)
+ #define skb_hnat_is_hashed(skb)                                                 \
+-	(skb_hnat_entry(skb) != 0x7fff && skb_hnat_entry(skb) < hnat_priv->foe_etry_num)
+-#else
+-#define skb_hnat_is_hashed(skb)                                                 \
+-	(skb_hnat_entry(skb) != 0x3fff && skb_hnat_entry(skb) < hnat_priv->foe_etry_num)
+-#endif
++	(skb_hnat_entry(skb) != HNAT_FOE_ENTRY_INVALID &&                       \
++	 skb_hnat_entry(skb) < hnat_priv->foe_etry_num)
+ #define FROM_GE_LAN_GRP(skb) (FROM_GE_LAN(skb) | FROM_GE_LAN2(skb))
+ #define FROM_GE_LAN(skb) (skb_hnat_iface(skb) == FOE_MAGIC_GE_LAN)
+ #define FROM_GE_LAN2(skb) (skb_hnat_iface(skb) == FOE_MAGIC_GE_LAN2)
+@@ -1173,20 +1368,29 @@ enum FoeIpAct {
+ #define NR_WDMA0_PORT 8
+ #define NR_WDMA1_PORT 9
+ #define NR_WDMA2_PORT 13
++#define NR_TDMA_PORT 10
+ #define NR_GMAC3_PORT 15
++#define NR_QDMA_TPORT 1
++#define NR_EIP197_TPORT 2
++#define NR_EIP197_QDMA_TPORT 3
++#define NR_TDMA_TPORT 4
++#define NR_TDMA_QDMA_TPORT 5
++#define NR_TDMA_EIP197_TPORT 8
++#define NR_TDMA_EIP197_QDMA_TPORT 9
+ #define LAN_DEV_NAME hnat_priv->lan
+ #define LAN2_DEV_NAME hnat_priv->lan2
++int get_index_from_dev(const struct net_device *dev);
+ #define IS_WAN(dev)                                                            \
+-	((!strncmp((dev)->name, hnat_priv->wan, strlen(hnat_priv->wan))) ||		\
+-	 IS_BOND(dev))
+-#define IS_LAN_GRP(dev) (IS_LAN(dev) | IS_LAN2(dev))
++	((!strncmp((dev)->name, hnat_priv->wan, strlen(hnat_priv->wan))) ||	\
++	 IS_DSA_WAN(dev) || IS_BOND(dev))
++#define IS_LAN_GRP(dev) (IS_LAN(dev) || IS_LAN2(dev))
+ #define IS_LAN(dev)								\
+ 	(!strncmp(dev->name, LAN_DEV_NAME, strlen(LAN_DEV_NAME)) ||		\
+-	 IS_BOND(dev))
+-#define IS_LAN2(dev) (!strncmp(dev->name, LAN2_DEV_NAME,			\
+-		      strlen(LAN2_DEV_NAME)))
++	 IS_DSA_LAN(dev) || IS_BOND(dev))
++#define IS_LAN2(dev) (LAN2_DEV_NAME[0] && !strncmp((dev)->name, LAN2_DEV_NAME,	\
++		      strlen(LAN2_DEV_NAME)) && !IS_EXT(dev))
+ #define IS_BR(dev) (!strncmp(dev->name, "br", 2))
+-#define IS_BOND(dev) (!strncmp(dev->name, "bond", 4))
++#define IS_BOND(dev) (netif_is_bond_master(dev))
+ #define IS_WHNAT(dev)								\
+ 	((hnat_priv->data->whnat &&						\
+ 	 (get_wifi_hook_if_index_from_dev(dev) != 0)) ? 1 : 0)
+@@ -1211,9 +1415,16 @@ enum FoeIpAct {
+ #define IS_GMAC1_MODE ((hnat_priv->gmac_num == 1) ? 1 : 0)
+ #define IS_HQOS_MODE (qos_toggle == 1)
+ #define IS_PPPQ_MODE (qos_toggle == 2)		/* Per Port Per Queue */
+-#define IS_PPPQ_PATH(dev, skb) \
+-	((IS_DSA_1G_LAN(dev) || IS_DSA_WAN(dev)) || \
++bool hnat_is_dev_speed_under(const struct net_device *dev, u32 speed);
++#if defined(CONFIG_MEDIATEK_NETSYS_V3)
++#define IS_PPPQ_PATH(dev, skb)						\
++	(hnat_is_dev_speed_under(dev, SPEED_1000) ||			\
++	 (FROM_WED(skb) && hnat_is_dev_speed_under(dev, SPEED_2500)))
++#else
++#define IS_PPPQ_PATH(dev, skb)						\
++	((IS_DSA_1G_LAN(dev) || IS_DSA_WAN(dev)) ||			\
+ 	 (FROM_WED(skb) && IS_DSA_LAN(dev)))
++#endif
+ #define IS_HQOS_DL_MODE (IS_HQOS_MODE && qos_dl_toggle)
+ #define IS_HQOS_UL_MODE (IS_HQOS_MODE && qos_ul_toggle)
+ #define MAX_PPPQ_PORT_NUM	6
+@@ -1241,9 +1452,21 @@ enum FoeIpAct {
+ 	})
+ 
+ #define IS_DSA_LAN(dev) (!strncmp(dev->name, "lan", 3))
+-#define IS_DSA_1G_LAN(dev) (!strncmp(dev->name, "lan", 3) &&		       \
+-			    strcmp(dev->name, "lan5"))
++#define IS_DSA_1G_LAN(dev) (!strncmp(dev->name, "lan", 3))
+ #define IS_DSA_WAN(dev) (!strncmp(dev->name, "wan", 3))
++#if IS_ENABLED(CONFIG_NET_DSA)
++#define IS_DSA_TAG_PROTO_8021Q(dp)					\
++	((dp)->cpu_dp && (dp)->cpu_dp->tag_ops &&			\
++	 ((dp)->cpu_dp->tag_ops->proto == DSA_TAG_PROTO_8021Q ||	\
++	  (dp)->cpu_dp->tag_ops->proto == DSA_TAG_PROTO_MXL862_8021Q ||	\
++	  (dp)->cpu_dp->tag_ops->proto == DSA_TAG_PROTO_RTL837X_8021Q))
++#define IS_DSA_TAG_PROTO_MTK(dp)					\
++	((dp)->cpu_dp && (dp)->cpu_dp->tag_ops &&			\
++	 (dp)->cpu_dp->tag_ops->proto == DSA_TAG_PROTO_MTK)
++#else
++#define IS_DSA_TAG_PROTO_8021Q(dp)	0
++#define IS_DSA_TAG_PROTO_MTK(dp)	0
++#endif
+ #define NONE_DSA_PORT 0xff
+ #define MAX_CRSN_NUM 32
+ #define IPV6_HDR_LEN 40
+@@ -1259,6 +1482,27 @@ enum FoeIpAct {
+ #endif
+ 
+ #define UDF_PINGPONG_IFIDX GENMASK(6, 0)
++#define HNAT_EXT_SLOT_BASE 64
++static inline void hnat_ext_slot_set_locked(struct mtk_hnat *priv,
++					    int slot_id,
++					    struct net_device *dev)
++{
++	struct net_device *old;
++	int idx;
++
++	if (!priv || slot_id < HNAT_EXT_SLOT_BASE ||
++	    slot_id >= HNAT_EXT_SLOT_BASE + MAX_EXT_DEVS)
++		return;
++	idx = slot_id - HNAT_EXT_SLOT_BASE;
++	old = rcu_dereference_protected(priv->ext_slot_dev[idx],
++					lockdep_is_held(&priv->ext_if_lock));
++	rcu_assign_pointer(priv->ext_slot_dev[idx], dev);
++	if (!old && dev)
++		atomic_inc(&priv->ext_active_cnt);
++	else if (old && !dev)
++		atomic_dec(&priv->ext_active_cnt);
++}
++#define HNAT_MAPE_WAN_IFIDX 127
+ #define UDF_HNAT_PRE_FILLED BIT(7)
+ 
+ #define HQOS_FLAG(dev, skb, qid)			\
+@@ -1276,6 +1520,23 @@ enum FoeIpAct {
+ 
+ extern const struct of_device_id of_hnat_match[];
+ extern struct mtk_hnat *hnat_priv;
++extern struct net_device *ppd_dev;
++
++static inline void hnat_assign_held_dev(struct net_device **slot,
++					struct net_device *new_dev)
++{
++	struct net_device *old_dev;
++
++	if (!slot)
++		return;
++	if (READ_ONCE(*slot) == new_dev)
++		return;
++	if (new_dev)
++		dev_hold(new_dev);
++	old_dev = xchg(slot, new_dev);
++	if (old_dev)
++		dev_put(old_dev);
++}
+ 
+ static inline int is_hnat_pre_filled(struct foe_entry *entry)
+ {
+@@ -1289,11 +1550,65 @@ static inline int is_hnat_pre_filled(struct foe_entry *entry)
+ 	return !!(udf & UDF_HNAT_PRE_FILLED);
+ }
+ 
++static inline void foe_clear_pre_filled(struct foe_entry *entry)
++{
++	if (IS_IPV4_GRP(entry))
++		entry->ipv4_hnapt.act_dp &= ~UDF_HNAT_PRE_FILLED;
++	else
++		entry->ipv6_5t_route.act_dp &= ~UDF_HNAT_PRE_FILLED;
++}
++
++/* MTK special tag in etype: TPID of the VLAN sharing its layer (tag_mtk.c) */
++#define HNAT_STAG_TPID_8021Q		BIT(8)
++#define HNAT_STAG_TPID_8021AD		BIT(9)
++#define HNAT_STAG_TPID_MASK		(HNAT_STAG_TPID_8021Q | HNAT_STAG_TPID_8021AD)
++
++static inline void hnat_copy_foe_info(struct foe_entry *dst,
++				      const struct foe_entry *src)
++{
++	size_t offset = offsetof(struct foe_entry, ipv6_hnapt.ipv6_sip0);
++
++	memcpy((u8 *)dst + offset, (const u8 *)src + offset,
++	       sizeof(*dst) - offset);
++}
++
++static inline int hnat_entry_vlan_fields(struct foe_entry *entry, u16 **vlan1,
++					 u16 **vlan2, u16 **etype)
++{
++	if (IS_IPV4_GRP(entry)) {
++		*vlan1 = &entry->ipv4_hnapt.vlan1;
++		*vlan2 = &entry->ipv4_hnapt.vlan2;
++		*etype = &entry->ipv4_hnapt.etype;
++	} else if (IS_IPV6_GRP(entry)) {
++		*vlan1 = &entry->ipv6_5t_route.vlan1;
++		*vlan2 = &entry->ipv6_5t_route.vlan2;
++		*etype = &entry->ipv6_5t_route.etype;
++	} else {
++		return -EINVAL;
++	}
++
++	return 0;
++}
++
+ int hnat_dsa_fill_stag(const struct net_device *netdev,
+ 		       struct foe_entry *entry,
+ 		       struct flow_offload_hw_path *hw_path,
+ 		       u16 eth_proto, int mape);
+ int hnat_dsa_get_port(struct net_device **dev);
++#if defined(CONFIG_NET_DSA)
++const struct dsa_port *
++hnat_dsa_resolve_dp(const struct net_device *netdev,
++		    const struct flow_offload_hw_path *hw_path,
++		    struct net_device **resolved_dev);
++#else
++static inline const struct dsa_port *
++hnat_dsa_resolve_dp(const struct net_device *netdev,
++		    const struct flow_offload_hw_path *hw_path,
++		    struct net_device **resolved_dev)
++{
++	return ERR_PTR(-ENODEV);
++}
++#endif
+ static inline bool hnat_dsa_is_enable(struct mtk_hnat *priv)
+ {
+ #if defined(CONFIG_NET_DSA)
+@@ -1311,6 +1626,10 @@ void hnat_unregister_nf_hooks(void);
+ int whnat_adjust_nf_hooks(void);
+ int mtk_hqos_ptype_cb(struct sk_buff *skb, struct net_device *dev,
+ 		      struct packet_type *pt, struct net_device *unused);
++#if defined(CONFIG_MEDIATEK_NETSYS_V3)
++bool mtk_hnat_hqos_ext_rx_match_rxd(u32 rxd5);
++bool mtk_hnat_hqos_ext_rx_match_skb(struct sk_buff *skb);
++#endif
+ int hnat_write_cache_line(u32 ppe_id, int line, u32 tag, u32 state, u32 *data);
+ extern int dbg_cpu_reason;
+ extern int debug_level;
+@@ -1319,15 +1638,48 @@ extern struct hnat_desc headroom[DEF_ETRY_NUM];
+ extern int qos_dl_toggle;
+ extern int qos_ul_toggle;
+ extern int hook_toggle;
++extern int mcast_hook_toggle;
++bool mtk_hnat_rx_fastpath(struct sk_buff *skb);
+ extern int mape_toggle;
+ extern int qos_toggle;
++extern int tnl_toggle;
++extern bool pppoe_br_rule_mode;
++extern int sqm_toggle;
++#if defined(CONFIG_MEDIATEK_NETSYS_V3)
++extern int wed_hqos_toggle;
++#endif
++extern int qos_dpi_toggle;
++extern bool qos_ack_prio;
++extern int (*mtk_tnl_encap_offload)(struct sk_buff *skb, struct ethhdr *eth);
++extern int (*mtk_tnl_decap_offload)(struct sk_buff *skb);
++extern bool (*mtk_tnl_decap_offloadable)(struct sk_buff *skb);
++struct foe_entry *hnat_get_foe_entry(u32 ppe_id, u32 index);
++extern bool (*mtk_crypto_offloadable)(struct sk_buff *skb);
++extern int hnat_bind_crypto_entry(struct sk_buff *skb,
++				  const struct net_device *dev,
++				  int fill_inner_info);
++extern void foe_clear_crypto_entry(u32 cdrt_idx);
+ 
+ int ext_if_add(struct extdev_entry *ext_entry);
+ int ext_if_del(struct extdev_entry *ext_entry);
++int ext_if_del_locked(struct extdev_entry *ext_entry);
+ void cr_set_field(void __iomem *reg, u32 field, u32 val);
+ int mtk_sw_nat_hook_tx(struct sk_buff *skb, int gmac_no);
+ int mtk_sw_nat_hook_rx(struct sk_buff *skb);
++int hnat_mcast_foe_bind_handle(const u8 *dmac, u32 ppe_id, u32 foe_idx,
++			       struct foe_entry *entry, int ifindex);
++bool hnat_mcast_chk_blist(struct foe_entry *entry);
++uint8_t get_wifi_hook_if_index_from_dev(const struct net_device *dev);
++
++static inline bool hnat_mcast_enabled(void)
++{
++	return (hnat_npu_mcast_active() && READ_ONCE(mcast_hook_toggle)) ||
++	       (hnat_priv && hnat_priv->data->mcast);
++}
+ void foe_clear_all_bind_entries(void);
++void hnat_qos_invalidate_caches(void);
++void hnat_qos_get_dpi_stats(u64 *rt, u64 *fair, u64 *video, u64 *p2p, u64 *eqos);
++void hnat_qos_reset_dpi_stats(void);
+ void mtk_ppe_dev_register_hook(struct net_device *dev);
+ void mtk_ppe_dev_unregister_hook(struct net_device *dev);
+ int nf_hnat_netdevice_event(struct notifier_block *unused, unsigned long event,
+@@ -1339,21 +1691,162 @@ uint32_t hnat_cpu_reason_cnt(struct sk_buff *skb);
+ int hnat_enable_hook(void);
+ int hnat_disable_hook(void);
+ void hnat_cache_ebl(int enable);
++void __hnat_cache_ebl(u32 ppe_id, int enable);
++void hnat_cache_clr(u32 ppe_id);
+ void hnat_qos_shaper_ebl(u32 id, u32 enable);
+-void set_gmac_ppe_fwd(int gmac_no, int enable);
++void set_gmac_ppe_fwd(int port, int enable);
+ int entry_detail(u32 ppe_id, int index);
+ int entry_delete_by_mac(u8 *mac);
+ int entry_delete(u32 ppe_id, int index);
++void __entry_delete(struct foe_entry *entry);
++bool pppoe_br_rule_exist(const struct pppoe_br_rule *rule);
++int pppoe_br_rule_add(const struct pppoe_br_rule *rule);
++int pppoe_br_rule_del(const struct pppoe_br_rule *rule);
++void pppoe_br_rule_flush(void);
++void pppoe_br_entry_invalidate(const struct pppoe_br_rule *rule);
++void pppoe_br_rule_dump(void);
+ int hnat_warm_init(void);
+ u32 hnat_get_ppe_hash(struct foe_entry *entry);
+ int mtk_ppe_get_xlat_v4_by_v6(struct in6_addr *ipv6, u32 *ipv4);
+ int mtk_ppe_get_xlat_v6_by_v4(u32 *ipv4, struct in6_addr *ipv6,
+ 			      struct in6_addr *prefix);
+ 
++int hnat_mib_sample_entry(struct mtk_hnat *h, u32 ppe_id, u32 index,
++			  enum hnat_mib_op op, struct hnat_accounting *out);
+ struct hnat_accounting *hnat_get_count(struct mtk_hnat *h, u32 ppe_id,
+ 				       u32 index, struct hnat_accounting *diff);
++int hnat_get_ct_delta(struct mtk_hnat *h, u32 ppe_id, u32 index,
++		      struct hnat_accounting *delta);
++int hnat_get_count_snapshot(struct mtk_hnat *h, u32 ppe_id, u32 index,
++			    struct hnat_accounting *snapshot);
++int hnat_get_count_snapshot_token(struct mtk_hnat *h, u32 ppe_id, u32 index,
++				  struct hnat_accounting *snapshot,
++				  struct hnat_mib_token *token);
++bool hnat_mib_bind_begin(struct mtk_hnat *h, u32 ppe_id, u32 index,
++			 struct hnat_mib_bind_guard *guard);
++void hnat_mib_bind_end(struct mtk_hnat *h, u32 ppe_id,
++		       struct hnat_mib_bind_guard *guard);
++void hnat_note_ppe_bind_locked(struct mtk_hnat *h);
++void hnat_note_ppe_prefill_locked(struct mtk_hnat *h);
++void hnat_invalidate_ppe_occupancy_locked(struct mtk_hnat *h);
++void hnat_refresh_ppe_occupancy(struct mtk_hnat *h);
++struct mtk_roam_batch;
++struct mtk_roam_stats;
++u32 hnat_roam_flush_batch(const struct mtk_roam_batch *batch);
++void hnat_roam_stats(struct mtk_roam_stats *stats);
++bool hnat_foe_flush_mac_chunked(const u8 *mac, bool match_meta);
++
++struct mtk_eth_hnat_tx;
++struct mtk_flow_multitier_ops;
++
++extern const struct mtk_flow_multitier_ops mtk_hnat_multitier_ops;
++
++int hnat_quiesce_ppe_locked(struct mtk_hnat *h, struct mtk_eth_hnat_tx *tx,
++			    u32 ppe_id);
++void hnat_retain_unquiesced_ppe_tables(struct mtk_hnat *h,
++				       struct mtk_eth_hnat_tx *tx,
++				       u32 ppe_id);
+ 
+ static inline u16 foe_timestamp(struct mtk_hnat *h)
+ {
+ 	return (readl(hnat_priv->fe_base + 0x0010)) & 0xffff;
+ }
++
++static inline bool hnat_dev_is_rawip_ext(const struct net_device *dev)
++{
++	return dev && (dev->type == ARPHRD_NONE || dev->type == ARPHRD_RAWIP);
++}
++
++static inline bool hnat_dev_is_noarp_ext(const struct net_device *dev)
++{
++	return dev && (hnat_dev_is_rawip_ext(dev) ||
++		       (dev->flags & (IFF_NOARP | IFF_POINTOPOINT)));
++}
++
++static inline bool hnat_skb_has_eth_hdr(const struct sk_buff *skb)
++{
++	const unsigned char *net_hdr;
++
++	if (!skb || !skb_mac_header_was_set(skb))
++		return false;
++
++	net_hdr = (const unsigned char *)ip_hdr(skb);
++	if (!net_hdr || net_hdr > skb->data)
++		return false;
++
++	return skb_mac_header(skb) < net_hdr &&
++	       (size_t)(net_hdr - skb_mac_header(skb)) >= ETH_HLEN;
++}
++
++static inline __be16 hnat_skb_l3_proto(const struct sk_buff *skb)
++{
++	const struct iphdr *iph;
++
++	if (!skb)
++		return 0;
++
++	if (skb->protocol == htons(ETH_P_IP) ||
++	    skb->protocol == htons(ETH_P_IPV6))
++		return skb->protocol;
++
++	if (skb->len < 1)
++		return 0;
++
++	iph = ip_hdr(skb);
++	if ((const unsigned char *)iph >= skb->head &&
++	    (const unsigned char *)iph <= skb->data) {
++		if (iph->version == 6)
++			return htons(ETH_P_IPV6);
++		if (iph->version == 4)
++			return htons(ETH_P_IP);
++		return 0;
++	}
++
++	if (skb_headlen(skb) >= 1) {
++		u8 ver = skb->data[0] >> 4;
++
++		if (ver == 6)
++			return htons(ETH_P_IPV6);
++		if (ver == 4)
++			return htons(ETH_P_IP);
++	}
++
++	return 0;
++}
++
++static inline void hnat_fill_ext_wwan_mac(int ext_slot, u8 *mac)
++{
++	mac[0] = 0x02;
++	mac[1] = 'm';
++	mac[2] = 't';
++	mac[3] = 'k';
++	mac[4] = 'w';
++	mac[5] = (u8)(ext_slot & 0xff);
++}
++
++static inline void hnat_fill_ext_ppd_mac(const struct net_device *ppd, u8 *mac)
++{
++	static const u8 fallback_ppd_mac[ETH_ALEN] = {
++		0x02, 'm', 't', 'k', 'p', 0x01
++	};
++
++	if (ppd && is_valid_ether_addr(ppd->dev_addr))
++		ether_addr_copy(mac, ppd->dev_addr);
++	else
++		ether_addr_copy(mac, fallback_ppd_mac);
++}
++
++static inline void hnat_fill_rawip_pseudo_eth(struct ethhdr *eth,
++					      const struct net_device *wwan_dev,
++					      __be16 proto, int ext_slot,
++					      const struct net_device *ppd)
++{
++	(void)wwan_dev;
++	if (!eth)
++		return;
++
++	hnat_fill_ext_ppd_mac(ppd, eth->h_dest);
++	hnat_fill_ext_wwan_mac(ext_slot, eth->h_source);
++	eth->h_proto = proto;
++}
++
+diff --git a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_mcast.c b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_mcast.c
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_mcast.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_mcast.c
+@@ -1,354 +1,2407 @@
+-/*   This program is free software; you can redistribute it and/or modify
+- *   it under the terms of the GNU General Public License as published by
+- *   the Free Software Foundation; version 2 of the License
+- *
+- *   This program is distributed in the hope that it will be useful,
+- *   but WITHOUT ANY WARRANTY; without even the implied warranty of
+- *   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+- *   GNU General Public License for more details.
+- *
+- *   Copyright (C) 2014-2016 Zhiqiang Yang <zhiqiang.yang@mediatek.com>
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Copyright (C) 2014-2016 Zhiqiang Yang <zhiqiang.yang@mediatek.com>
+  */
+-#include <net/sock.h>
++
++#include <linux/if_bridge.h>
++#include <linux/in.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
+ #include <linux/netlink.h>
+ #include <linux/rtnetlink.h>
+-#include <linux/if_bridge.h>
++#include <linux/rwsem.h>
++#include <linux/timer.h>
++#include <net/dsa.h>
++#include <net/netfilter/nf_flow_table.h>
++#include <net/netlink.h>
++#include <net/sock.h>
++#include "../mtk_eth_soc.h"
++#include "../mtk_eth_reset.h"
+ #include "hnat.h"
+ 
+-/* *
+- * mcast_entry_get - Returns the index of an unused entry
+- * or an already existed entry in mtbl
+- */
+-static int mcast_entry_get(u16 vlan_id, u32 dst_mac)
++static bool mcast_auto_enable = true;
++module_param(mcast_auto_enable, bool, 0644);
++MODULE_PARM_DESC(mcast_auto_enable,
++		 "Auto-enable HNAT multicast hook when npu-mcast registers ops");
++
++static bool wifi_mcast_offload = true;
++module_param(wifi_mcast_offload, bool, 0644);
++MODULE_PARM_DESC(wifi_mcast_offload,
++		 "Enable Wi-Fi M2U NPU multicast offload when bridge is active");
++
++static DECLARE_RWSEM(hnat_wifi_bridge_rwsem);
++static const struct hnat_npu_wifi_mcast_bridge_ops *hnat_wifi_bridge_ops;
++
++static DECLARE_RWSEM(hnat_wifi_driver_rwsem);
++
++bool hnat_mcast_is_non_mtk_dsa_dev(const struct net_device *dev)
+ {
+-	int index = -1;
+-	u8 i;
+-	struct ppe_mcast_group *p = hnat_priv->pmcast->mtbl;
+-	u8 max = hnat_priv->pmcast->max_entry;
++#if IS_ENABLED(CONFIG_NET_DSA)
++	const struct dsa_port *dp;
+ 
+-	for (i = 0; i < max; i++) {
+-		if ((index == -1) && (!p->valid)) {
+-			index = i; /*get the first unused entry index*/
+-			continue;
+-		}
+-		if ((p->vid == vlan_id) && (p->mac_hi == dst_mac)) {
+-			index = i;
+-			break;
+-		}
+-		p++;
+-	}
+-	if (index == -1)
+-		pr_info("%s:group table is full\n", __func__);
++	if (!dev)
++		return false;
+ 
+-	return index;
++	dp = dsa_port_from_netdev((struct net_device *)dev);
++	return !IS_ERR_OR_NULL(dp) && !IS_DSA_TAG_PROTO_MTK(dp);
++#else
++	return false;
++#endif
+ }
+ 
+-static void get_mac_from_mdb_entry(struct br_mdb_entry *entry,
+-				   u32 *mac_hi, u16 *mac_lo)
++static inline bool hnat_mcast_bmp_is_pdma_only(u32 bmp)
+ {
+-	switch (ntohs(entry->addr.proto)) {
+-	case ETH_P_IP:
+-		*mac_lo = 0x0100;
+-		*mac_hi = swab32((entry->addr.u.ip4 & 0xfffffe00) + 0x5e);
+-		break;
+-	case ETH_P_IPV6:
+-		*mac_lo = 0x3333;
+-		*mac_hi = swab32(entry->addr.u.ip6.s6_addr32[3]);
+-		break;
+-	}
+-	trace_printk("%s:group mac_h=0x%08x, mac_l=0x%04x\n",
+-		     __func__, *mac_hi, *mac_lo);
++	return bmp == 0 || bmp == (1U << MCAST_TO_PDMA);
++}
++
++struct npu_hnat_mcast_ops __rcu *hnat_mc_ops;
++EXPORT_SYMBOL(hnat_mc_ops);
++
++static DEFINE_MUTEX(hnat_mcast_ops_mutex);
++
++bool (*hnat_mcast_eth_ext_link_handle)(bool up);
++EXPORT_SYMBOL(hnat_mcast_eth_ext_link_handle);
++
++int (*mtk_hnat_mcast_blist)(u8 *ip, u32 mask, bool add, bool is_ipv4);
++EXPORT_SYMBOL(mtk_hnat_mcast_blist);
++
++int (*mtk_hnat_mcast_offload)(bool enable);
++EXPORT_SYMBOL(mtk_hnat_mcast_offload);
++
++static int (*mtk_wifi_mcast_get_group_info)(u32 id, void *data);
++
++bool hnat_mcast_wifi_offload_ready(void)
++{
++	return READ_ONCE(wifi_mcast_offload) &&
++	       hnat_npu_mcast_active() &&
++	       READ_ONCE(hnat_wifi_bridge_ops) != NULL &&
++	       READ_ONCE(mtk_wifi_mcast_get_group_info) != NULL;
++}
++
++int hnat_wifi_mcast_bridge_register(const struct hnat_npu_wifi_mcast_bridge_ops *ops)
++{
++	int ret = 0;
++
++	if (!ops || !ops->client_insert || !ops->client_delete || !ops->bss_set)
++		return -EINVAL;
++
++	down_write(&hnat_wifi_bridge_rwsem);
++	if (hnat_wifi_bridge_ops)
++		ret = -EBUSY;
++	else
++		WRITE_ONCE(hnat_wifi_bridge_ops, ops);
++	up_write(&hnat_wifi_bridge_rwsem);
++
++	return ret;
++}
++EXPORT_SYMBOL(hnat_wifi_mcast_bridge_register);
++
++void hnat_wifi_mcast_bridge_unregister(const struct hnat_npu_wifi_mcast_bridge_ops *ops)
++{
++	down_write(&hnat_wifi_bridge_rwsem);
++	if (!ops || hnat_wifi_bridge_ops == ops)
++		WRITE_ONCE(hnat_wifi_bridge_ops, NULL);
++	up_write(&hnat_wifi_bridge_rwsem);
++}
++EXPORT_SYMBOL(hnat_wifi_mcast_bridge_unregister);
++
++bool hnat_wifi_mcast_bridge_available(void)
++{
++	return READ_ONCE(wifi_mcast_offload) &&
++	       READ_ONCE(hnat_wifi_bridge_ops) != NULL;
++}
++EXPORT_SYMBOL(hnat_wifi_mcast_bridge_available);
++
++int hnat_wifi_mcast_client_insert(struct hnat_wifi_mcast_client *client)
++{
++	const struct hnat_npu_wifi_mcast_bridge_ops *ops;
++	int ret = -ENODEV;
++
++	if (!client)
++		return -EINVAL;
++
++	down_read(&hnat_wifi_bridge_rwsem);
++	ops = hnat_wifi_bridge_ops;
++	if (READ_ONCE(wifi_mcast_offload) && ops && ops->client_insert)
++		ret = ops->client_insert(client);
++	up_read(&hnat_wifi_bridge_rwsem);
++
++	return ret;
++}
++EXPORT_SYMBOL(hnat_wifi_mcast_client_insert);
++
++int hnat_wifi_mcast_client_delete(const struct hnat_wifi_mcast_client *client)
++{
++	const struct hnat_npu_wifi_mcast_bridge_ops *ops;
++	int ret = -ENODEV;
++
++	if (!client)
++		return -EINVAL;
++
++	down_read(&hnat_wifi_bridge_rwsem);
++	ops = hnat_wifi_bridge_ops;
++	if (ops && ops->client_delete)
++		ret = ops->client_delete(client);
++	up_read(&hnat_wifi_bridge_rwsem);
++
++	return ret;
++}
++EXPORT_SYMBOL(hnat_wifi_mcast_client_delete);
++
++int hnat_wifi_mcast_bss_set(u8 bssid, bool enable)
++{
++	const struct hnat_npu_wifi_mcast_bridge_ops *ops;
++	int ret = -ENODEV;
++
++	down_read(&hnat_wifi_bridge_rwsem);
++	ops = hnat_wifi_bridge_ops;
++	if ((!enable || READ_ONCE(wifi_mcast_offload)) && ops && ops->bss_set)
++		ret = ops->bss_set(bssid, enable);
++	up_read(&hnat_wifi_bridge_rwsem);
++
++	return ret;
+ }
++EXPORT_SYMBOL(hnat_wifi_mcast_bss_set);
++
++#define BMP_IS_SINGLE_PORT(pse_bmp)  (hweight32(pse_bmp) == 1)
+ 
+-/*set_hnat_mtbl - set ppe multicast register*/
+-static int set_hnat_mtbl(struct ppe_mcast_group *group, u32 ppe_id, int index)
++enum hnat_mcast_npu_op_kind {
++	HNAT_MCAST_OP_DEL = 0,
++	HNAT_MCAST_OP_ADD,
++};
++
++struct hnat_mcast_npu_op {
++	struct list_head list;
++	enum hnat_mcast_npu_op_kind kind;
++	struct mcast_offload_info mc_info;
++	struct hnat_mcast_group_ip grp_ip;
++	bool from_bind;
++};
++
++struct hnat_mcast_hw_op {
++	struct list_head list;
++	int ppe_id;
++	int foe_idx;
++	bool delete_foe;
++	bool update_foe;
++	bool clr_cache;
++	struct foe_entry new_foe;
++};
++
++struct hnat_mcast_path_work {
++	struct work_struct work;
++	int group_idx;
++	bool hw_path;
++};
++
++static int set_hnat_mtbl(u8 *mac, int index, int ppe_id, u32 pse_bmp)
+ {
+ 	struct ppe_mcast_h mcast_h;
+ 	struct ppe_mcast_l mcast_l;
+-	u16 mac_lo = group->mac_lo;
+-	u32 mac_hi = group->mac_hi;
+-	u8 mc_port = group->mc_port;
++	u16 mac_hi = DMAC_TO_HI16(mac);
++	u32 mac_lo = DMAC_TO_LO32(mac);
+ 	void __iomem *reg;
+ 
+-	if (ppe_id >= CFG_PPE_NUM)
++	if (!hnat_priv || ppe_id < 0 || ppe_id >= CFG_PPE_NUM ||
++	    !hnat_priv->ppe_base[ppe_id])
+ 		return -EINVAL;
+ 
+ 	mcast_h.u.value = 0;
+ 	mcast_l.addr = 0;
+-	if (mac_lo == 0x0100)
++	if (mac_hi == 0x0100)
+ 		mcast_h.u.info.mc_mpre_sel = 0;
+-	else if (mac_lo == 0x3333)
++	else if (mac_hi == 0x3333)
+ 		mcast_h.u.info.mc_mpre_sel = 1;
++	else
++		return -EINVAL;
++
++	mcast_h.u.info.mc_px_en = pse_bmp;
++	mcast_l.addr = mac_lo;
+ 
+-	mcast_h.u.info.mc_px_en = mc_port;
+-	mcast_l.addr = mac_hi;
+-	mcast_h.u.info.valid = group->valid;
+-	trace_printk("%s:index=%d,group info=0x%x,addr=0x%x\n",
+-		     __func__, index, mcast_h.u.value, mcast_l.addr);
+ 	if (index < 0x10) {
+-		reg = hnat_priv->ppe_base[ppe_id] + PPE_MCAST_H_0 + ((index) * 8);
++		reg = hnat_priv->ppe_base[ppe_id] + PPE_MCAST_H_0 + (index * 8);
+ 		writel(mcast_h.u.value, reg);
+-		reg = hnat_priv->ppe_base[ppe_id] + PPE_MCAST_L_0 + ((index) * 8);
++		reg = hnat_priv->ppe_base[ppe_id] + PPE_MCAST_L_0 + (index * 8);
+ 		writel(mcast_l.addr, reg);
+ 	} else {
+ 		index = index - 0x10;
+-		reg = hnat_priv->fe_base + PPE_MCAST_H_10 + ((index) * 8);
+-		writel(mcast_h.u.value, reg);
+-		reg = hnat_priv->fe_base + PPE_MCAST_L_10 + ((index) * 8);
++		reg = hnat_priv->ppe_base[ppe_id] + PPE_MCAST_H_10 + (index * 8);
+ 		writel(mcast_h.u.value, reg);
++		reg = hnat_priv->ppe_base[ppe_id] + PPE_MCAST_L_10 + (index * 8);
++		writel(mcast_l.addr, reg);
+ 	}
+ 
+ 	return 0;
+ }
+ 
+-/**
+- * hnat_mcast_table_update -
+- *	1.get a valid group entry
+- *	2.update group info
+- *		a.update eif&oif count
+- *		b.eif ==0 & oif == 0,delete it from group table
+- *		c.oif != 0,set mc forward port to cpu,else do not forward to cpu
+- *	3.set the group info to ppe register
+- */
+-static int hnat_mcast_table_update(int type, struct br_mdb_entry *entry)
++static void clr_hnat_mtbl(int ppe_id, int index)
+ {
+-	struct net_device *dev;
+-	u32 mac_hi = 0;
+-	u16 mac_lo = 0;
+-	int i, index;
+-	struct ppe_mcast_group *group;
++	void __iomem *reg;
+ 
+-	rcu_read_lock();
+-	dev = dev_get_by_index_rcu(&init_net, entry->ifindex);
+-	if (!dev) {
+-		rcu_read_unlock();
+-		return -ENODEV;
++	if (!hnat_priv || ppe_id < 0 || ppe_id >= CFG_PPE_NUM ||
++	    !hnat_priv->ppe_base[ppe_id] || index < 0)
++		return;
++
++	if (index < 0x10) {
++		reg = hnat_priv->ppe_base[ppe_id] + PPE_MCAST_H_0 + (index * 8);
++		writel(0, reg);
++		reg = hnat_priv->ppe_base[ppe_id] + PPE_MCAST_L_0 + (index * 8);
++		writel(0, reg);
++	} else {
++		index = index - 0x10;
++		reg = hnat_priv->ppe_base[ppe_id] + PPE_MCAST_H_10 + (index * 8);
++		writel(0, reg);
++		reg = hnat_priv->ppe_base[ppe_id] + PPE_MCAST_L_10 + (index * 8);
++		writel(0, reg);
+ 	}
+-	rcu_read_unlock();
++}
+ 
+-	get_mac_from_mdb_entry(entry, &mac_hi, &mac_lo);
+-	index = mcast_entry_get(entry->vid, mac_hi);
+-	if (index == -1)
+-		return -1;
++static int hnat_mcast_get_mac_from_mdb(const struct br_mdb_entry *entry, u8 *mac)
++{
++	u32 ip;
+ 
+-	group = &hnat_priv->pmcast->mtbl[index];
+-	group->mac_hi = mac_hi;
+-	group->mac_lo = mac_lo;
+-	switch (type) {
+-	case RTM_NEWMDB:
+-		if (IS_LAN(dev) || IS_WAN(dev))
+-			group->eif++;
+-		else
+-			group->oif++;
+-		group->vid = entry->vid;
+-		group->valid = true;
++	switch (ntohs(entry->addr.proto)) {
++	case ETH_P_IP:
++		ip = be32_to_cpu(entry->addr.u.ip4);
++		mac[0] = 0x01;
++		mac[1] = 0x00;
++		mac[2] = 0x5e;
++		mac[3] = (ip >> 16) & 0x7F;
++		mac[4] = (ip >> 8) & 0xFF;
++		mac[5] = ip & 0xFF;
+ 		break;
+-	case RTM_DELMDB:
+-		if (group->valid) {
+-			if (IS_LAN(dev) || IS_WAN(dev))
+-				group->eif--;
+-			else
+-				group->oif--;
+-			}
++	case ETH_P_IPV6:
++		ip = be32_to_cpu(entry->addr.u.ip6.s6_addr32[3]);
++		mac[0] = 0x33;
++		mac[1] = 0x33;
++		mac[2] = (ip >> 24) & 0xFF;
++		mac[3] = (ip >> 16) & 0xFF;
++		mac[4] = (ip >> 8) & 0xFF;
++		mac[5] = ip & 0xFF;
+ 		break;
+-	}
+-	trace_printk("%s:devname=%s,eif=%d,oif=%d\n", __func__,
+-		     dev->name, group->eif, group->oif);
+-	if (group->valid) {
+-		if (group->oif && group->eif)
+-			/*eth&wifi both in group,forward to cpu&GDMA1*/
+-			group->mc_port = (MCAST_TO_PDMA || MCAST_TO_GDMA1);
+-		else if (group->oif)
+-			/*only wifi in group,forward to cpu only*/
+-			group->mc_port = MCAST_TO_PDMA;
+-		else
+-			/*only eth in group,forward to GDMA1 only*/
+-			group->mc_port = MCAST_TO_GDMA1;
+-		if (!group->oif && !group->eif)
+-			/*nobody in this group,clear the entry*/
+-			memset(group, 0, sizeof(struct ppe_mcast_group));
+-
+-		for (i = 0; i < CFG_PPE_NUM; i++)
+-			set_hnat_mtbl(group, i, index);
++	default:
++		return -EINVAL;
+ 	}
+ 
+ 	return 0;
+ }
+ 
+-static void hnat_mcast_nlmsg_handler(struct work_struct *work)
++static struct ppe_mcast_group *
++hnat_mcast_find_group_by_ip(const struct hnat_mcast_group_ip *key)
+ {
+-	struct sk_buff *skb = NULL;
+-	struct nlmsghdr *nlh;
+-	struct nlattr *nest, *nest2, *info;
+-	struct br_port_msg *bpm;
+-	struct br_mdb_entry *entry;
+-	struct ppe_mcast_table *pmcast;
+-	struct sock *sk;
++	struct ppe_mcast_group *group, *result = NULL;
+ 
+-	pmcast = container_of(work, struct ppe_mcast_table, work);
+-	sk = pmcast->msock->sk;
++	if (!key || !hnat_priv || !hnat_priv->pmcast)
++		return NULL;
+ 
+-	while ((skb = skb_dequeue(&sk->sk_receive_queue))) {
+-		nlh = nlmsg_hdr(skb);
+-		if (!nlmsg_ok(nlh, skb->len)) {
+-			kfree_skb(skb);
+-			continue;
+-		}
+-		bpm = nlmsg_data(nlh);
+-		nest = nlmsg_find_attr(nlh, sizeof(bpm), MDBA_MDB);
+-		if (!nest) {
+-			kfree_skb(skb);
+-			continue;
+-		}
+-		nest2 = nla_find_nested(nest, MDBA_MDB_ENTRY);
+-		if (nest2) {
+-			info = nla_find_nested(nest2, MDBA_MDB_ENTRY_INFO);
+-			if (!info) {
+-				kfree_skb(skb);
+-				continue;
++	list_for_each_entry(group, &hnat_priv->pmcast->groups, list) {
++		if (key->is_ipv4) {
++			if (group->is_ipv4 && group->dip == key->addr.ip) {
++				result = group;
++				break;
++			}
++		} else {
++			if (!group->is_ipv4 &&
++			    !memcmp(&group->dip6, &key->addr.ipv6,
++				    sizeof(struct in6_addr))) {
++				result = group;
++				break;
+ 			}
+-
+-			entry = (struct br_mdb_entry *)nla_data(info);
+-			trace_printk("%s:cmd=0x%2x,ifindex=0x%x,state=0x%x",
+-				     __func__, nlh->nlmsg_type,
+-				     entry->ifindex, entry->state);
+-			trace_printk("vid=0x%x,ip=0x%x,proto=0x%x\n",
+-				     entry->vid, entry->addr.u.ip4,
+-				     entry->addr.proto);
+-			hnat_mcast_table_update(nlh->nlmsg_type, entry);
+ 		}
+-		kfree_skb(skb);
+ 	}
++
++	return result;
+ }
+ 
+-static void hnat_mcast_nlmsg_rcv(struct sock *sk)
++static void hnat_mcast_group_ip_from_group(const struct ppe_mcast_group *group,
++					   struct hnat_mcast_group_ip *ip)
+ {
+-	struct ppe_mcast_table *pmcast = hnat_priv->pmcast;
+-	struct workqueue_struct *queue = pmcast->queue;
+-	struct work_struct *work = &pmcast->work;
++	memset(ip, 0, sizeof(*ip));
++	ip->is_ipv4 = group->is_ipv4;
++	if (group->is_ipv4)
++		ip->addr.ip = group->dip;
++	else
++		ip->addr.ipv6 = group->dip6;
++}
+ 
+-	queue_work(queue, work);
++static void hnat_mcast_foe_mc_enable(struct foe_entry *entry, bool *clr_cache,
++				     bool to_npu)
++{
++	if (IS_IPV4_GRP(entry)) {
++#if defined(CONFIG_MEDIATEK_NETSYS_V3)
++		entry->ipv4_hnapt.tport_id = 0;
++		entry->ipv4_hnapt.tops_entry = to_npu ? HNAT_NPU_ENTRY_MC : 0;
++#endif
++		entry->ipv4_hnapt.iblk2.fqos = 0;
++		entry->ipv4_hnapt.iblk2.mcast = 1;
++		entry->ipv4_hnapt.iblk2.dp = 0;
++	} else if (IS_IPV6_GRP(entry)) {
++#if defined(CONFIG_MEDIATEK_NETSYS_V3)
++		entry->ipv6_5t_route.tport_id = 0;
++		entry->ipv6_5t_route.tops_entry = to_npu ? HNAT_NPU_ENTRY_MC : 0;
++#endif
++		entry->ipv6_5t_route.iblk2.fqos = 0;
++		entry->ipv6_5t_route.iblk2.mcast = 1;
++		entry->ipv6_5t_route.iblk2.dp = 0;
++	}
++	entry->bfib1.vlan_layer = 0;
++	entry->bfib1.vpm = 0;
++	*clr_cache = true;
+ }
+ 
+-static struct socket *hnat_mcast_netlink_open(struct net *net)
++static void hnat_mcast_foe_stag_update(struct foe_entry *foe, u8 stag,
++				       bool *clr_cache)
+ {
+-	struct socket *sock = NULL;
+-	int ret;
+-	struct sockaddr_nl addr;
++	if (IS_IPV4_GRP(foe))
++		foe->ipv4_hnapt.etype = stag;
++	else if (IS_IPV6_GRP(foe))
++		foe->ipv6_5t_route.etype = stag;
+ 
+-	ret = sock_create_kern(net, PF_NETLINK, SOCK_RAW, NETLINK_ROUTE, &sock);
+-	if (ret < 0)
+-		goto out;
++	if (stag) {
++		foe->bfib1.vlan_layer = 1;
++		if (hnat_priv->data->version == MTK_HNAT_V3)
++			foe->bfib1.vpm = 1;
++	} else {
++		foe->bfib1.vpm = 0;
++	}
++	*clr_cache = true;
++}
+ 
+-	sock->sk->sk_data_ready = hnat_mcast_nlmsg_rcv;
+-	addr.nl_family = PF_NETLINK;
+-	addr.nl_pid = 65536; /*fix me:how to get an unique id?*/
+-	addr.nl_groups = RTMGRP_MDB;
+-	ret = sock->ops->bind(sock, (struct sockaddr *)&addr, sizeof(addr));
+-	if (ret < 0)
+-		goto out;
++static int hnat_mcast_foe_mc_disable(struct foe_entry *foe, u32 pse_bmp,
++				     bool *clr_cache)
++{
++	int dp;
+ 
+-	return sock;
+-out:
+-	if (sock)
+-		sock_release(sock);
++	if (hnat_mcast_bmp_is_pdma_only(pse_bmp) ||
++	    !BMP_IS_SINGLE_PORT(pse_bmp)) {
++		if (pse_bmp && debug_level >= 5)
++			pr_info("Invalid pse_bmp=%x\n", pse_bmp);
++		return -EINVAL;
++	}
+ 
+-	return NULL;
++	switch (__ffs(pse_bmp)) {
++	case MCAST_TO_GDMA1:
++		dp = NR_GMAC1_PORT;
++		break;
++	case MCAST_TO_GDMA2:
++		dp = NR_GMAC2_PORT;
++		break;
++	case MCAST_TO_GDMA3:
++		dp = NR_GMAC3_PORT;
++		break;
++	case MCAST_TO_TDMA:
++		dp = NR_TDMA_PORT;
++		break;
++	default:
++		if (debug_level >= 5)
++			pr_info("Invalid pse_bmp=%x\n", pse_bmp);
++		return -EINVAL;
++	}
++
++	if (IS_IPV4_GRP(foe)) {
++		foe->ipv4_hnapt.iblk2.dp = dp;
++		foe->ipv4_hnapt.iblk2.mcast = 0;
++		foe->ipv4_hnapt.iblk2.fqos = 0;
++#if defined(CONFIG_MEDIATEK_NETSYS_V3)
++		foe->ipv4_hnapt.tport_id = 0;
++		if (dp == NR_TDMA_PORT)
++			foe->ipv4_hnapt.tops_entry = HNAT_NPU_ENTRY_MC;
++		else
++			foe->ipv4_hnapt.tops_entry = 0;
++#endif
++	} else if (IS_IPV6_GRP(foe)) {
++		foe->ipv6_5t_route.iblk2.dp = dp;
++		foe->ipv6_5t_route.iblk2.mcast = 0;
++		foe->ipv6_5t_route.iblk2.fqos = 0;
++#if defined(CONFIG_MEDIATEK_NETSYS_V3)
++		foe->ipv6_5t_route.tport_id = 0;
++		if (dp == NR_TDMA_PORT)
++			foe->ipv6_5t_route.tops_entry = HNAT_NPU_ENTRY_MC;
++		else
++			foe->ipv6_5t_route.tops_entry = 0;
++#endif
++	}
++
++	if (dp == NR_GMAC1_PORT) {
++		foe->bfib1.vlan_layer = 1;
++		if (hnat_priv->data->version != MTK_HNAT_V3 || !foe->bfib1.vpm)
++			foe->bfib1.vpm = 0;
++	} else {
++		foe->bfib1.vpm = 0;
++		foe->bfib1.vlan_layer = 0;
++	}
++
++	*clr_cache = true;
++
++	return 0;
+ }
+ 
+-static void hnat_mcast_check_timestamp(struct timer_list *t)
++static int hnat_mcast_alloc_mtbl_entry(int ppe_id)
+ {
+-	struct foe_entry *entry;
+-	int i, hash_index;
+-	u16 e_ts, foe_ts;
++	int idx;
++	void __iomem *reg_h, *reg_l;
++	u32 val_h, val_l;
+ 
+-	for (i = 0; i < CFG_PPE_NUM; i++) {
+-		for (hash_index = 0; hash_index < hnat_priv->foe_etry_num; hash_index++) {
+-			entry = hnat_priv->foe_table_cpu[i] + hash_index;
+-			if (entry->bfib1.sta == 1) {
+-				e_ts = (entry->ipv4_hnapt.m_timestamp) & 0xffff;
+-				foe_ts = foe_timestamp(hnat_priv);
+-				if ((foe_ts - e_ts) > 0x3000)
+-					foe_ts = (~(foe_ts)) & 0xffff;
+-				if (abs(foe_ts - e_ts) > 20)
+-					entry_delete(i, hash_index);
+-			}
++	if (!hnat_priv || ppe_id < 0 || ppe_id >= CFG_PPE_NUM ||
++	    !hnat_priv->ppe_base[ppe_id])
++		return -1;
++
++	for (idx = 0; idx < hnat_priv->pmcast->max_entry; idx++) {
++		if (idx < 0x10) {
++			reg_h = hnat_priv->ppe_base[ppe_id] + PPE_MCAST_H_0 + (idx * 8);
++			reg_l = hnat_priv->ppe_base[ppe_id] + PPE_MCAST_L_0 + (idx * 8);
++		} else {
++			reg_h = hnat_priv->ppe_base[ppe_id] + PPE_MCAST_H_10 + ((idx - 0x10) * 8);
++			reg_l = hnat_priv->ppe_base[ppe_id] + PPE_MCAST_L_10 + ((idx - 0x10) * 8);
+ 		}
++
++		val_h = readl(reg_h);
++		val_l = readl(reg_l);
++
++		if (val_h == 0 && val_l == 0)
++			return idx;
+ 	}
+-	mod_timer(&hnat_priv->hnat_mcast_check_timer, jiffies + 10 * HZ);
++
++	return -1;
+ }
+ 
+-int hnat_mcast_enable(u32 ppe_id)
++static int hnat_mcast_mtbl_setup(struct ppe_mcast_group *group,
++				 u32 pse_bmp, struct foe_entry *foe,
++				 bool *clr_cache, bool to_npu)
+ {
+-	struct ppe_mcast_table *pmcast;
++	u32 bmp = 0;
+ 
+-	if (ppe_id >= CFG_PPE_NUM)
+-		return -EINVAL;
++	if (group->mtbl_idx == INVLD_IDX) {
++		group->mtbl_idx = hnat_mcast_alloc_mtbl_entry(group->ppe_id);
++		if (group->mtbl_idx == INVLD_IDX) {
++			memset(foe, 0, sizeof(*foe));
++			group->foe_idx = INVLD_IDX;
++			group->ppe_id = INVLD_IDX;
++			*clr_cache = true;
++			return -1;
++		}
++	}
+ 
+-	pmcast = kzalloc(sizeof(*pmcast), GFP_KERNEL);
+-	if (!pmcast)
+-		return -1;
++	if (to_npu && (pse_bmp & (1U << MCAST_TO_GDMA1))) {
++		bmp = (pse_bmp & ~(1U << MCAST_TO_GDMA1)) | (1U << MCAST_TO_TDMA);
++		set_hnat_mtbl(group->mac, group->mtbl_idx, group->ppe_id, bmp);
++	} else {
++		set_hnat_mtbl(group->mac, group->mtbl_idx, group->ppe_id, pse_bmp);
++	}
+ 
+-	if (hnat_priv->data->version == MTK_HNAT_V1_1)
+-		pmcast->max_entry = 0x10;
+-	else
+-		pmcast->max_entry = MAX_MCAST_ENTRY;
++	return 0;
++}
+ 
+-	INIT_WORK(&pmcast->work, hnat_mcast_nlmsg_handler);
+-	pmcast->queue = create_singlethread_workqueue("ppe_mcast");
+-	if (!pmcast->queue)
+-		goto err1;
++static void hnat_mcast_mtbl_teardown(struct ppe_mcast_group *group)
++{
++	if (group->mtbl_idx != INVLD_IDX && group->ppe_id != INVLD_IDX) {
++		clr_hnat_mtbl(group->ppe_id, group->mtbl_idx);
++		group->mtbl_idx = INVLD_IDX;
++	}
++}
+ 
+-	pmcast->msock = hnat_mcast_netlink_open(&init_net);
+-	if (!pmcast->msock)
+-		goto err2;
++static struct foe_entry *hnat_mcast_get_hw_foe(struct ppe_mcast_group *group)
++{
++	if (hnat_priv && group->ppe_id >= 0 && group->ppe_id < CFG_PPE_NUM &&
++	    group->foe_idx >= 0 && group->foe_idx < (int)hnat_priv->foe_etry_num &&
++	    hnat_priv->foe_table_cpu[group->ppe_id])
++		return &hnat_priv->foe_table_cpu[group->ppe_id][group->foe_idx];
+ 
+-	hnat_priv->pmcast = pmcast;
++	return NULL;
++}
+ 
+-	/* mt7629 should checkout mcast entry life time manualy */
+-	if (hnat_priv->data->version == MTK_HNAT_V1_3) {
+-		timer_setup(&hnat_priv->hnat_mcast_check_timer,
+-			    hnat_mcast_check_timestamp, 0);
+-		hnat_priv->hnat_mcast_check_timer.expires = jiffies;
+-		add_timer(&hnat_priv->hnat_mcast_check_timer);
+-	}
++static int hnat_mcast_set_gmac_bit(struct net_device *dev, u32 *pse_bmp)
++{
++	struct mtk_mac *mac;
+ 
+-	/* Enable multicast table lookup */
+-	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_GLO_CFG, MCAST_TB_EN, 1);
+-	/* multicast port0 map to PDMA */
+-	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_MCAST_PPSE, MC_P0_PPSE, 0);
+-	/* multicast port1 map to GMAC1 */
+-	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_MCAST_PPSE, MC_P1_PPSE, 1);
+-	/* multicast port2 map to GMAC2 */
+-	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_MCAST_PPSE, MC_P2_PPSE, 2);
+-	/* multicast port3 map to QDMA */
+-	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_MCAST_PPSE, MC_P3_PPSE, 5);
++	if (!mtk_eth_is_gmac_dev(dev))
++		return -EINVAL;
+ 
+-	return 0;
+-err2:
+-	if (pmcast->queue)
+-		destroy_workqueue(pmcast->queue);
+-err1:
+-	kfree(pmcast);
++	mac = netdev_priv(dev);
++	switch (HNAT_GMAC_FP(mac->id)) {
++	case NR_GMAC1_PORT:
++		*pse_bmp |= (1 << MCAST_TO_GDMA1);
++		break;
++	case NR_GMAC2_PORT:
++		*pse_bmp |= (1 << MCAST_TO_GDMA2);
++		break;
++	case NR_GMAC3_PORT:
++		*pse_bmp |= (1 << MCAST_TO_GDMA3);
++		break;
++	default:
++		return -EINVAL;
++	}
+ 
+-	return -1;
++	return 0;
+ }
+ 
+-int hnat_mcast_disable(void)
++#if IS_ENABLED(CONFIG_NET_DSA)
++static int hnat_mcast_handle_dsa_dp(const struct dsa_port *dp,
++				    u32 *pse_bmp, u32 *stag)
+ {
+-	struct ppe_mcast_table *pmcast = hnat_priv->pmcast;
++	if (!IS_DSA_TAG_PROTO_MTK(dp)) {
++		*pse_bmp |= (1U << MCAST_TO_PDMA);
++		return 0;
++	}
+ 
+-	if (!pmcast)
++	if (dp->index >= 8)
+ 		return -EINVAL;
+ 
+-	if (hnat_priv->data->version == MTK_HNAT_V1_3)
+-		del_timer_sync(&hnat_priv->hnat_mcast_check_timer);
++	*pse_bmp |= (1U << MCAST_TO_GDMA1);
++	*stag |= BIT(dp->index);
+ 
+-	flush_work(&pmcast->work);
+-	destroy_workqueue(pmcast->queue);
+-	sock_release(pmcast->msock);
+-	kfree(pmcast);
++	return 0;
++}
++#else
++static int hnat_mcast_handle_dsa(struct net_device *dev, u32 *pse_bmp, u32 *stag)
++{
++	const unsigned int *port_reg;
++	int port_index;
++
++	if (!dev->dev.of_node)
++		return -EINVAL;
++
++	port_reg = of_get_property(dev->dev.of_node, "reg", NULL);
++	if (unlikely(!port_reg))
++		return -EINVAL;
++
++	port_index = be32_to_cpup(port_reg);
++	if (port_index < 0 || port_index >= 8)
++		return -EINVAL;
++
++	*pse_bmp |= (1 << MCAST_TO_GDMA1);
++	*stag |= BIT(port_index);
+ 
+ 	return 0;
+ }
++#endif
++
++static void hnat_mcast_resolve_dev_pse_bit(struct net_device *dev,
++					   u32 *pse_bmp, u32 *stag)
++{
++#if IS_ENABLED(CONFIG_NET_DSA)
++	const struct dsa_port *dp = dsa_port_from_netdev(dev);
++
++	if (!IS_ERR_OR_NULL(dp)) {
++		hnat_mcast_handle_dsa_dp(dp, pse_bmp, stag);
++		return;
++	}
++#else
++	if (IS_DSA_LAN(dev)) {
++		hnat_mcast_handle_dsa(dev, pse_bmp, stag);
++		return;
++	}
++#endif
++	if (IS_BR(dev))
++		*pse_bmp |= (1U << MCAST_TO_PDMA);
++	else if (IS_WHNAT(dev))
++		*pse_bmp |= hnat_mcast_wifi_offload_ready() ?
++			    (1U << MCAST_TO_TDMA) : (1U << MCAST_TO_PDMA);
++	else if (IS_LAN_GRP(dev) || IS_WAN(dev))
++		hnat_mcast_set_gmac_bit(dev, pse_bmp);
++}
++
++static u32 hnat_mcast_get_single_dev_pse_bit(int ifindex, u32 *stag)
++{
++	struct net_device *dev;
++	u32 pse_bmp = 0;
++
++	dev = dev_get_by_index(&init_net, ifindex);
++	if (!dev)
++		return 0;
++
++	hnat_mcast_resolve_dev_pse_bit(dev, &pse_bmp, stag);
++
++	dev_put(dev);
++	return pse_bmp;
++}
++
++static u32 hnat_mcast_get_pse_tx_bmp_except(struct ppe_mcast_group *group,
++					    u32 *stag, int skip_ifindex)
++{
++	struct net_device *dev = NULL;
++	struct ppe_mcast_member *member;
++	u32 pse_bmp = 0;
++
++	list_for_each_entry(member, &group->members, list) {
++		if (skip_ifindex >= 0 && (int)member->ifindex == skip_ifindex)
++			continue;
+ 
++		dev = dev_get_by_index(&init_net, member->ifindex);
++		if (!dev)
++			continue;
++
++		if (!netif_running(dev)) {
++			dev_put(dev);
++			continue;
++		}
++
++		hnat_mcast_resolve_dev_pse_bit(dev, &pse_bmp, stag);
++		dev_put(dev);
++	}
++
++	return pse_bmp;
++}
++
++static u32 hnat_mcast_get_pse_tx_bmp(struct ppe_mcast_group *group, u32 *stag)
++{
++	return hnat_mcast_get_pse_tx_bmp_except(group, stag, -1);
++}
++
++static void hnat_mcast_prepare_offload_info(struct mcast_offload_info *mc_info,
++					    struct ppe_mcast_group *group,
++					    struct foe_entry *foe)
++{
++	memset(mc_info, 0, sizeof(*mc_info));
++
++	mc_info->dest = HNAT_NPU_MCAST_DEST_SWITCH;
++	mc_info->m2u_en = 0;
++	memcpy(mc_info->daddr, group->mac, ETH_ALEN);
++
++	if (foe && IS_IPV4_GRP(foe)) {
++		mc_info->is_ipv6 = 0;
++		mc_info->dst.ip = htonl(foe->ipv4_hnapt.dip);
++	} else if (foe && IS_IPV6_GRP(foe)) {
++		mc_info->is_ipv6 = 1;
++		mc_info->dst.ipv6.s6_addr32[0] = htonl(foe->ipv6_5t_route.ipv6_dip0);
++		mc_info->dst.ipv6.s6_addr32[1] = htonl(foe->ipv6_5t_route.ipv6_dip1);
++		mc_info->dst.ipv6.s6_addr32[2] = htonl(foe->ipv6_5t_route.ipv6_dip2);
++		mc_info->dst.ipv6.s6_addr32[3] = htonl(foe->ipv6_5t_route.ipv6_dip3);
++	} else if (group->is_ipv4) {
++		mc_info->is_ipv6 = 0;
++		mc_info->dst.ip = group->dip;
++	} else {
++		mc_info->is_ipv6 = 1;
++		mc_info->dst.ipv6 = group->dip6;
++	}
++}
++
++static int hnat_mcast_get_dsa_port(int ifindex)
++{
++	struct net_device *dev = NULL;
++	int port_index = INVLD_IDX;
++
++	dev = dev_get_by_index(&init_net, ifindex);
++	if (!dev)
++		return INVLD_IDX;
++
++#if IS_ENABLED(CONFIG_NET_DSA)
++	{
++		const struct dsa_port *dp = dsa_port_from_netdev(dev);
++
++		if (!IS_ERR_OR_NULL(dp) && IS_DSA_TAG_PROTO_MTK(dp))
++			port_index = dp->index;
++	}
++#else
++	if (IS_DSA_LAN(dev) && dev->dev.of_node) {
++		const unsigned int *port_reg =
++			of_get_property(dev->dev.of_node, "reg", NULL);
++
++		if (port_reg)
++			port_index = be32_to_cpup(port_reg);
++	}
++#endif
++
++	dev_put(dev);
++	return port_index;
++}
++
++static int hnat_mcast_queue_npu_op(struct list_head *npu_ops,
++				   enum hnat_mcast_npu_op_kind kind,
++				   const struct mcast_offload_info *mc_info,
++				   const struct ppe_mcast_group *group,
++				   int dsa_port, bool from_bind)
++{
++	struct hnat_mcast_npu_op *op;
++	int port = (dsa_port >= 0) ? dsa_port : mc_info->dsa_port;
++
++	if (port < 0 || port >= HNAT_NPU_MCAST_DSA_PORT_MAX)
++		return -EINVAL;
++
++	op = kzalloc(sizeof(*op), GFP_ATOMIC);
++	if (!op)
++		return -ENOMEM;
++
++	op->kind = kind;
++	op->mc_info = *mc_info;
++	op->mc_info.dsa_port = (u8)port;
++	op->from_bind = from_bind;
++	hnat_mcast_group_ip_from_group(group, &op->grp_ip);
++	list_add_tail(&op->list, npu_ops);
++
++	return 0;
++}
++
++static void hnat_mcast_queue_npu_delete_multi(struct list_head *npu_ops,
++					      const struct mcast_offload_info *mc_info,
++					      const struct ppe_mcast_group *group,
++					      u32 stag)
++{
++	int port_bit;
++
++	for (port_bit = 0; port_bit < HNAT_NPU_MCAST_DSA_PORT_MAX; port_bit++) {
++		if (stag & BIT(port_bit))
++			hnat_mcast_queue_npu_op(npu_ops, HNAT_MCAST_OP_DEL,
++						mc_info, group, port_bit, false);
++	}
++}
++
++static void hnat_mcast_queue_npu_delete_stations(struct list_head *npu_ops,
++						 const struct mcast_offload_info *mc_info,
++						 const struct ppe_mcast_group *group,
++						 u32 stag, bool is_dsa)
++{
++	if (!hnat_npu_mcast_active())
++		return;
++
++	if (is_dsa)
++		hnat_mcast_queue_npu_op(npu_ops, HNAT_MCAST_OP_DEL,
++					mc_info, group, -1, false);
++	else
++		hnat_mcast_queue_npu_delete_multi(npu_ops, mc_info, group, stag);
++}
++
++static void hnat_mcast_queue_npu_add_multi(struct list_head *npu_ops,
++					   const struct ppe_mcast_group *group,
++					   const struct mcast_offload_info *mc_info,
++					   u32 stag, bool from_bind)
++{
++	int port_bit;
++
++	for (port_bit = 0; port_bit < HNAT_NPU_MCAST_DSA_PORT_MAX; port_bit++) {
++		if (stag & BIT(port_bit))
++			hnat_mcast_queue_npu_op(npu_ops, HNAT_MCAST_OP_ADD,
++						mc_info, group, port_bit,
++						from_bind);
++	}
++}
++
++static void hnat_mcast_queue_npu_add_stations(struct list_head *npu_ops,
++					      const struct ppe_mcast_group *group,
++					      const struct mcast_offload_info *mc_info,
++					      u32 stag, bool is_dsa,
++					      u32 pse_bmp, bool from_bind)
++{
++	if (!hnat_npu_mcast_active())
++		return;
++
++	if (is_dsa && !(from_bind && !BMP_IS_SINGLE_PORT(pse_bmp))) {
++		hnat_mcast_queue_npu_op(npu_ops, HNAT_MCAST_OP_ADD,
++					mc_info, group, -1, from_bind);
++	} else if (!BMP_IS_SINGLE_PORT(pse_bmp)) {
++		hnat_mcast_queue_npu_add_multi(npu_ops, group, mc_info,
++					       stag, from_bind);
++	}
++}
++
++static void hnat_mcast_queue_hw_delete(struct list_head *hw_ops,
++				       int ppe_id, int foe_idx)
++{
++	struct hnat_mcast_hw_op *hop;
++
++	if (ppe_id < 0 || foe_idx < 0)
++		return;
++
++	hop = kzalloc(sizeof(*hop), GFP_ATOMIC);
++	if (!hop)
++		return;
++
++	hop->ppe_id = ppe_id;
++	hop->foe_idx = foe_idx;
++	hop->delete_foe = true;
++	list_add_tail(&hop->list, hw_ops);
++}
++
++static void hnat_mcast_queue_hw_update(struct list_head *hw_ops,
++				       int ppe_id, int foe_idx,
++				       const struct foe_entry *new_foe,
++				       bool clr_cache)
++{
++	struct hnat_mcast_hw_op *hop;
++
++	if (ppe_id < 0 || foe_idx < 0)
++		return;
++
++	hop = kzalloc(sizeof(*hop), GFP_ATOMIC);
++	if (!hop)
++		return;
++
++	hop->ppe_id = ppe_id;
++	hop->foe_idx = foe_idx;
++	hop->update_foe = true;
++	hop->clr_cache = clr_cache;
++	hop->new_foe = *new_foe;
++	list_add_tail(&hop->list, hw_ops);
++}
++
++static void hnat_mcast_run_hw_ops(struct list_head *hw_ops)
++{
++	struct hnat_mcast_hw_op *hop, *tmp;
++	bool need_clr_cache = false;
++
++	list_for_each_entry_safe(hop, tmp, hw_ops, list) {
++		list_del(&hop->list);
++		if (hop->delete_foe) {
++			entry_delete(hop->ppe_id, hop->foe_idx);
++		} else if (hop->update_foe && hnat_priv &&
++			   hop->ppe_id >= 0 && hop->ppe_id < CFG_PPE_NUM &&
++			   hop->foe_idx >= 0 &&
++			   hop->foe_idx < (int)hnat_priv->foe_etry_num &&
++			   hnat_priv->foe_table_cpu[hop->ppe_id]) {
++			struct foe_entry *hw_foe;
++
++			spin_lock_bh(&hnat_priv->entry_lock);
++			hw_foe = &hnat_priv->foe_table_cpu[hop->ppe_id][hop->foe_idx];
++			if (IS_IPV4_GRP(hw_foe) || IS_IPV6_GRP(hw_foe)) {
++				u8 orig_state = hw_foe->bfib1.state;
++
++				hop->new_foe.bfib1.state = orig_state;
++				hnat_copy_foe_info(hw_foe, &hop->new_foe);
++				wmb();
++				memcpy(&hw_foe->bfib1, &hop->new_foe.bfib1,
++				       sizeof(hop->new_foe.bfib1));
++				dma_wmb();
++				if (hop->clr_cache && orig_state == BIND)
++					need_clr_cache = true;
++			}
++			spin_unlock_bh(&hnat_priv->entry_lock);
++		}
++		kfree(hop);
++	}
++
++	if (need_clr_cache)
++		hnat_cache_ebl(1);
++}
++
++/* Never hold pmcast->mcast_lock or entry_lock across hnat_mc_ops callbacks. */
++static int hnat_mcast_run_npu_ops(struct list_head *npu_ops)
++{
++	struct hnat_mcast_npu_op *op, *tmp;
++	struct npu_hnat_mcast_ops *ops;
++	struct ppe_mcast_group *group;
++	int bind_fail = 0;
++
++	list_for_each_entry_safe(op, tmp, npu_ops, list) {
++		int ret = 0;
++
++		list_del(&op->list);
++		rcu_read_lock();
++		ops = rcu_dereference(hnat_mc_ops);
++		if (op->kind == HNAT_MCAST_OP_ADD) {
++			if (ops && ops->npu_mcast_client_insert)
++				ret = ops->npu_mcast_client_insert(&op->mc_info);
++		} else {
++			if (ops && ops->npu_mcast_client_delete)
++				ret = ops->npu_mcast_client_delete(&op->mc_info);
++		}
++		rcu_read_unlock();
++
++		if (op->kind == HNAT_MCAST_OP_DEL) {
++			if (debug_level >= 5)
++				pr_info("Del client dip:%pI4/%pI6c dsaport:%d is6:%d\n",
++					&op->mc_info.dst.ip, &op->mc_info.dst.ipv6,
++					op->mc_info.dsa_port, op->mc_info.is_ipv6);
++			if (ret)
++				pr_info("Del client fail ret:%d\n", ret);
++		} else {
++			if (op->from_bind && ret == -EEXIST)
++				ret = 0;
++
++			if (hnat_priv && hnat_priv->pmcast) {
++				write_lock_bh(&hnat_priv->pmcast->mcast_lock);
++				group = hnat_mcast_find_group_by_ip(&op->grp_ip);
++				if (group) {
++					if (!ret)
++						group->npu_grp_idx = op->mc_info.npu_grp_idx;
++					else
++						group->offload = false;
++				}
++				write_unlock_bh(&hnat_priv->pmcast->mcast_lock);
++			}
++
++			if (ret && !bind_fail)
++				bind_fail = ret;
++
++			if (debug_level >= 5)
++				pr_info("Add client dip:%pI4/%pI6c port:%d grp:%d ret:%d is6:%d\n",
++					&op->mc_info.dst.ip, &op->mc_info.dst.ipv6,
++					op->mc_info.dsa_port, op->mc_info.npu_grp_idx,
++					ret, op->mc_info.is_ipv6);
++		}
++
++		kfree(op);
++	}
++
++	return bind_fail;
++}
++
++static void hnat_mcast_npu_update(struct ppe_mcast_group *group,
++				  struct mcast_offload_info *mc_info,
++				  u32 stag, u32 pse_bmp,
++				  int type, bool is_dsa, bool from_bind,
++				  struct list_head *npu_ops)
++{
++	bool gdma1_in_cur = !!(pse_bmp & (1 << MCAST_TO_GDMA1));
++	bool gdma1_in_pre = !!(group->psebmp & (1 << MCAST_TO_GDMA1));
++	bool pre_bmp_multi = !BMP_IS_SINGLE_PORT(group->psebmp) &&
++			     (group->psebmp != 0);
++	bool cur_bmp_multi = !BMP_IS_SINGLE_PORT(pse_bmp) && (pse_bmp != 0);
++
++	if (type == RTM_NEWMDB) {
++		if (gdma1_in_cur && cur_bmp_multi) {
++			if (gdma1_in_pre && pre_bmp_multi && !is_dsa)
++				return;
++			hnat_mcast_queue_npu_add_stations(npu_ops, group, mc_info,
++							  stag, is_dsa, pse_bmp,
++							  from_bind);
++		}
++	} else if (type == RTM_DELMDB) {
++		if (BMP_IS_SINGLE_PORT(pse_bmp)) {
++			if (gdma1_in_pre && pre_bmp_multi)
++				hnat_mcast_queue_npu_delete_stations(npu_ops, mc_info,
++								     group, stag, is_dsa);
++		} else {
++			if (is_dsa && (gdma1_in_cur || gdma1_in_pre))
++				hnat_mcast_queue_npu_op(npu_ops, HNAT_MCAST_OP_DEL,
++							mc_info, group, -1, false);
++		}
++	}
++}
++
++static void hnat_mcast_foe_mtbl_update(struct ppe_mcast_group *group,
++				       struct foe_entry *foe,
++				       u32 pse_bmp, bool *clr_cache)
++{
++	bool use_npu = !!(pse_bmp & (1U << MCAST_TO_GDMA1));
++
++	if (BMP_IS_SINGLE_PORT(pse_bmp)) {
++		hnat_mcast_foe_mc_disable(foe, pse_bmp, clr_cache);
++		hnat_mcast_mtbl_teardown(group);
++	} else {
++		if (!hnat_mcast_mtbl_setup(group, pse_bmp, foe, clr_cache, use_npu))
++			hnat_mcast_foe_mc_enable(foe, clr_cache, use_npu);
++	}
++}
++
++static void hnat_mcast_no_npu_teardown_group(struct ppe_mcast_group *group,
++					     struct list_head *hw_ops,
++					     bool live_hw, int *ret)
++{
++	if (live_hw && hw_ops)
++		hnat_mcast_queue_hw_delete(hw_ops, group->ppe_id, group->foe_idx);
++	hnat_mcast_mtbl_teardown(group);
++	group->psebmp = 0;
++	group->foe_idx = INVLD_IDX;
++	group->ppe_id = INVLD_IDX;
++	*ret = -1;
++}
++
++static void hnat_mcast_no_npu_gsw_multi_eth(struct ppe_mcast_group *group,
++					    struct foe_entry *foe,
++					    u32 pse_bmp,
++					    bool *clr_cache, int *ret)
++{
++	if (!hnat_mcast_mtbl_setup(group, pse_bmp, foe, clr_cache, false))
++		hnat_mcast_foe_mc_enable(foe, clr_cache, false);
++
++	group->psebmp = pse_bmp;
++	*ret = 0;
++}
++
++static void hnat_mcast_npu_gsw_handle(struct ppe_mcast_group *group,
++				      struct foe_entry *foe,
++				      u32 pse_bmp, bool *clr_cache)
++{
++	if (BMP_IS_SINGLE_PORT(pse_bmp)) {
++		hnat_mcast_foe_mc_disable(foe, pse_bmp, clr_cache);
++		hnat_mcast_mtbl_teardown(group);
++	} else {
++		if (!hnat_mcast_mtbl_setup(group, pse_bmp, foe, clr_cache, false))
++			hnat_mcast_foe_mc_enable(foe, clr_cache, false);
++	}
++
++	group->psebmp = pse_bmp;
++}
++
++static bool hnat_mcast_is_mtk_dsa(const char *dev_name)
++{
++#if IS_ENABLED(CONFIG_NET_DSA)
++	struct net_device *dev;
++	bool result = false;
++
++	dev = dev_get_by_name(&init_net, dev_name);
++	if (!dev)
++		return false;
++
++	if (netdev_uses_dsa(dev) && dev->dsa_ptr &&
++	    dev->dsa_ptr->tag_ops &&
++	    dev->dsa_ptr->tag_ops->proto == DSA_TAG_PROTO_MTK)
++		result = true;
++
++	dev_put(dev);
++	return result;
++#else
++	return false;
++#endif
++}
++
++static void hnat_mcast_no_npu_single_gdma(struct ppe_mcast_group *group,
++					  struct foe_entry *foe,
++					  u8 stag, u32 pse_bmp,
++					  bool *clr_cache, int *ret)
++{
++	hnat_mcast_foe_stag_update(foe, stag, clr_cache);
++	hnat_mcast_foe_mc_disable(foe, pse_bmp, clr_cache);
++	hnat_mcast_mtbl_teardown(group);
++
++	group->psebmp = pse_bmp;
++	*ret = 0;
++}
++
++static void hnat_mcast_no_npu_multi_handle(struct ppe_mcast_group *group,
++					  struct foe_entry *foe,
++					  u32 pse_bmp, bool is_multi_eth,
++					  bool *clr_cache,
++					  struct list_head *hw_ops,
++					  bool live_hw, int *ret)
++{
++	if (hnat_mcast_is_mtk_dsa("eth0")) {
++		hnat_mcast_no_npu_teardown_group(group, hw_ops, live_hw, ret);
++		return;
++	}
++
++	if (is_multi_eth)
++		hnat_mcast_no_npu_gsw_multi_eth(group, foe, pse_bmp,
++						clr_cache, ret);
++	else
++		hnat_mcast_no_npu_teardown_group(group, hw_ops, live_hw, ret);
++}
++
++static bool hnat_mcast_no_npu_handle(struct ppe_mcast_group *group,
++				     struct foe_entry *foe,
++				     u8 stag, u32 pse_bmp,
++				     bool *clr_cache,
++				     struct list_head *hw_ops,
++				     bool live_hw, int *ret)
++{
++	bool is_single, is_wifi_only, is_gdma_only, is_multi, is_multi_eth;
++
++	if (hnat_npu_mcast_active())
++		return false;
++
++	is_single    = BMP_IS_SINGLE_PORT(pse_bmp);
++	is_wifi_only = is_single && ((pse_bmp & (1U << MCAST_TO_TDMA)) ||
++				     hnat_mcast_bmp_is_pdma_only(pse_bmp));
++	is_gdma_only = is_single && !is_wifi_only;
++	is_multi     = !is_single && (pse_bmp != 0);
++	is_multi_eth = is_multi && !(pse_bmp & (1 << MCAST_TO_TDMA));
++
++	if (is_wifi_only || is_multi)
++		hnat_mcast_no_npu_multi_handle(group, foe, pse_bmp,
++						is_multi_eth, clr_cache,
++						hw_ops, live_hw, ret);
++	else if (is_gdma_only)
++		hnat_mcast_no_npu_single_gdma(group, foe, stag, pse_bmp,
++					      clr_cache, ret);
++	else
++		*ret = -1;
++
++	return true;
++}
++
++static void hnat_mcast_npu_dsa_handle(struct ppe_mcast_group *group,
++				      struct foe_entry *foe,
++				      u8 stag, u32 pse_bmp,
++				      int type, int ifindex,
++				      bool *clr_cache, bool from_bind,
++				      struct list_head *npu_ops)
++{
++	struct mcast_offload_info mc_info;
++	int dsaport;
++	bool is_dsa;
++
++	hnat_mcast_foe_stag_update(foe, stag, clr_cache);
++
++	hnat_mcast_prepare_offload_info(&mc_info, group, foe);
++
++	dsaport = hnat_mcast_get_dsa_port(ifindex);
++	mc_info.dsa_port = (dsaport >= 0) ? (u8)dsaport : 0;
++	is_dsa = (dsaport >= 0 && dsaport < HNAT_NPU_MCAST_DSA_PORT_MAX);
++
++	hnat_mcast_npu_update(group, &mc_info, stag, pse_bmp, type, is_dsa,
++			      from_bind, npu_ops);
++
++	hnat_mcast_foe_mtbl_update(group, foe, pse_bmp, clr_cache);
++
++	group->psebmp = pse_bmp;
++}
++
++static int hnat_mcast_hw_update_locked(struct ppe_mcast_group *group,
++				       struct foe_entry *foe,
++				       u8 stag, u32 pse_bmp,
++				       int type, int ifindex,
++				       bool *clr_cache,
++				       struct list_head *hw_ops,
++				       struct list_head *npu_ops,
++				       bool live_hw, bool from_bind)
++{
++	int ret = 0;
++
++	if (hnat_mcast_no_npu_handle(group, foe, stag, pse_bmp,
++				     clr_cache, hw_ops, live_hw, &ret))
++		return ret;
++
++	if (hnat_mcast_is_mtk_dsa("eth0"))
++		hnat_mcast_npu_dsa_handle(group, foe, stag, pse_bmp, type,
++					  ifindex, clr_cache, from_bind,
++					  npu_ops);
++	else
++		hnat_mcast_npu_gsw_handle(group, foe, pse_bmp, clr_cache);
++
++	return ret;
++}
++
++static void hnat_mcast_teardown_group_locked(struct ppe_mcast_group *group,
++					     struct foe_entry *foe,
++					     int ifindex, u32 rem_stag,
++					     struct list_head *hw_ops,
++					     struct list_head *npu_ops)
++{
++	if (group->npu_grp_idx != INVLD_IDX ||
++	    (group->psebmp & (1U << MCAST_TO_GDMA1))) {
++		struct mcast_offload_info mc_info;
++		u32 del_stag = rem_stag;
++
++		hnat_mcast_prepare_offload_info(&mc_info, group, foe);
++		if (ifindex > 0) {
++			int dsaport = hnat_mcast_get_dsa_port(ifindex);
++
++			if (dsaport >= 0 && dsaport < HNAT_NPU_MCAST_DSA_PORT_MAX)
++				del_stag |= BIT(dsaport);
++		}
++		if (hnat_npu_mcast_active() && del_stag)
++			hnat_mcast_queue_npu_delete_multi(npu_ops, &mc_info,
++							  group, del_stag);
++		group->npu_grp_idx = INVLD_IDX;
++	}
++
++	hnat_mcast_queue_hw_delete(hw_ops, group->ppe_id, group->foe_idx);
++	hnat_mcast_mtbl_teardown(group);
++	group->psebmp = 0;
++	group->ppe_id = INVLD_IDX;
++	group->foe_idx = INVLD_IDX;
++}
++
++static int hnat_mcast_event_hw_handle_locked(struct ppe_mcast_group *group,
++					     int type, int ifindex,
++					     struct list_head *hw_ops,
++					     struct list_head *npu_ops)
++{
++	struct foe_entry *hw_foe, local_foe;
++	u32 pse_bmp = 0;
++	u32 stag = 0;
++	bool clr_cache = false;
++	int ret = 0;
++
++	hw_foe = hnat_mcast_get_hw_foe(group);
++	if (!hw_foe)
++		return -ENOENT;
++
++	local_foe = *hw_foe;
++	if (!IS_IPV4_GRP(&local_foe) && !IS_IPV6_GRP(&local_foe))
++		return -EINVAL;
++
++	pse_bmp = hnat_mcast_get_pse_tx_bmp(group, &stag);
++	if (debug_level >= 5)
++		pr_info("event handle.mac:%pM type:%d ppe:%d foe:%d bmp:%x\n",
++			group->mac, type, group->ppe_id, group->foe_idx, pse_bmp);
++
++	if (!hnat_mcast_bmp_is_pdma_only(pse_bmp)) {
++		ret = hnat_mcast_hw_update_locked(group, &local_foe, (u8)stag,
++						  pse_bmp, type, ifindex,
++						  &clr_cache, hw_ops, npu_ops,
++						  true, false);
++		if (ret == 0 && group->ppe_id != INVLD_IDX &&
++		    group->foe_idx != INVLD_IDX)
++			hnat_mcast_queue_hw_update(hw_ops, group->ppe_id,
++						   group->foe_idx, &local_foe,
++						   clr_cache);
++	} else {
++		hnat_mcast_teardown_group_locked(group, &local_foe, ifindex,
++						 stag, hw_ops, npu_ops);
++	}
++
++	return ret;
++}
++
++static bool hnat_mcast_no_npu_teardown(struct ppe_mcast_group *group)
++{
++	u32 pre_bmp = 0, pre_stag = 0;
++	bool pre_single, pre_wifi_only, pre_multi;
++
++	if (hnat_npu_mcast_active())
++		return false;
++
++	pre_bmp       = hnat_mcast_get_pse_tx_bmp(group, &pre_stag);
++	pre_single    = BMP_IS_SINGLE_PORT(pre_bmp);
++	pre_wifi_only = pre_single && ((pre_bmp & (1U << MCAST_TO_TDMA)) ||
++				       hnat_mcast_bmp_is_pdma_only(pre_bmp));
++	pre_multi     = !pre_single && (pre_bmp != 0);
++
++	return (pre_wifi_only || pre_multi) &&
++		group->foe_idx == INVLD_IDX &&
++		group->ppe_id == INVLD_IDX;
++}
++
++int hnat_mcast_foe_bind_handle(const u8 *dmac,
++			       u32 ppe_id, u32 foe_idx,
++			       struct foe_entry *entry, int ifindex)
++{
++	u32 pse_bmp = 0;
++	u32 stag = 0;
++	int ret = 0;
++	bool clr_cache = false;
++	struct ppe_mcast_group *group = NULL;
++	struct hnat_mcast_group_ip key;
++	LIST_HEAD(hw_ops);
++	LIST_HEAD(npu_ops);
++
++	memset(&key, 0, sizeof(key));
++	if (!IS_IPV4_GRP(entry) && !IS_IPV6_GRP(entry))
++		return -1;
++
++	if (!hnat_priv || !hnat_priv->pmcast)
++		return -1;
++
++	if (IS_IPV4_GRP(entry)) {
++		key.is_ipv4 = true;
++		key.addr.ip = htonl(entry->ipv4_hnapt.dip);
++	} else {
++		key.is_ipv4 = false;
++		key.addr.ipv6.s6_addr32[0] = htonl(entry->ipv6_5t_route.ipv6_dip0);
++		key.addr.ipv6.s6_addr32[1] = htonl(entry->ipv6_5t_route.ipv6_dip1);
++		key.addr.ipv6.s6_addr32[2] = htonl(entry->ipv6_5t_route.ipv6_dip2);
++		key.addr.ipv6.s6_addr32[3] = htonl(entry->ipv6_5t_route.ipv6_dip3);
++	}
++
++	write_lock_bh(&hnat_priv->pmcast->mcast_lock);
++	group = hnat_mcast_find_group_by_ip(&key);
++	if (!group || !group->offload || hnat_mcast_no_npu_teardown(group)) {
++		write_unlock_bh(&hnat_priv->pmcast->mcast_lock);
++		return -1;
++	}
++
++	group->ppe_id = ppe_id;
++	group->foe_idx = foe_idx;
++	if (IS_IPV4_GRP(entry)) {
++		group->sip = htonl(entry->ipv4_hnapt.sip);
++	} else if (IS_IPV6_GRP(entry)) {
++		group->sip6.s6_addr32[0] = htonl(entry->ipv6_5t_route.ipv6_sip0);
++		group->sip6.s6_addr32[1] = htonl(entry->ipv6_5t_route.ipv6_sip1);
++		group->sip6.s6_addr32[2] = htonl(entry->ipv6_5t_route.ipv6_sip2);
++		group->sip6.s6_addr32[3] = htonl(entry->ipv6_5t_route.ipv6_sip3);
++	}
++
++	pse_bmp = hnat_mcast_get_pse_tx_bmp(group, &stag);
++	if (hnat_mcast_bmp_is_pdma_only(pse_bmp)) {
++		group->psebmp = 0;
++		group->ppe_id = INVLD_IDX;
++		group->foe_idx = INVLD_IDX;
++		write_unlock_bh(&hnat_priv->pmcast->mcast_lock);
++		return -1;
++	}
++
++	if (debug_level >= 5)
++		pr_info("foe bind ifidx:%d mac:%pM ppe:%d foe_idx:%d dip:%pI4 sip:%pI4 dip6:%pI6c sip6:%pI6c\n",
++			ifindex, dmac, group->ppe_id, group->foe_idx,
++			&group->dip, &group->sip, &group->dip6, &group->sip6);
++
++	ret = hnat_mcast_hw_update_locked(group, entry, (u8)stag,
++					  pse_bmp, RTM_NEWMDB, ifindex,
++					  &clr_cache, &hw_ops, &npu_ops,
++					  false, true);
++
++	write_unlock_bh(&hnat_priv->pmcast->mcast_lock);
++
++	hnat_mcast_run_hw_ops(&hw_ops);
++	if (hnat_mcast_run_npu_ops(&npu_ops)) {
++		write_lock_bh(&hnat_priv->pmcast->mcast_lock);
++		group = hnat_mcast_find_group_by_ip(&key);
++		if (group && group->ppe_id == (int)ppe_id &&
++		    group->foe_idx == (int)foe_idx) {
++			hnat_mcast_mtbl_teardown(group);
++			group->psebmp = 0;
++			group->ppe_id = INVLD_IDX;
++			group->foe_idx = INVLD_IDX;
++		}
++		write_unlock_bh(&hnat_priv->pmcast->mcast_lock);
++		return -1;
++	}
++
++	if (clr_cache && entry->bfib1.state == BIND)
++		hnat_cache_ebl(1);
++
++	return (ret < 0) ? -1 : 0;
++}
++
++void hnat_mcast_ifdown_handle(int ifindex)
++{
++	struct ppe_mcast_table *pmcast = hnat_priv ? hnat_priv->pmcast : NULL;
++	struct ppe_mcast_group *group, *tmp;
++	struct ppe_mcast_member *member;
++	struct foe_entry *hw_foe, local_foe;
++	u32 down_bmp, new_bmp, new_stag, dummy_stag;
++	bool member_found;
++	LIST_HEAD(hw_ops);
++	LIST_HEAD(npu_ops);
++
++	if (!pmcast)
++		return;
++
++	write_lock_bh(&pmcast->mcast_lock);
++	list_for_each_entry_safe(group, tmp, &pmcast->groups, list) {
++		member_found = false;
++		list_for_each_entry(member, &group->members, list) {
++			if (member->ifindex == ifindex) {
++				member_found = true;
++				break;
++			}
++		}
++		if (!member_found)
++			continue;
++
++		hw_foe = hnat_mcast_get_hw_foe(group);
++		if (!hw_foe)
++			continue;
++
++		local_foe = *hw_foe;
++		if (!IS_IPV4_GRP(&local_foe) && !IS_IPV6_GRP(&local_foe))
++			continue;
++
++		dummy_stag = 0;
++		down_bmp = hnat_mcast_get_single_dev_pse_bit(ifindex, &dummy_stag);
++		new_stag = 0;
++		new_bmp = hnat_mcast_get_pse_tx_bmp_except(group, &new_stag,
++							   ifindex);
++
++		if (debug_level >= 5)
++			pr_info("ifdwn idx:%d dbmp:0x%x obmp:0x%x nbmp:0x%x\n",
++				ifindex, down_bmp, group->psebmp, new_bmp);
++
++		if (!hnat_mcast_bmp_is_pdma_only(new_bmp)) {
++			bool clr_cache = false;
++			int ret;
++
++			ret = hnat_mcast_hw_update_locked(group, &local_foe,
++							  (u8)new_stag, new_bmp,
++							  RTM_DELMDB, ifindex,
++							  &clr_cache,
++							  &hw_ops, &npu_ops,
++							  true, false);
++			if (ret == 0 && group->ppe_id != INVLD_IDX &&
++			    group->foe_idx != INVLD_IDX)
++				hnat_mcast_queue_hw_update(&hw_ops, group->ppe_id,
++							   group->foe_idx, &local_foe,
++							   clr_cache);
++		} else {
++			hnat_mcast_teardown_group_locked(group, &local_foe,
++							 ifindex, new_stag,
++							 &hw_ops, &npu_ops);
++		}
++	}
++	write_unlock_bh(&pmcast->mcast_lock);
++
++	hnat_mcast_run_hw_ops(&hw_ops);
++	hnat_mcast_run_npu_ops(&npu_ops);
++}
++
++static struct ppe_mcast_group *
++hnat_mcast_create_group(const u8 *dmac, const struct br_mdb_entry *entry)
++{
++	struct ppe_mcast_group *group;
++
++	group = kzalloc(sizeof(*group), GFP_ATOMIC);
++	if (!group)
++		return NULL;
++
++	memcpy(group->mac, dmac, ETH_ALEN);
++	INIT_LIST_HEAD(&group->members);
++	group->mtbl_idx = INVLD_IDX;
++	group->foe_idx = INVLD_IDX;
++	group->ppe_id = INVLD_IDX;
++	group->npu_grp_idx = INVLD_IDX;
++	group->offload = true;
++
++	if (ntohs(entry->addr.proto) == ETH_P_IP) {
++		group->is_ipv4 = true;
++		group->dip = entry->addr.u.ip4;
++	} else if (ntohs(entry->addr.proto) == ETH_P_IPV6) {
++		group->is_ipv4 = false;
++		group->dip6 = entry->addr.u.ip6;
++	}
++	list_add_tail(&group->list, &hnat_priv->pmcast->groups);
++
++	return group;
++}
++
++static int hnat_mcast_group_add_station(struct ppe_mcast_group *group, u32 ifindex)
++{
++	struct ppe_mcast_member *member = NULL;
++
++	list_for_each_entry(member, &group->members, list) {
++		if (member->ifindex == ifindex)
++			return 0;
++	}
++
++	member = kzalloc(sizeof(*member), GFP_ATOMIC);
++	if (!member)
++		return -ENOMEM;
++
++	member->ifindex = ifindex;
++	list_add_tail(&member->list, &group->members);
++
++	return 0;
++}
++
++static void hnat_mcast_group_del_station(struct ppe_mcast_group *group, u32 ifindex)
++{
++	struct ppe_mcast_member *member = NULL, *m;
++
++	list_for_each_entry_safe(member, m, &group->members, list) {
++		if (ifindex == member->ifindex) {
++			list_del(&member->list);
++			kfree(member);
++			break;
++		}
++	}
++}
++
++static void hnat_mcast_group_del(struct ppe_mcast_group *group)
++{
++	if (list_empty(&group->members)) {
++		list_del(&group->list);
++		kfree(group);
++	}
++}
++
++static int hnat_mcast_group_update(const u8 *dmac, int type,
++				   const struct br_mdb_entry *entry)
++{
++	struct ppe_mcast_group *group = NULL;
++	struct hnat_mcast_group_ip key;
++	int ret = 0;
++	bool is_new_group = false;
++	LIST_HEAD(hw_ops);
++	LIST_HEAD(npu_ops);
++
++	memset(&key, 0, sizeof(key));
++	if ((ntohs(entry->addr.proto) != ETH_P_IP) &&
++	    (ntohs(entry->addr.proto) != ETH_P_IPV6))
++		return -EPROTO;
++
++	if ((type != RTM_NEWMDB) && (type != RTM_DELMDB))
++		return -EINVAL;
++
++	if (!hnat_priv || !hnat_priv->pmcast)
++		return -1;
++
++	if (ntohs(entry->addr.proto) == ETH_P_IP) {
++		key.is_ipv4 = true;
++		key.addr.ip = entry->addr.u.ip4;
++	} else {
++		key.is_ipv4 = false;
++		key.addr.ipv6 = entry->addr.u.ip6;
++	}
++
++	write_lock_bh(&hnat_priv->pmcast->mcast_lock);
++	group = hnat_mcast_find_group_by_ip(&key);
++	if (!group) {
++		if (type == RTM_DELMDB) {
++			write_unlock_bh(&hnat_priv->pmcast->mcast_lock);
++			return 0;
++		}
++		group = hnat_mcast_create_group(dmac, entry);
++		is_new_group = true;
++	}
++
++	if (!group) {
++		write_unlock_bh(&hnat_priv->pmcast->mcast_lock);
++		return -ENOMEM;
++	}
++
++	if (type == RTM_NEWMDB) {
++		if (hnat_mcast_group_add_station(group, entry->ifindex)) {
++			if (is_new_group) {
++				list_del(&group->list);
++				kfree(group);
++			}
++			write_unlock_bh(&hnat_priv->pmcast->mcast_lock);
++			return -ENOMEM;
++		}
++	} else {
++		hnat_mcast_group_del_station(group, entry->ifindex);
++	}
++
++	if (READ_ONCE(mcast_hook_toggle))
++		ret = hnat_mcast_event_hw_handle_locked(group, type,
++							entry->ifindex,
++							&hw_ops, &npu_ops);
++
++	hnat_mcast_group_del(group);
++
++	write_unlock_bh(&hnat_priv->pmcast->mcast_lock);
++
++	hnat_mcast_run_hw_ops(&hw_ops);
++	hnat_mcast_run_npu_ops(&npu_ops);
++
++	return ret;
++}
++
++static void hnat_mcast_nlmsg_handler(struct work_struct *work)
++{
++	struct sk_buff *skb = NULL;
++	struct nlmsghdr *nlh;
++	struct nlattr *nest, *nest2, *info;
++	struct br_port_msg *bpm;
++	struct br_mdb_entry *entry;
++	struct ppe_mcast_table *pmcast;
++	struct sock *sk;
++	u8 dmac[ETH_ALEN] = { 0 };
++	int rem2;
++
++	pmcast = container_of(work, struct ppe_mcast_table, work);
++	if (!pmcast->msock || !pmcast->msock->sk)
++		return;
++
++	sk = pmcast->msock->sk;
++	while ((skb = skb_dequeue(&sk->sk_receive_queue))) {
++		nlh = nlmsg_hdr(skb);
++		if (!nlmsg_ok(nlh, skb->len) || nlmsg_len(nlh) < sizeof(*bpm)) {
++			kfree_skb(skb);
++			continue;
++		}
++
++		nest = nlmsg_find_attr(nlh, sizeof(*bpm), MDBA_MDB);
++		if (!nest) {
++			kfree_skb(skb);
++			continue;
++		}
++
++		nest2 = nla_find_nested(nest, MDBA_MDB_ENTRY);
++		if (nest2) {
++			nla_for_each_nested(info, nest2, rem2) {
++				if (info->nla_type != MDBA_MDB_ENTRY_INFO ||
++				    nla_len(info) < sizeof(*entry))
++					continue;
++				entry = (struct br_mdb_entry *)nla_data(info);
++				memset(dmac, 0, sizeof(dmac));
++				if (hnat_mcast_get_mac_from_mdb(entry, dmac) == 0 &&
++				    is_multicast_ether_addr(dmac))
++					hnat_mcast_group_update(dmac,
++								nlh->nlmsg_type,
++								entry);
++			}
++		}
++		kfree_skb(skb);
++	}
++}
++
++static void hnat_mcast_nlmsg_rcv(struct sock *sk)
++{
++	struct ppe_mcast_table *pmcast;
++
++	read_lock_bh(&sk->sk_callback_lock);
++	pmcast = sk->sk_user_data;
++	if (pmcast && !atomic_read(&pmcast->closing) && pmcast->queue)
++		queue_work(pmcast->queue, &pmcast->work);
++	read_unlock_bh(&sk->sk_callback_lock);
++}
++
++static struct socket *hnat_mcast_netlink_open(struct net *net)
++{
++	struct socket *sock = NULL;
++	int ret;
++	struct sockaddr_nl addr = { 0 };
++
++	ret = sock_create_kern(net, PF_NETLINK, SOCK_RAW, NETLINK_ROUTE, &sock);
++	if (ret < 0)
++		goto out;
++
++	sock->sk->sk_data_ready = hnat_mcast_nlmsg_rcv;
++	addr.nl_family = PF_NETLINK;
++	addr.nl_pid = 0;
++	addr.nl_groups = RTMGRP_MDB;
++	ret = sock->ops->bind(sock, (struct sockaddr *)&addr, sizeof(addr));
++	if (ret < 0)
++		goto out;
++
++	return sock;
++out:
++	if (sock)
++		sock_release(sock);
++
++	return NULL;
++}
++
++static void hnat_mcast_check_timestamp(struct timer_list *t)
++{
++	struct foe_entry *entry;
++	int i, hash_index;
++	u16 e_ts, foe_ts;
++
++	if (!hnat_priv)
++		return;
++
++	for (i = 0; i < CFG_PPE_NUM; i++) {
++		if (!hnat_priv->foe_table_cpu[i])
++			continue;
++
++		for (hash_index = 0; hash_index < hnat_priv->foe_etry_num; hash_index++) {
++			entry = hnat_priv->foe_table_cpu[i] + hash_index;
++			if (entry->bfib1.sta == 1) {
++				e_ts = (entry->ipv4_hnapt.m_timestamp) & 0xffff;
++				foe_ts = foe_timestamp(hnat_priv);
++				if ((u16)(foe_ts - e_ts) > FOE_TS_MAX_DIFF)
++					entry_delete(i, hash_index);
++			}
++		}
++	}
++	mod_timer(&hnat_priv->hnat_mcast_check_timer, jiffies + 10 * HZ);
++}
++
++static u32 hnat_mcast_norm_mask(u32 mask, bool is_ipv4)
++{
++	if (is_ipv4) {
++		mask = min_t(u32, mask, 32);
++		return mask ? (0xffffffffU << (32 - mask)) : 0;
++	}
++
++	return min_t(u32, mask, 128);
++}
++
++static bool hnat_mcast_ipv6_prefix_match(const struct in6_addr *pfx,
++					 u32 prefix_len,
++					 const struct in6_addr *target)
++{
++	u32 remaining = min_t(u32, prefix_len, 128);
++	int i;
++
++	for (i = 0; i < 4; i++) {
++		u32 target_word = ntohl(target->s6_addr32[i]);
++		u32 pfx_word = ntohl(pfx->s6_addr32[i]);
++		u32 word_mask;
++
++		if (remaining == 0)
++			break;
++		else if (remaining >= 32)
++			word_mask = 0xffffffffU;
++		else
++			word_mask = 0xffffffffU << (32 - remaining);
++
++		if ((target_word & word_mask) != (pfx_word & word_mask))
++			return false;
++
++		remaining = (remaining > 32) ? (remaining - 32) : 0;
++	}
++
++	return true;
++}
++
++static bool hnat_mcast_ip_match_blist(const struct ppe_mcast_group *group,
++				      const struct mcast_blist_data *blist)
++{
++	if (blist->is_ipv4 && group->is_ipv4) {
++		u32 group_ip = ntohl(group->dip);
++		u32 blist_ip = ntohl(blist->ipv4);
++
++		return (group_ip & blist->mask) == (blist_ip & blist->mask);
++	}
++
++	if (!blist->is_ipv4 && !group->is_ipv4)
++		return hnat_mcast_ipv6_prefix_match(&blist->ipv6, blist->mask,
++						    &group->dip6);
++
++	return false;
++}
++
++static bool hnat_mcast_blist_entry_match(const struct mcast_blist_data *blist,
++					 const u8 *ip, u32 mask, bool is_ipv4)
++{
++	u32 check_mask = hnat_mcast_norm_mask(mask, is_ipv4);
++
++	if (is_ipv4) {
++		return blist->is_ipv4 &&
++		       blist->ipv4 == *(const u32 *)ip &&
++		       blist->mask == check_mask;
++	}
++
++	return !blist->is_ipv4 &&
++	       !memcmp(&blist->ipv6, ip, sizeof(struct in6_addr)) &&
++	       blist->mask == check_mask;
++}
++
++static struct mcast_blist_data *
++hnat_mcast_blist_create_entry(const u8 *ip, u32 mask, bool is_ipv4)
++{
++	struct mcast_blist_data *mcast;
++
++	mcast = kzalloc(sizeof(*mcast), GFP_ATOMIC);
++	if (!mcast)
++		return NULL;
++
++	if (is_ipv4) {
++		mcast->is_ipv4 = true;
++		mcast->ipv4 = *(const u32 *)ip;
++	} else {
++		mcast->is_ipv4 = false;
++		memcpy(&mcast->ipv6, ip, sizeof(struct in6_addr));
++	}
++	mcast->mask = hnat_mcast_norm_mask(mask, is_ipv4);
++
++	return mcast;
++}
++
++int hnat_mcast_blist_handle(u8 *ip, u32 mask, bool add, bool is_ipv4)
++{
++	struct mtk_hnat *h = hnat_priv;
++	struct mcast_blist_data *m = NULL, *mcast = NULL, *next = NULL;
++	struct ppe_mcast_table *pmcast;
++	struct ppe_mcast_group *group, *tmp;
++	bool found = false;
++	LIST_HEAD(hw_ops);
++	LIST_HEAD(npu_ops);
++
++	if (!ip || !h || !h->pmcast)
++		return -EINVAL;
++
++	pmcast = h->pmcast;
++	write_lock_bh(&pmcast->mcast_lock);
++	if (add) {
++		list_for_each_entry(m, &h->mcast_blist_list, list) {
++			if (hnat_mcast_blist_entry_match(m, ip, mask, is_ipv4)) {
++				write_unlock_bh(&pmcast->mcast_lock);
++				return 0;
++			}
++		}
++
++		mcast = hnat_mcast_blist_create_entry(ip, mask, is_ipv4);
++		if (!mcast) {
++			write_unlock_bh(&pmcast->mcast_lock);
++			return -ENOMEM;
++		}
++
++		list_add(&mcast->list, &h->mcast_blist_list);
++
++		list_for_each_entry_safe(group, tmp, &pmcast->groups, list) {
++			if (hnat_mcast_ip_match_blist(group, mcast)) {
++				struct foe_entry *foe = hnat_mcast_get_hw_foe(group);
++				struct mcast_offload_info mc_info;
++				u32 stag = 0;
++
++				if (foe || group->npu_grp_idx != INVLD_IDX) {
++					hnat_mcast_prepare_offload_info(&mc_info, group, foe);
++					hnat_mcast_get_pse_tx_bmp(group, &stag);
++					hnat_mcast_queue_npu_delete_stations(&npu_ops,
++									     &mc_info,
++									     group, stag,
++									     false);
++				}
++				hnat_mcast_queue_hw_delete(&hw_ops, group->ppe_id,
++							   group->foe_idx);
++				hnat_mcast_mtbl_teardown(group);
++				group->psebmp = 0;
++				group->ppe_id = INVLD_IDX;
++				group->foe_idx = INVLD_IDX;
++			}
++		}
++	} else {
++		list_for_each_entry_safe(m, next, &h->mcast_blist_list, list) {
++			if (hnat_mcast_blist_entry_match(m, ip, mask, is_ipv4)) {
++				list_del(&m->list);
++				kfree(m);
++				found = true;
++				break;
++			}
++		}
++		if (!found)
++			pr_info("Blist entry not found\n");
++	}
++	write_unlock_bh(&pmcast->mcast_lock);
++
++	hnat_mcast_run_hw_ops(&hw_ops);
++	hnat_mcast_run_npu_ops(&npu_ops);
++
++	return 0;
++}
++
++bool hnat_mcast_chk_blist(struct foe_entry *entry)
++{
++	struct mcast_blist_data *m;
++	struct in6_addr ipv6;
++	u32 ipv4;
++	bool is_ipv4;
++	struct ppe_mcast_table *pmcast = hnat_priv ? hnat_priv->pmcast : NULL;
++
++	if (!entry || !pmcast)
++		return false;
++
++	if (IS_IPV4_GRP(entry)) {
++		is_ipv4 = true;
++		ipv4 = htonl(entry->ipv4_hnapt.dip);
++		if (ipv4_is_local_multicast(ipv4) ||
++		    ipv4 == htonl(0xeffffffaU))
++			return true;
++	} else if (IS_IPV6_GRP(entry)) {
++		is_ipv4 = false;
++		ipv6.s6_addr32[0] = htonl(entry->ipv6_3t_route.ipv6_dip0);
++		ipv6.s6_addr32[1] = htonl(entry->ipv6_3t_route.ipv6_dip1);
++		ipv6.s6_addr32[2] = htonl(entry->ipv6_3t_route.ipv6_dip2);
++		ipv6.s6_addr32[3] = htonl(entry->ipv6_3t_route.ipv6_dip3);
++		if (ipv6.s6_addr[0] == 0xff &&
++		    (ipv6.s6_addr[1] & 0x0f) <= 2)
++			return true;
++	} else {
++		return false;
++	}
++
++	read_lock_bh(&pmcast->mcast_lock);
++	list_for_each_entry(m, &hnat_priv->mcast_blist_list, list) {
++		if (is_ipv4 && m->is_ipv4 &&
++		    ((m->ipv4 & htonl(m->mask)) == (ipv4 & htonl(m->mask)))) {
++			read_unlock_bh(&pmcast->mcast_lock);
++			return true;
++		} else if (!is_ipv4 && !m->is_ipv4 &&
++			   hnat_mcast_ipv6_prefix_match(&m->ipv6, m->mask,
++							&ipv6)) {
++			read_unlock_bh(&pmcast->mcast_lock);
++			return true;
++		}
++	}
++	read_unlock_bh(&pmcast->mcast_lock);
++
++	return false;
++}
++
++static void hnat_mcast_group_disable_locked(struct ppe_mcast_group *group,
++					    struct list_head *hw_ops,
++					    struct list_head *npu_ops)
++{
++	struct mcast_offload_info mc_info;
++	struct foe_entry *foe;
++	u32 stag = 0;
++
++	foe = hnat_mcast_get_hw_foe(group);
++	if (foe || group->npu_grp_idx != INVLD_IDX) {
++		hnat_mcast_prepare_offload_info(&mc_info, group, foe);
++		hnat_mcast_get_pse_tx_bmp(group, &stag);
++		hnat_mcast_queue_npu_delete_stations(npu_ops, &mc_info, group,
++						     stag, false);
++	}
++
++	hnat_mcast_queue_hw_delete(hw_ops, group->ppe_id, group->foe_idx);
++	hnat_mcast_mtbl_teardown(group);
++	group->psebmp = 0;
++	group->ppe_id = INVLD_IDX;
++	group->foe_idx = INVLD_IDX;
++	group->npu_grp_idx = INVLD_IDX;
++}
++
++int hnat_mcast_offload_handle(bool enable)
++{
++	struct ppe_mcast_table *pmcast;
++	struct ppe_mcast_group *group, *tmp;
++	LIST_HEAD(hw_ops);
++	LIST_HEAD(npu_ops);
++
++	WRITE_ONCE(mcast_hook_toggle, enable ? 1 : 0);
++
++	if (!hnat_priv || !hnat_priv->pmcast)
++		return -1;
++
++	pmcast = hnat_priv->pmcast;
++	if (!enable) {
++		write_lock_bh(&pmcast->mcast_lock);
++		list_for_each_entry_safe(group, tmp, &pmcast->groups, list)
++			hnat_mcast_group_disable_locked(group, &hw_ops, &npu_ops);
++		write_unlock_bh(&pmcast->mcast_lock);
++
++		hnat_mcast_run_hw_ops(&hw_ops);
++		hnat_mcast_run_npu_ops(&npu_ops);
++	}
++
++	return 0;
++}
++
++int hnat_mcast_mcport_ppse_map_init(u32 ppe_id)
++{
++	if (!hnat_priv || ppe_id >= CFG_PPE_NUM || !hnat_priv->ppe_base[ppe_id])
++		return -EINVAL;
++
++	/* Enable multicast table lookup */
++	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_GLO_CFG, MCAST_TB_EN, 1);
++	/* multicast port0 map to PDMA */
++	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_MCAST_PPSE, MC_P0_PPSE, NR_PDMA_PORT);
++	/* multicast port1 map to GMAC1 */
++	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_MCAST_PPSE, MC_P1_PPSE, NR_GMAC1_PORT);
++	/* multicast port2 map to GMAC2 */
++	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_MCAST_PPSE, MC_P2_PPSE, NR_GMAC2_PORT);
++	if (hnat_priv->data->version == MTK_HNAT_V3) {
++		/* multicast port3 map to TDMA */
++		cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_MCAST_PPSE,
++			     MC_P3_PPSE, NR_TDMA_PORT);
++		/* multicast port4 map to GMAC3 */
++		cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_MCAST_PPSE,
++			     MC_P4_PPSE, NR_GMAC3_PORT);
++	}
++
++	return 0;
++}
++
++int hnat_mcast_ser_handle(void)
++{
++	struct ppe_mcast_table *pmcast;
++	struct ppe_mcast_group *group, *tmp;
++	int i, ret;
++
++	if (!hnat_priv || !hnat_priv->pmcast)
++		return -EINVAL;
++
++	pmcast = hnat_priv->pmcast;
++	write_lock_bh(&pmcast->mcast_lock);
++	list_for_each_entry_safe(group, tmp, &pmcast->groups, list) {
++		group->psebmp = 0;
++		group->mtbl_idx = INVLD_IDX;
++		group->ppe_id = INVLD_IDX;
++		group->foe_idx = INVLD_IDX;
++	}
++	write_unlock_bh(&pmcast->mcast_lock);
++
++	for (i = 0; i < CFG_PPE_NUM; i++) {
++		ret = hnat_mcast_mcport_ppse_map_init(i);
++		if (ret) {
++			pr_warn("hnat: init mcast map for ppe %d fail\n", i);
++			return -EINVAL;
++		}
++	}
++
++	return 0;
++}
++
++static int __hnat_mcast_enable_locked(u32 ppe_id)
++{
++	struct ppe_mcast_table *pmcast;
++
++	if (!hnat_priv || ppe_id >= CFG_PPE_NUM)
++		return -EINVAL;
++
++	if (!hnat_priv->pmcast) {
++		pmcast = kzalloc(sizeof(*pmcast), GFP_KERNEL);
++		if (!pmcast)
++			return -1;
++
++		INIT_LIST_HEAD(&pmcast->groups);
++		rwlock_init(&pmcast->mcast_lock);
++		atomic_set(&pmcast->closing, 0);
++
++		if (hnat_priv->data->version == MTK_HNAT_V1_1)
++			pmcast->max_entry = 0x10;
++		else
++			pmcast->max_entry = MAX_MCAST_ENTRY;
++
++		INIT_WORK(&pmcast->work, hnat_mcast_nlmsg_handler);
++		pmcast->queue = create_singlethread_workqueue("ppe_mcast");
++		if (!pmcast->queue)
++			goto err1;
++
++		pmcast->msock = hnat_mcast_netlink_open(&init_net);
++		if (!pmcast->msock)
++			goto err2;
++
++		hnat_priv->pmcast = pmcast;
++
++		write_lock_bh(&pmcast->msock->sk->sk_callback_lock);
++		pmcast->msock->sk->sk_user_data = pmcast;
++		write_unlock_bh(&pmcast->msock->sk->sk_callback_lock);
++		queue_work(pmcast->queue, &pmcast->work);
++
++		/* mt7629 should checkout mcast entry life time manualy */
++		if (hnat_priv->data->version == MTK_HNAT_V1_3) {
++			timer_setup(&hnat_priv->hnat_mcast_check_timer,
++				    hnat_mcast_check_timestamp, 0);
++			hnat_priv->hnat_mcast_check_timer.expires = jiffies;
++			add_timer(&hnat_priv->hnat_mcast_check_timer);
++		}
++	}
++
++	hnat_mcast_mcport_ppse_map_init(ppe_id);
++	WRITE_ONCE(mtk_hnat_mcast_blist, hnat_mcast_blist_handle);
++	WRITE_ONCE(mtk_hnat_mcast_offload, hnat_mcast_offload_handle);
++
++	return 0;
++err2:
++	if (pmcast->queue)
++		destroy_workqueue(pmcast->queue);
++err1:
++	kfree(pmcast);
++
++	return -1;
++}
++
++int hnat_mcast_enable(u32 ppe_id)
++{
++	int ret;
++
++	mutex_lock(&hnat_mcast_ops_mutex);
++	ret = __hnat_mcast_enable_locked(ppe_id);
++	mutex_unlock(&hnat_mcast_ops_mutex);
++
++	return ret;
++}
++
++static int __hnat_mcast_disable_locked(void)
++{
++	struct ppe_mcast_table *pmcast;
++	struct ppe_mcast_group *group, *tmp;
++	struct ppe_mcast_member *member = NULL, *m;
++	struct mcast_blist_data *mb = NULL, *next = NULL;
++	int i;
++
++	if (!hnat_priv || !hnat_priv->pmcast)
++		return -EINVAL;
++
++	pmcast = hnat_priv->pmcast;
++	atomic_set(&pmcast->closing, 1);
++
++	if (pmcast->msock && pmcast->msock->sk) {
++		write_lock_bh(&pmcast->msock->sk->sk_callback_lock);
++		pmcast->msock->sk->sk_user_data = NULL;
++		write_unlock_bh(&pmcast->msock->sk->sk_callback_lock);
++	}
++
++	if (hnat_priv->data->version == MTK_HNAT_V1_3)
++		timer_shutdown_sync(&hnat_priv->hnat_mcast_check_timer);
++
++	for (i = 0; i < CFG_PPE_NUM; i++) {
++		if (hnat_priv->ppe_base[i])
++			cr_set_field(hnat_priv->ppe_base[i] + PPE_GLO_CFG,
++				     MCAST_TB_EN, 0);
++	}
++
++	synchronize_rcu();
++
++	if (pmcast->queue) {
++		flush_work(&pmcast->work);
++		cancel_work_sync(&pmcast->work);
++		flush_workqueue(pmcast->queue);
++		destroy_workqueue(pmcast->queue);
++		pmcast->queue = NULL;
++	}
++
++	if (pmcast->msock)
++		sock_release(pmcast->msock);
++
++	write_lock_bh(&pmcast->mcast_lock);
++	list_for_each_entry_safe(group, tmp, &pmcast->groups, list) {
++		list_for_each_entry_safe(member, m, &group->members, list) {
++			list_del(&member->list);
++			kfree(member);
++		}
++		hnat_mcast_mtbl_teardown(group);
++		list_del(&group->list);
++		kfree(group);
++	}
++
++	list_for_each_entry_safe(mb, next, &hnat_priv->mcast_blist_list, list) {
++		list_del(&mb->list);
++		kfree(mb);
++	}
++	WRITE_ONCE(hnat_priv->pmcast, NULL);
++	write_unlock_bh(&pmcast->mcast_lock);
++
++	WRITE_ONCE(mtk_hnat_mcast_blist, NULL);
++	WRITE_ONCE(mtk_hnat_mcast_offload, NULL);
++	kfree(pmcast);
++
++	return 0;
++}
++
++int hnat_mcast_disable(void)
++{
++	int ret;
++
++	mutex_lock(&hnat_mcast_ops_mutex);
++	ret = __hnat_mcast_disable_locked();
++	mutex_unlock(&hnat_mcast_ops_mutex);
++
++	return ret;
++}
++
++int mtk_npu_hnat_mcast_ops_register(struct npu_hnat_mcast_ops *hnat_mcast_ops)
++{
++	int i, ret = 0;
++	bool created_pmcast = false;
++
++	if (!hnat_mcast_ops)
++		return -EINVAL;
++
++	mutex_lock(&hnat_mcast_ops_mutex);
++	if (rcu_dereference_protected(hnat_mc_ops,
++				      lockdep_is_held(&hnat_mcast_ops_mutex))) {
++		mutex_unlock(&hnat_mcast_ops_mutex);
++		return -EBUSY;
++	}
++
++	if (hnat_priv && !hnat_priv->pmcast) {
++		created_pmcast = true;
++		for (i = 0; i < CFG_PPE_NUM; i++) {
++			ret = __hnat_mcast_enable_locked(i);
++			if (ret) {
++				if (created_pmcast && hnat_priv->pmcast)
++					__hnat_mcast_disable_locked();
++				mutex_unlock(&hnat_mcast_ops_mutex);
++				return ret;
++			}
++		}
++	}
++
++	rcu_assign_pointer(hnat_mc_ops, hnat_mcast_ops);
++	if (mcast_auto_enable)
++		WRITE_ONCE(mcast_hook_toggle, 1);
++	mutex_unlock(&hnat_mcast_ops_mutex);
++
++	return 0;
++}
++EXPORT_SYMBOL(mtk_npu_hnat_mcast_ops_register);
++
++int mtk_npu_hnat_mcast_ops_unregister(void)
++{
++	mutex_lock(&hnat_mcast_ops_mutex);
++	WRITE_ONCE(mcast_hook_toggle, 0);
++	if (hnat_priv && READ_ONCE(hnat_priv->pmcast))
++		hnat_mcast_offload_handle(false);
++
++	rcu_assign_pointer(hnat_mc_ops, NULL);
++	synchronize_rcu();
++
++	if (hnat_priv && !hnat_priv->data->mcast && READ_ONCE(hnat_priv->pmcast))
++		__hnat_mcast_disable_locked();
++	mutex_unlock(&hnat_mcast_ops_mutex);
++
++	return 0;
++}
++EXPORT_SYMBOL(mtk_npu_hnat_mcast_ops_unregister);
++
++static void hnat_mcast_update_path_from_wifi(int grp_id, bool hw_path)
++{
++	struct hnat_mcast_group_info grp_info;
++	struct hnat_mcast_group_ip key;
++	struct ppe_mcast_group *group;
++	int (*wifi_fn)(u32 id, void *data);
++	int ppe_id = INVLD_IDX, foe_idx = INVLD_IDX;
++	int ret;
++
++	down_read(&hnat_wifi_driver_rwsem);
++	wifi_fn = READ_ONCE(mtk_wifi_mcast_get_group_info);
++	if (!wifi_fn) {
++		up_read(&hnat_wifi_driver_rwsem);
++		return;
++	}
++
++	memset(&key, 0, sizeof(key));
++	memset(&grp_info, 0, sizeof(grp_info));
++	grp_info.grp_id = grp_id;
++	ret = wifi_fn(HNAT_MCAST_INFO_IP, &grp_info);
++	up_read(&hnat_wifi_driver_rwsem);
++	if (ret) {
++		pr_info(" Get group:%d from wifi fail\n", grp_id);
++		return;
++	}
++
++	if (grp_info.gip.is_ipv4) {
++		key.is_ipv4 = true;
++		key.addr.ip = grp_info.gip.addr.ip;
++	} else {
++		key.is_ipv4 = false;
++		memcpy(&key.addr.ipv6, &grp_info.gip.addr.ipv6,
++		       sizeof(struct in6_addr));
++	}
++
++	if (!hnat_priv || !hnat_priv->pmcast)
++		return;
++
++	write_lock_bh(&hnat_priv->pmcast->mcast_lock);
++	group = hnat_mcast_find_group_by_ip(&key);
++	if (group) {
++		group->offload = hw_path;
++		if (!hw_path) {
++			ppe_id = group->ppe_id;
++			foe_idx = group->foe_idx;
++			hnat_mcast_mtbl_teardown(group);
++			group->psebmp = 0;
++			group->ppe_id = INVLD_IDX;
++			group->foe_idx = INVLD_IDX;
++		}
++	} else {
++		pr_info(" Get group:%d from local fail\n", grp_id);
++	}
++	write_unlock_bh(&hnat_priv->pmcast->mcast_lock);
++
++	if (!hw_path && ppe_id != INVLD_IDX && foe_idx != INVLD_IDX)
++		entry_delete(ppe_id, foe_idx);
++}
++
++static void hnat_mcast_group_path_switch(int group_idx, bool hw_path)
++{
++	struct ppe_mcast_table *pmcast;
++	struct ppe_mcast_group *group, *tmp;
++	int ppe_id = INVLD_IDX, foe_idx = INVLD_IDX;
++	bool found = false;
++
++	if (!hnat_priv || !hnat_priv->pmcast)
++		return;
++
++	pmcast = hnat_priv->pmcast;
++	write_lock_bh(&pmcast->mcast_lock);
++	list_for_each_entry_safe(group, tmp, &pmcast->groups, list) {
++		if (group->npu_grp_idx == group_idx) {
++			group->offload = hw_path;
++			if (!hw_path) {
++				ppe_id = group->ppe_id;
++				foe_idx = group->foe_idx;
++				hnat_mcast_mtbl_teardown(group);
++				group->psebmp = 0;
++				group->ppe_id = INVLD_IDX;
++				group->foe_idx = INVLD_IDX;
++			}
++			found = true;
++			break;
++		}
++	}
++	write_unlock_bh(&pmcast->mcast_lock);
++
++	if (found) {
++		if (!hw_path && ppe_id != INVLD_IDX && foe_idx != INVLD_IDX)
++			entry_delete(ppe_id, foe_idx);
++		return;
++	}
++
++	pr_info("path switch group_idx %d not found\n", group_idx);
++	hnat_mcast_update_path_from_wifi(group_idx, hw_path);
++}
++
++static void hnat_mcast_path_switch_work(struct work_struct *work)
++{
++	struct hnat_mcast_path_work *pw;
++
++	pw = container_of(work, struct hnat_mcast_path_work, work);
++	hnat_mcast_group_path_switch(pw->group_idx, pw->hw_path);
++	kfree(pw);
++}
++
++static void hnat_mcast_schedule_path_switch(int group_idx, bool hw_path)
++{
++	struct ppe_mcast_table *pmcast;
++	struct hnat_mcast_path_work *pw;
++
++	if (!hnat_priv)
++		return;
++
++	rcu_read_lock();
++	pmcast = READ_ONCE(hnat_priv->pmcast);
++	if (!pmcast || atomic_read(&pmcast->closing) || !pmcast->queue) {
++		rcu_read_unlock();
++		return;
++	}
++
++	pw = kzalloc(sizeof(*pw), GFP_ATOMIC);
++	if (!pw) {
++		rcu_read_unlock();
++		return;
++	}
++
++	INIT_WORK(&pw->work, hnat_mcast_path_switch_work);
++	pw->group_idx = group_idx;
++	pw->hw_path = hw_path;
++	if (!queue_work(pmcast->queue, &pw->work))
++		kfree(pw);
++	rcu_read_unlock();
++}
++
++void hnat_notify_mcast_sw_path(int group_idx)
++{
++	hnat_mcast_schedule_path_switch(group_idx, false);
++}
++EXPORT_SYMBOL(hnat_notify_mcast_sw_path);
++
++void hnat_notify_mcast_hw_path(int group_idx)
++{
++	hnat_mcast_schedule_path_switch(group_idx, true);
++}
++EXPORT_SYMBOL(hnat_notify_mcast_hw_path);
++
++int hnat_register_pcie_link_hook(bool (*hook_func)(bool up))
++{
++	if (READ_ONCE(hnat_mcast_eth_ext_link_handle))
++		return -EEXIST;
++	WRITE_ONCE(hnat_mcast_eth_ext_link_handle, hook_func);
++	return 0;
++}
++EXPORT_SYMBOL(hnat_register_pcie_link_hook);
++
++void hnat_unregister_pcie_link_hook(void)
++{
++	WRITE_ONCE(hnat_mcast_eth_ext_link_handle, NULL);
++}
++EXPORT_SYMBOL(hnat_unregister_pcie_link_hook);
++
++int hnat_register_wifi_info_hook(int (*hook_func)(u32 id, void *data))
++{
++	int ret = 0;
++
++	if (!hook_func)
++		return -EINVAL;
++
++	down_write(&hnat_wifi_driver_rwsem);
++	if (mtk_wifi_mcast_get_group_info)
++		ret = -EEXIST;
++	else
++		WRITE_ONCE(mtk_wifi_mcast_get_group_info, hook_func);
++	up_write(&hnat_wifi_driver_rwsem);
++
++	return ret;
++}
++EXPORT_SYMBOL(hnat_register_wifi_info_hook);
++
++void hnat_unregister_wifi_info_hook(void)
++{
++	down_write(&hnat_wifi_driver_rwsem);
++	WRITE_ONCE(mtk_wifi_mcast_get_group_info, NULL);
++	up_write(&hnat_wifi_driver_rwsem);
++}
++EXPORT_SYMBOL(hnat_unregister_wifi_info_hook);
++
++int hnat_wifi_mcast_driver_register(int (*get_group_info)(u32 id, void *data))
++{
++	int ret = 0;
++
++	if (!get_group_info)
++		return -EINVAL;
++
++	down_write(&hnat_wifi_driver_rwsem);
++	if (mtk_wifi_mcast_get_group_info == get_group_info)
++		ret = 0;
++	else if (mtk_wifi_mcast_get_group_info)
++		ret = -EBUSY;
++	else
++		WRITE_ONCE(mtk_wifi_mcast_get_group_info, get_group_info);
++	up_write(&hnat_wifi_driver_rwsem);
++
++	return ret;
++}
++EXPORT_SYMBOL(hnat_wifi_mcast_driver_register);
++
++void hnat_wifi_mcast_driver_unregister(void)
++{
++	hnat_unregister_wifi_info_hook();
++}
++EXPORT_SYMBOL(hnat_wifi_mcast_driver_unregister);
+diff --git a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_mcast.h b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_mcast.h
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_mcast.h
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_mcast.h
+@@ -1,60 +1,91 @@
+-/*   This program is free software; you can redistribute it and/or modify
+- *   it under the terms of the GNU General Public License as published by
+- *   the Free Software Foundation; version 2 of the License
+- *
+- *   This program is distributed in the hope that it will be useful,
+- *   but WITHOUT ANY WARRANTY; without even the implied warranty of
+- *   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+- *   GNU General Public License for more details.
+- *
+- *   Copyright (C) 2014-2016 Zhiqiang Yang <zhiqiang.yang@mediatek.com>
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Copyright (C) 2014-2016 Zhiqiang Yang <zhiqiang.yang@mediatek.com>
+  */
+ 
+ #ifndef NF_HNAT_MCAST_H
+ #define NF_HNAT_MCAST_H
+ 
++#include <linux/atomic.h>
++#include <linux/if_ether.h>
++#include <linux/in6.h>
++#include <linux/list.h>
++#include <linux/rcupdate.h>
++#include <linux/rwlock.h>
++#include <linux/types.h>
++#include <linux/workqueue.h>
++#include <net/mtk_hnat_mcast_wifi.h>
++
++struct br_mdb_entry;
++struct net_device;
++struct socket;
++
+ #define RTMGRP_IPV4_MROUTE 0x20
+ #define RTMGRP_MDB 0x2000000
+ 
+ #define MAX_MCAST_ENTRY 64
++#define MAX_MCAST_PORT	5
++
++#define INVLD_IDX		(-1)
++#define HNAT_NPU_ENTRY_MC	(30)
++#define FOE_TS_WRAP_THRESHOLD	(0x3000)
++#define FOE_TS_MAX_DIFF		(20)
++#define HNAT_NPU_MCAST_DSA_PORT_MAX	4
+ 
+-#define MCAST_TO_PDMA (0x1 << 0)
+-#define MCAST_TO_GDMA1 (0x1 << 1)
+-#define MCAST_TO_GDMA2 (0x1 << 2)
++struct ppe_mcast_list {
++	struct list_head list;  /* Protected by rwlock */
++	u16 vid; /* vlan id */
++	u8 dmac[ETH_ALEN]; /* multicast mac addr */
++	u8 mc_port; /* multicast port */
++};
++
++struct ppe_mcast_member {
++	struct list_head list;
++	u32 ifindex;
++};
+ 
+ struct ppe_mcast_group {
+-	u32 mac_hi; /*multicast mac addr*/
+-	u16 mac_lo; /*multicast mac addr*/
+-	u16 vid;
+-	u8 mc_port; /*1:forward to cpu,2:forward to GDMA1,4:forward to GDMA2*/
+-	u8 eif; /*num of eth if added to multi group. */
+-	u8 oif; /* num of other if added to multi group ,ex wifi.*/
+-	bool valid;
++	u8 mac[ETH_ALEN];
++	struct list_head members;
++	int mtbl_idx;
++	int ppe_id;
++	int foe_idx;
++	struct list_head list;
++	u32 psebmp;
++	__be32 dip;	/*stream dip*/
++	__be32 sip;	/*server ip*/
++	struct in6_addr dip6;
++	struct in6_addr sip6;
++	bool offload;
++	bool is_ipv4;
++	int npu_grp_idx;
+ };
+ 
+ struct ppe_mcast_table {
+ 	struct workqueue_struct *queue;
+ 	struct work_struct work;
+ 	struct socket *msock;
+-	struct ppe_mcast_group mtbl[MAX_MCAST_ENTRY];
++	struct list_head groups;
+ 	u8 max_entry;
++	rwlock_t mcast_lock; /* Protect list, groups and members */
++	atomic_t closing;
+ };
+ 
+ struct ppe_mcast_h {
+ 	union {
+ 		u32 value;
+ 		struct {
+-			u32 mc_vid:12;
+-			u32 mc_qos_qid54:2; /* mt7622 only */
+-			u32 valid:1;
+-			u32 rev1:1;
+-			/*0:forward to cpu,1:forward to GDMA1*/
+-			u32 mc_px_en:4;
+-			u32 mc_mpre_sel:2; /* 0=01:00, 2=33:33 */
+-			u32 mc_vid_cmp:1;
+-			u32 rev2:1;
+-			u32 mc_px_qos_en:4;
+-			u32 mc_qos_qid:4;
++			u32 mc_vid : 12;
++			u32 mc_qos_qid64 : 3;
++			u32 mc_px_en : 5;
++			u32 mc_mpre_sel : 2; /* 0=01:00, 1=33:33 */
++			u32 mc_vid_cmp : 1;
++			u32 mc_p4_q : 1;
++			u32 mc_p0_q : 1;
++			u32 mc_p1_q : 1;
++			u32 mc_p2_q : 1;
++			u32 mc_p3_q : 1;
++			u32 mc_qos_qid : 4;
+ 		} info;
+ 	} u;
+ };
+@@ -63,7 +94,90 @@ struct ppe_mcast_l {
+ 	u32 addr;
+ };
+ 
++enum ppe_mcast_port {
++	MCAST_TO_GDMA3,
++	MCAST_TO_PDMA,
++	MCAST_TO_GDMA1,
++	MCAST_TO_GDMA2,
++	MCAST_TO_TDMA,
++};
++
++enum hnat_mcast_mode {
++	HNAT_MCAST_MODE_MULTI = 0,
++	HNAT_MCAST_MODE_UNI,
++};
++
++struct mcast_offload_info {
++	union {
++		__be32 ip;
++		struct in6_addr ipv6;
++	} dst;
++	union {
++		__be32 ip;
++		struct in6_addr ipv6;
++	} src;
++	u32 dest;
++	u8 daddr[ETH_ALEN];
++	u8 pqid;
++	u8 dsa_port;
++	bool is_ipv6;	/* ipv4 or ipv6 */
++	bool m2u_en;
++	u32 npu_grp_idx;
++};
++
++enum hnat_npu_mcast_dest {
++	HNAT_NPU_MCAST_DEST_SWITCH = 1,
++	HNAT_NPU_MCAST_DEST_LAN,	/* pse 15 eth2 gdm3 */
++	HNAT_NPU_MCAST_DEST_WAN,	/* pse 2 eth1 */
++	HNAT_NPU_MCAST_DEST_MAX,
++};
++
++/* int (*npu_mcast_client_insert)
++ * -EINVAL:mac address is zero or not multicst address
++ * -EPERM :dip is zero or dip is not multicast ip or dip == sip
++ * -ENOMEM: No available multicast group or alloc source fail
++ * -EEXIST: client has been added before
++ * int (*npu_mcast_client_delete)
++ * -EINVAL: parameter is null or ip is zero, or ip is not mc ip or dsa-port > 3
++ * -EPERM :dip is zero or dip is not mc ip or dip == sip or npu fw write fail
++ * -ENOENT:mc group not found or client not found
++ */
++struct npu_hnat_mcast_ops {
++	int (*npu_mcast_client_insert)(struct mcast_offload_info *hnat_mcast_params);
++	int (*npu_mcast_client_delete)(struct mcast_offload_info *hnat_mcast_params);
++	int (*npu_mcast_client_update)(struct mcast_offload_info *hnat_mcast_params);
++};
++
++extern struct npu_hnat_mcast_ops __rcu *hnat_mc_ops;
++
++static inline bool hnat_npu_mcast_active(void)
++{
++	return rcu_access_pointer(hnat_mc_ops) != NULL;
++}
++
++#define IS_MCAST_PORT_GDM(port)							\
++	(port == (1 << MCAST_TO_GDMA1) || port == (1 << MCAST_TO_GDMA2) ||	\
++	 port == (1 << MCAST_TO_GDMA3))
++#define DMAC_TO_HI16(dmac) ((dmac[0] << 8) | dmac[1])
++#define DMAC_TO_LO32(dmac) ((dmac[2] << 24) | (dmac[3] << 16) | (dmac[4] << 8) | dmac[5])
++
++int hnat_mcast_ser_handle(void);
++int hnat_mcast_mcport_ppse_map_init(u32 ppe_id);
+ int hnat_mcast_enable(u32 ppe_id);
+ int hnat_mcast_disable(void);
++void hnat_mcast_ifdown_handle(int ifindex);
++int mtk_npu_hnat_mcast_ops_register(struct npu_hnat_mcast_ops *hnat_mcast_ops);
++int mtk_npu_hnat_mcast_ops_unregister(void);
++void hnat_notify_mcast_sw_path(int group_idx);
++void hnat_notify_mcast_hw_path(int group_idx);
++int hnat_mcast_blist_handle(u8 *ip, u32 mask, bool add, bool is_ipv4);
++int hnat_mcast_offload_handle(bool enable);
++int hnat_register_pcie_link_hook(bool (*hook_func)(bool up));
++void hnat_unregister_pcie_link_hook(void);
++extern bool (*hnat_mcast_eth_ext_link_handle)(bool up);
++int hnat_register_wifi_info_hook(int (*hook_func)(u32 id, void *data));
++void hnat_unregister_wifi_info_hook(void);
++bool hnat_mcast_wifi_offload_ready(void);
++bool hnat_mcast_is_non_mtk_dsa_dev(const struct net_device *dev);
+ 
+ #endif
+diff --git a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_stag.c b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_stag.c
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_stag.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_stag.c
+@@ -4,21 +4,120 @@
+  * Author: Landen Chao <landen.chao@mediatek.com>
+  */
+ #include <linux/of_device.h>
++#include <linux/if_vlan.h>
++#include <net/dsa.h>
++#include <linux/dsa/8021q.h>
+ #include <net/netfilter/nf_flow_table.h>
+ #include "hnat.h"
++
++#if defined(CONFIG_NET_DSA)
++static struct net_device *hnat_dsa_dp_master(const struct dsa_port *dp)
++{
++	if (!dp || dp->type != DSA_PORT_TYPE_USER || !dp->cpu_dp ||
++	    dp->cpu_dp->type != DSA_PORT_TYPE_CPU)
++		return NULL;
++
++	return dsa_port_to_master(dp);
++}
++#endif
++
+ int hnat_dsa_get_port(struct net_device **dev)
+ {
+ #if defined(CONFIG_NET_DSA)
+ 	struct dsa_port *dp;
++	struct net_device *master;
++
++	if (!dev || !*dev)
++		return -ENODEV;
++
+ 	dp = dsa_port_from_netdev(*dev);
+ 	if (IS_ERR(dp))
+ 		return -ENODEV;
+-	*dev = dp->cpu_dp->master;
++
++	master = hnat_dsa_dp_master(dp);
++	if (!master)
++		return -ENODEV;
++
++	*dev = master;
+ 	return dp->index;
+ #else
+ 	return -ENODEV;
+ #endif
+ }
++
++#if defined(CONFIG_NET_DSA)
++static struct net_device *hnat_dsa_unwrap_vlan(const struct net_device *dev)
++{
++	struct net_device *ndev = (struct net_device *)dev;
++	int depth = 0;
++
++	if (!ndev)
++		return NULL;
++	while (is_vlan_dev(ndev) && depth++ < MAX_NEST_DEV)
++		ndev = vlan_dev_real_dev(ndev);
++	return ndev;
++}
++
++const struct dsa_port *
++hnat_dsa_resolve_dp(const struct net_device *netdev,
++		    const struct flow_offload_hw_path *hw_path,
++		    struct net_device **resolved_dev)
++{
++	struct net_device *cands[4];
++	struct net_device *resolved_master = NULL;
++	struct net_device *resolved_netdev = NULL;
++	const struct dsa_port *resolved_dp = NULL;
++	int i;
++
++	if (resolved_dev)
++		*resolved_dev = NULL;
++
++	cands[0] = (hw_path && ((hw_path->flags & BIT(DEV_PATH_VLAN)) ||
++				(netdev && IS_BOND(netdev)))) ?
++		   hw_path->dev : (struct net_device *)netdev;
++	cands[1] = hnat_dsa_unwrap_vlan(netdev);
++	cands[2] = hw_path ? hnat_dsa_unwrap_vlan(hw_path->virt_dev) : NULL;
++	cands[3] = hw_path ? hnat_dsa_unwrap_vlan(hw_path->dev) : NULL;
++
++	for (i = 0; i < ARRAY_SIZE(cands); i++) {
++		struct net_device *master;
++		const struct dsa_port *dp;
++
++		if (!cands[i])
++			continue;
++		dp = dsa_port_from_netdev(cands[i]);
++		if (IS_ERR(dp))
++			continue;
++
++		master = hnat_dsa_dp_master(dp);
++		if (!master)
++			return ERR_PTR(-ENODEV);
++		if (resolved_dp && (resolved_dp != dp ||
++				    resolved_master != master))
++			return ERR_PTR(-EINVAL);
++
++		resolved_dp = dp;
++		resolved_master = master;
++		resolved_netdev = cands[i];
++	}
++
++	if (hw_path && (hw_path->flags & BIT(DEV_PATH_DSA))) {
++		if (!resolved_dp)
++			return ERR_PTR(-ENODEV);
++		if (!hw_path->dev || resolved_dp->index != hw_path->dsa_port ||
++		    resolved_master != hw_path->dev)
++			return ERR_PTR(-EINVAL);
++	}
++
++	if (!resolved_dp)
++		return ERR_PTR(-ENODEV);
++	if (resolved_dev)
++		*resolved_dev = resolved_netdev;
++
++	return resolved_dp;
++}
++#endif
++
+ int hnat_dsa_fill_stag(const struct net_device *netdev,
+ 		       struct foe_entry *entry,
+ 		       struct flow_offload_hw_path *hw_path,
+@@ -27,37 +126,81 @@ int hnat_dsa_fill_stag(const struct net_device *netdev,
+ {
+ #if defined(CONFIG_NET_DSA)
+ 	const unsigned int *port_reg;
++	u16 *etype, *vlan1, *vlan2;
+ 	const struct dsa_port *dp;
+-	struct net_device *ndev;
++	struct net_device *ndev = NULL;
+ 	int port_index;
+ 	u16 dsa_tag;
+-	if ((hw_path->flags & BIT(DEV_PATH_VLAN)) || IS_BOND(netdev))
+-		ndev = hw_path->dev;
++
++	dp = hnat_dsa_resolve_dp(netdev, hw_path, &ndev);
++	if (IS_ERR(dp) || !ndev)
++		return -ENODEV;
++
++	port_reg = ndev->dev.of_node ?
++		   of_get_property(ndev->dev.of_node, "reg", NULL) : NULL;
++	if (port_reg)
++		port_index = be32_to_cpup(port_reg);
+ 	else
+-		ndev = (struct net_device *)netdev;
+-	port_reg = of_get_property(ndev->dev.of_node, "reg", NULL);
+-	if (unlikely(!port_reg))
+-		return -EINVAL;
+-	port_index = be32_to_cpup(port_reg);
++		port_index = dp->index;
++
+ 	/* In the case MAPE LAN --> WAN, binding entry is to CPU.
+ 	 * Do not add special tag.
+ 	 */
+ 	if (IS_WAN(ndev) && mape)
+ 		return port_index;
+-	dp = dsa_port_from_netdev(ndev);
+-	if (IS_ERR(dp))
+-		return -ENODEV;
+-	dsa_tag = BIT(port_index);
+-	if (!entry->bfib1.vlan_layer)
+-		entry->bfib1.vlan_layer = 1;
+-	else
+-		/* VLAN existence indicator */
+-		dsa_tag |= BIT(8);
+-	if (IS_IPV4_GRP(entry))
+-		entry->ipv4_hnapt.etype = dsa_tag;
+-	else
+-		entry->ipv6_5t_route.etype = dsa_tag;
++
+ 	entry->bfib1.vpm = 0;
++
++	if (hnat_entry_vlan_fields(entry, &vlan1, &vlan2, &etype))
++		return -EINVAL;
++
++	if (IS_DSA_TAG_PROTO_8021Q(dp)) {
++		u16 svid = dsa_tag_8021q_standalone_vid(dp);
++
++		if (entry->bfib1.vlan_layer) {
++			/* PPE entry can only be filled up to 2 VLAN layers,
++			 * outer VLAN(vlan1) is reserved for stag.
++			 */
++			if (unlikely(entry->bfib1.vlan_layer >= 2))
++				return -EOPNOTSUPP;
++
++			/* The inner VLAN should be 802.1Q VLAN tag */
++			if (*etype != ETH_P_8021Q)
++				return -EOPNOTSUPP;
++
++			*vlan2 = *vlan1;
++		}
++		*vlan1 = svid;
++		*etype = ETH_P_8021Q;
++		entry->bfib1.vlan_layer += 1;
++
++		return port_index;
++	} else if (IS_DSA_TAG_PROTO_MTK(dp)) {
++		dsa_tag = BIT(port_index);
++		if (!entry->bfib1.vlan_layer) {
++			entry->bfib1.vlan_layer = 1;
++		} else {
++			/* Share the outer layer: encode its TPID (in etype)
++			 * into the special tag, as mtk_tag_xmit() does.
++			 */
++			switch (*etype) {
++			case ETH_P_8021Q:
++				dsa_tag |= HNAT_STAG_TPID_8021Q;
++				break;
++			case ETH_P_8021AD:
++				dsa_tag |= HNAT_STAG_TPID_8021AD;
++				break;
++			default:
++				return -EINVAL;
++			}
++		}
++		*etype = dsa_tag;
++		/* vpm is changed to is_sp_tag after IS_SP_TAG_EN enabled */
++		if (hnat_priv->data->version == MTK_HNAT_V3)
++			entry->bfib1.vpm = 1;
++	} else {
++		return -EOPNOTSUPP;
++	}
+ 	return port_index;
+ #else
+ 	return -EINVAL;
+diff --git a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_table_alloc.h b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_table_alloc.h
+new file mode 100644
+--- /dev/null
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_table_alloc.h
+@@ -0,0 +1,89 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef __MTK_HNAT_TABLE_ALLOC_H
++#define __MTK_HNAT_TABLE_ALLOC_H
++
++#define MTK_HNAT_ALLOC_OK	0
++#define MTK_HNAT_ALLOC_RETRY	1
++#define MTK_HNAT_ALLOC_FAIL	(-1)
++
++struct mtk_hnat_table_alloc_ops {
++	int (*alloc)(void *context, unsigned int ppe_id,
++		     unsigned int entries, void **bundle);
++	void (*free)(void *context, unsigned int ppe_id, void *bundle,
++		     unsigned int entries);
++};
++
++/*
++ * alloc() publishes only a complete bundle on success. On failure, any
++ * partial allocations must be released by alloc() itself. The helper also
++ * releases a non-NULL published bundle from a failed callback defensively.
++ */
++/* Allocate every PPE at one common size; unwind a failed size before retry. */
++static inline int
++mtk_hnat_alloc_common_tables(void *context, unsigned int ppe_count,
++			     unsigned int table_slots,
++			     unsigned int initial_entries,
++			     int initial_cfg, int minimum_cfg,
++			     const struct mtk_hnat_table_alloc_ops *ops,
++			     void **bundles,
++			     unsigned int *actual_entries, int *actual_cfg)
++{
++	unsigned int entries = initial_entries;
++	unsigned int ppe_id;
++	int cfg;
++
++	if (!ppe_count || ppe_count > table_slots || !initial_entries ||
++	    !ops || !ops->alloc || !ops->free || !bundles ||
++	    !actual_entries || !actual_cfg || initial_cfg < minimum_cfg)
++		return -1;
++	*actual_entries = 0;
++	*actual_cfg = 0;
++
++	for (ppe_id = 0; ppe_id < ppe_count; ppe_id++)
++		bundles[ppe_id] = 0;
++
++	for (cfg = initial_cfg; cfg >= minimum_cfg; cfg--, entries /= 2) {
++		unsigned int allocated = 0;
++		int alloc_status = MTK_HNAT_ALLOC_RETRY;
++
++		while (allocated < ppe_count) {
++			bundles[allocated] = 0;
++			alloc_status = ops->alloc(context, allocated, entries,
++						  &bundles[allocated]);
++			if (alloc_status == MTK_HNAT_ALLOC_OK) {
++				if (bundles[allocated]) {
++					allocated++;
++					continue;
++				}
++				alloc_status = MTK_HNAT_ALLOC_FAIL;
++			}
++			if (bundles[allocated]) {
++				ops->free(context, allocated, bundles[allocated],
++					  entries);
++				bundles[allocated] = 0;
++			}
++			break;
++		}
++
++		if (allocated == ppe_count) {
++			*actual_entries = entries;
++			*actual_cfg = cfg;
++			return 0;
++		}
++
++		while (allocated) {
++			allocated--;
++			ops->free(context, allocated, bundles[allocated], entries);
++			bundles[allocated] = 0;
++		}
++		if (alloc_status != MTK_HNAT_ALLOC_RETRY &&
++		    alloc_status != MTK_HNAT_ALLOC_OK)
++			return -1;
++		if (cfg == minimum_cfg || entries < 2)
++			break;
++	}
++
++	return -1;
++}
++
++#endif /* __MTK_HNAT_TABLE_ALLOC_H */
+diff --git a/drivers/net/ethernet/mediatek/mtk_hnat/nf_hnat_mtk.h b/drivers/net/ethernet/mediatek/mtk_hnat/nf_hnat_mtk.h
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/nf_hnat_mtk.h
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/nf_hnat_mtk.h
+@@ -15,6 +15,7 @@
+ #define NF_HNAT_MTK_H
+ 
+ #include <linux/dma-mapping.h>
++#include <linux/in.h>
+ #include <linux/netdevice.h>
+ #include "../mtk_eth_soc.h"
+ 
+@@ -22,13 +23,15 @@
+ struct hnat_skb_cb2 {
+ 	__u32 magic;
+ };
++#define HNAT_CB2_BR_FWD_BYPASS 0x78786699
+ 
+ #if defined(CONFIG_MEDIATEK_NETSYS_V3)
+ struct hnat_desc {
+ 	u32 entry : 15;
+ 	u32 filled : 3;
+ 	u32 crsn : 5;
+-	u32 resv1 : 3;
++	u32 ppe_id : 2;
++	u32 resv1 : 1;
+ 	u32 sport : 4;
+ 	u32 resv2 : 1;
+ 	u32 alg : 1;
+@@ -44,7 +47,12 @@ struct hnat_desc {
+ 	u32 is_sp : 1;
+ 	u32 hf : 1;
+ 	u32 amsdu : 1;
+-	u32 resv3 : 19;
++	u32 tops : 6;
++	u32 is_decap : 1;
++	u32 cdrt : 8;
++	u32 is_decrypt : 1;
++	u32 is_pppoe : 1;
++	u32 tops_verdict : 2;
+ 	u32 magic_tag_protect : 16;
+ } __packed;
+ #elif defined(CONFIG_MEDIATEK_NETSYS_RX_V2)
+@@ -52,7 +60,8 @@ struct hnat_desc {
+ 	u32 entry : 15;
+ 	u32 filled : 3;
+ 	u32 crsn : 5;
+-	u32 resv1 : 3;
++	u32 ppe_id : 2;
++	u32 resv1 : 1;
+ 	u32 sport : 4;
+ 	u32 resv2 : 1;
+ 	u32 alg : 1;
+@@ -72,7 +81,7 @@ struct hnat_desc {
+ 	u32 alg : 1;
+ 	u32 iface : 8;
+ 	u32 filled : 3;
+-	u32 resv : 1;
++	u32 ppe_id : 1;
+ 	u32 magic_tag_protect : 16;
+ 	u32 wdmaid : 8;
+ 	u32 rxid : 2;
+@@ -81,6 +90,12 @@ struct hnat_desc {
+ } __packed;
+ #endif
+ 
++#if defined(CONFIG_MEDIATEK_NETSYS_V3) || defined(CONFIG_MEDIATEK_NETSYS_RX_V2)
++#define HNAT_FOE_ENTRY_INVALID 0x7fff
++#else
++#define HNAT_FOE_ENTRY_INVALID 0x3fff
++#endif
++
+ #define HQOS_MAGIC_TAG 0x5678
+ #define HAS_HQOS_MAGIC_TAG(skb) (qos_toggle && skb->protocol == HQOS_MAGIC_TAG)
+ 
+@@ -93,6 +108,43 @@ struct hnat_desc {
+ 	((((skb_headroom(skb) >= FOE_INFO_LEN) ? 1 : 0)))
+ 
+ #define skb_hnat_info(skb) ((struct hnat_desc *)(skb->head))
++#if defined(CONFIG_MEDIATEK_NETSYS_V3)
++#define skb_hnat_tops(skb) (((struct hnat_desc *)((skb)->head))->tops)
++#define skb_hnat_is_decap(skb) (((struct hnat_desc *)((skb)->head))->is_decap)
++#define skb_hnat_is_encap(skb) (!skb_hnat_is_decap(skb))
++#define skb_hnat_set_tops(skb, tops) ((skb_hnat_tops(skb)) = (tops))
++#define skb_hnat_set_is_decap(skb, is_decap) ((skb_hnat_is_decap(skb)) = (is_decap))
++#define skb_hnat_cdrt(skb) (((struct hnat_desc *)((skb)->head))->cdrt)
++#define skb_hnat_is_decrypt(skb) (((struct hnat_desc *)((skb)->head))->is_decrypt)
++#define skb_hnat_is_encrypt(skb) (!skb_hnat_is_decrypt(skb))
++#define skb_hnat_is_pppoe(skb) (((struct hnat_desc *)((skb)->head))->is_pppoe)
++#define skb_hnat_set_cdrt(skb, cdrt) ((skb_hnat_cdrt(skb)) = (cdrt))
++#define skb_hnat_set_is_decrypt(skb, is_dec) ((skb_hnat_is_decrypt(skb)) = (is_dec))
++#define skb_hnat_set_is_pppoe(skb, is_pppoe) ((skb_hnat_is_pppoe(skb)) = (is_pppoe))
++#define HNAT_TOPS_VERDICT_NONE	0
++#define HNAT_TOPS_VERDICT_PASS	1
++#define HNAT_TOPS_VERDICT_DROP	2
++#define skb_hnat_tops_verdict(skb) (((struct hnat_desc *)((skb)->head))->tops_verdict)
++#define skb_hnat_set_tops_verdict(skb, v) ((skb_hnat_tops_verdict(skb)) = (v))
++#else /* !defined(CONFIG_MEDIATEK_NETSYS_V3) */
++#define skb_hnat_tops(skb) (0)
++#define skb_hnat_is_decap(skb) (0)
++#define skb_hnat_is_encap(skb) (0)
++#define skb_hnat_set_tops(skb, tops) do { } while (0)
++#define skb_hnat_set_is_decap(skb, is_decap) do { } while (0)
++#define skb_hnat_cdrt(skb) (0)
++#define skb_hnat_is_decrypt(skb) (0)
++#define skb_hnat_is_encrypt(skb) (0)
++#define skb_hnat_is_pppoe(skb) (0)
++#define skb_hnat_set_cdrt(skb, cdrt) do { } while (0)
++#define skb_hnat_set_is_decrypt(skb, is_dec) do { } while (0)
++#define skb_hnat_set_is_pppoe(skb, is_pppoe) do { } while (0)
++#define HNAT_TOPS_VERDICT_NONE	0
++#define HNAT_TOPS_VERDICT_PASS	1
++#define HNAT_TOPS_VERDICT_DROP	2
++#define skb_hnat_tops_verdict(skb) (0)
++#define skb_hnat_set_tops_verdict(skb, v) do { } while (0)
++#endif /* defined(CONFIG_MEDIATEK_NETSYS_V3) */
+ #define skb_hnat_magic(skb) (((struct hnat_desc *)(skb->head))->magic)
+ #define skb_hnat_reason(skb) (((struct hnat_desc *)(skb->head))->crsn)
+ #define skb_hnat_entry(skb) (((struct hnat_desc *)(skb->head))->entry)
+@@ -113,21 +165,13 @@ struct hnat_desc {
+ #define skb_hnat_is_sp(skb) (((struct hnat_desc *)((skb)->head))->is_sp)
+ #define skb_hnat_hf(skb) (((struct hnat_desc *)((skb)->head))->hf)
+ #define skb_hnat_amsdu(skb) (((struct hnat_desc *)((skb)->head))->amsdu)
+-#define skb_hnat_ppe2(skb)						\
+-	((skb_hnat_sport(skb) == NR_GMAC3_PORT) && (CFG_PPE_NUM >= 3))
+-#define skb_hnat_ppe1(skb)						\
+-	((skb_hnat_sport(skb) == NR_GMAC2_PORT) && (CFG_PPE_NUM >= 2))
++#define skb_hnat_ppe_id(skb) (((struct hnat_desc *)((skb)->head))->ppe_id)
++#define skb_hnat_set_ppe_id(skb, ppe_id) (skb_hnat_ppe_id(skb) = (ppe_id))
+ #define skb_hnat_ppe(skb)						\
+-	(skb_hnat_ppe2(skb) ? 2 : (skb_hnat_ppe1(skb) ? 1 : 0))
++	(skb_hnat_ppe_id(skb) < CFG_PPE_NUM ? skb_hnat_ppe_id(skb) : 0)
+ #define headroom_iface(h) (h.iface)
+-#define headroom_ppe1(h)						\
+-		((headroom_iface(h) == FOE_MAGIC_GE_LAN2 ||		\
+-		 headroom_iface(h) == FOE_MAGIC_WED2) && CFG_PPE_NUM == 3)
+-#define headroom_ppe2(h)						\
+-	((headroom_iface(h) == FOE_MAGIC_GE_LAN2 ||			\
+-	 headroom_iface(h) == FOE_MAGIC_WED2) && CFG_PPE_NUM == 3)
+-#define headroom_ppe(h) \
+-	(headroom_ppe2(h) ? 2 : (headroom_ppe1(h) ? 1 : 0))
++#define headroom_ppe(h)						\
++	((h).ppe_id < CFG_PPE_NUM ? (h).ppe_id : 0)
+ 
+ #define do_ext2ge_fast_try(dev, skb)						\
+ 	(IS_EXT(dev) && !is_from_extge(skb))
+@@ -141,6 +185,7 @@ struct hnat_desc {
+ #define is_unreserved_port(hdr)						       \
+ 	((ntohs(hdr->source) > 1023) && (ntohs(hdr->dest) > 1023))
+ 
++#define MODEM_TO_CPU 0x0
+ #define TTL_0 0x02
+ #define HAS_OPTION_HEADER 0x03
+ #define NO_FLOW_IS_ASSIGNED 0x07
+@@ -166,6 +211,7 @@ struct hnat_desc {
+ #define HIT_PRE_BIND 0x1A
+ #define HIT_BIND_PACKET_SAMPLING 0x1B
+ #define HIT_BIND_EXCEED_MTU 0x1C
++#define PKT_FWD_WITHOUT_PPE 0x1E
+ #define IPVERSION_V4 0x04
+ #define IPVERSION_V6 0x06
+ #define TPORT_ID(x) ((x) & GENMASK(3, 0))
+@@ -177,4 +223,47 @@ u32 hnat_set_skb_info(struct sk_buff *skb, u32 *rxd);
+ u32 hnat_reg(struct net_device *, void __iomem *);
+ u32 hnat_unreg(void);
+ 
++static inline int mtk_hnat_skb_headroom_copy(struct sk_buff *new,
++					     struct sk_buff *old)
++{
++	struct sk_buff *temp = new;
++	unsigned int hr_len;
++	bool need_copy = false;
++	bool is_esp = false;
++
++	if (unlikely(!new || !old))
++		return 0;
++
++	if (skb_headroom(old) < sizeof(struct hnat_desc))
++		return 0;
++
++	if (is_magic_tag_valid(old) &&
++	    skb_hnat_reason(old) == HIT_UNBIND_RATE_REACH &&
++	    skb_hnat_tops(old))
++		need_copy = true;
++
++	if (old->inner_protocol == IPPROTO_ESP &&
++	    skb_hnat_cdrt(old) && is_magic_tag_valid(old)) {
++		need_copy = true;
++		is_esp = true;
++	}
++
++	if (!need_copy)
++		return 0;
++
++	hr_len = skb_headroom(old);
++	while (temp) {
++		if (skb_headroom(temp) < hr_len && skb_cow_head(temp, hr_len))
++			return -ENOMEM;
++
++		memcpy(temp->head, old->head, hr_len);
++		if (is_esp)
++			temp->inner_protocol = IPPROTO_ESP;
++
++		temp = temp->next;
++	}
++
++	return 0;
++}
++
+ #endif
+diff --git a/include/net/mtk_hnat_mcast_wifi.h b/include/net/mtk_hnat_mcast_wifi.h
+new file mode 100644
+--- /dev/null
++++ b/include/net/mtk_hnat_mcast_wifi.h
+@@ -0,0 +1,61 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _NET_MTK_HNAT_MCAST_WIFI_H
++#define _NET_MTK_HNAT_MCAST_WIFI_H
++
++#include <linux/if_ether.h>
++#include <linux/in6.h>
++#include <linux/types.h>
++
++enum hnat_mcast_info_id {
++	HNAT_MCAST_INFO_IP = 0,
++	HNAT_MCAST_INFO_MAC = 1,
++};
++
++struct hnat_mcast_group_ip {
++	bool is_ipv4;
++	union {
++		__be32 ip;
++		struct in6_addr ipv6;
++	} addr;
++};
++
++struct hnat_mcast_group_info {
++	int grp_id;
++	struct hnat_mcast_group_ip gip;
++	u8 grp_mac[ETH_ALEN];
++	u8 *extr_info;
++};
++
++struct hnat_wifi_mcast_client {
++	bool is_ipv6;
++	union {
++		__be32 ip;
++		struct in6_addr ipv6;
++	} dst;
++	u8 daddr[ETH_ALEN];
++	u16 wcid;
++	u8 bssid;
++	u8 tid;
++	u8 pqid;
++	bool amsdu_en;
++	bool m2u_en;
++	int npu_grp_idx;
++};
++
++struct hnat_npu_wifi_mcast_bridge_ops {
++	int (*client_insert)(struct hnat_wifi_mcast_client *client);
++	int (*client_delete)(const struct hnat_wifi_mcast_client *client);
++	int (*bss_set)(u8 bssid, bool enable);
++};
++
++int hnat_wifi_mcast_bridge_register(const struct hnat_npu_wifi_mcast_bridge_ops *ops);
++void hnat_wifi_mcast_bridge_unregister(const struct hnat_npu_wifi_mcast_bridge_ops *ops);
++bool hnat_wifi_mcast_bridge_available(void);
++int hnat_wifi_mcast_client_insert(struct hnat_wifi_mcast_client *client);
++int hnat_wifi_mcast_client_delete(const struct hnat_wifi_mcast_client *client);
++int hnat_wifi_mcast_bss_set(u8 bssid, bool enable);
++
++int hnat_wifi_mcast_driver_register(int (*get_group_info)(u32 id, void *data));
++void hnat_wifi_mcast_driver_unregister(void);
++
++#endif /* _NET_MTK_HNAT_MCAST_WIFI_H */
+diff --git a/include/net/mtk_roam.h b/include/net/mtk_roam.h
+new file mode 100644
+--- /dev/null
++++ b/include/net/mtk_roam.h
+@@ -0,0 +1,131 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _NET_MTK_ROAM_H
++#define _NET_MTK_ROAM_H
++
++#include <linux/etherdevice.h>
++#include <linux/jhash.h>
++
++/* FIFO storage and exact-key deduplication. One ring keeps FIFO order
++ * across normal and overflow slots during concurrent refill.
++ * All queue operations require the caller's IRQ-safe lock.
++ */
++#define MTK_ROAM_NORMAL 64
++#define MTK_ROAM_CAPACITY 2048
++#define MTK_ROAM_OVERFLOW_CAPACITY 256
++#define MTK_ROAM_BUCKETS 512
++#define MTK_ROAM_BATCH 16
++
++struct mtk_roam_key {
++	u8 mac[ETH_ALEN];
++	u16 vid;
++};
++
++struct mtk_roam_batch {
++	struct mtk_roam_key keys[MTK_ROAM_BATCH];
++	unsigned int count;
++};
++
++struct mtk_roam_stats {
++	u64 accepted, duplicates, reserve, dropped, processed;
++	u64 overflow_accepted, overflow_drained, overflow_dropped;
++	u64 attempted, matched_keys, matched_entries, invalidated_entries;
++	u64 cache_clear_ok, cache_clear_fail, skipped_unavailable, skipped_occupancy;
++	u64 skipped_teardown;
++	u64 teardown_marked;
++	u32 ppe_cache_dirty_mask;
++	u64 ppe_cache_retry_scheduled;
++	u64 ppe_cache_retry_attempts;
++	u64 ppe_cache_retry_success;
++	u64 ppe_cache_retry_failure;
++	u64 ppe_cache_retry_deferred;
++	/* ADD hardware scans are independent of the DEL queue. */
++	u64 add_attempted;
++	u64 add_matched_keys;
++	u64 add_matched_entries;
++	u64 add_invalidated_entries;
++	u64 add_cache_clear_ok;
++	u64 add_cache_clear_fail;
++	u64 add_skipped_unavailable;
++	u64 add_skipped_occupancy;
++	unsigned int peak, depth, overflow_depth;
++};
++
++struct mtk_roam_queue {
++	struct mtk_roam_key keys[MTK_ROAM_CAPACITY + MTK_ROAM_OVERFLOW_CAPACITY];
++	u16 next[MTK_ROAM_CAPACITY + MTK_ROAM_OVERFLOW_CAPACITY];
++	u16 first[MTK_ROAM_BUCKETS], last[MTK_ROAM_BUCKETS];
++	u8 overflow_slot[MTK_ROAM_CAPACITY + MTK_ROAM_OVERFLOW_CAPACITY];
++	unsigned int head;
++	struct mtk_roam_stats stats;
++};
++
++static inline unsigned int mtk_roam_bucket(const u8 *mac, u16 vid)
++{
++	return jhash(mac, ETH_ALEN, vid) & (MTK_ROAM_BUCKETS - 1);
++}
++
++static inline bool mtk_roam_push(struct mtk_roam_queue *q, const u8 *mac, u16 vid)
++{
++	unsigned int b = mtk_roam_bucket(mac, vid);
++	unsigned int i, tail;
++
++	for (i = q->first[b]; i; i = q->next[i - 1]) {
++		const struct mtk_roam_key *key = &q->keys[i - 1];
++
++		if (key->vid == vid && ether_addr_equal(key->mac, mac)) {
++			q->stats.duplicates++;
++			return false;
++		}
++	}
++	if (q->stats.depth == MTK_ROAM_CAPACITY + MTK_ROAM_OVERFLOW_CAPACITY) {
++		q->stats.dropped++;
++		q->stats.overflow_dropped++;
++		return false;
++	}
++	tail = (q->head + q->stats.depth) %
++		(MTK_ROAM_CAPACITY + MTK_ROAM_OVERFLOW_CAPACITY);
++	ether_addr_copy(q->keys[tail].mac, mac);
++	q->keys[tail].vid = vid;
++	q->next[tail] = 0;
++	if (q->last[b])
++		q->next[q->last[b] - 1] = tail + 1;
++	else
++		q->first[b] = tail + 1;
++	q->last[b] = tail + 1;
++	q->overflow_slot[tail] = q->stats.depth >= MTK_ROAM_CAPACITY;
++	if (q->overflow_slot[tail]) {
++		q->stats.overflow_accepted++;
++		q->stats.overflow_depth++;
++	}
++	q->stats.accepted++;
++	if (++q->stats.depth > MTK_ROAM_NORMAL)
++		q->stats.reserve++;
++	if (q->stats.depth > q->stats.peak)
++		q->stats.peak = q->stats.depth;
++	return true;
++}
++
++static inline bool mtk_roam_take(struct mtk_roam_queue *q, struct mtk_roam_batch *batch)
++{
++	batch->count = 0;
++	while (q->stats.depth && batch->count < MTK_ROAM_BATCH) {
++		struct mtk_roam_key *key = &q->keys[q->head];
++		unsigned int b = mtk_roam_bucket(key->mac, key->vid);
++
++		batch->keys[batch->count++] = *key;
++		q->first[b] = q->next[q->head];
++		if (!q->first[b])
++			q->last[b] = 0;
++		if (q->overflow_slot[q->head]) {
++			q->stats.overflow_depth--;
++			q->stats.overflow_drained++;
++			q->overflow_slot[q->head] = 0;
++		}
++		q->head = (q->head + 1) %
++			(MTK_ROAM_CAPACITY + MTK_ROAM_OVERFLOW_CAPACITY);
++		q->stats.depth--;
++	}
++	return batch->count != 0;
++}
++
++#endif
+diff --git a/include/net/ra_nat.h b/include/net/ra_nat.h
+--- a/include/net/ra_nat.h
++++ b/include/net/ra_nat.h
+@@ -361,6 +361,55 @@ struct cb_rx_desc_info4 {
+ 	(((struct head_rx_descinfo4 *)((skb)->head))->PPE)
+ 
+ /****************************TAIL FORMAT***************************************/
++#if defined(CONFIG_MEDIATEK_NETSYS_V3)
++#define FOE_TAG_PROTECT_TAIL(skb)  \
++	(((struct dmad_rx_descinfo4 *)	\
++	  ((long)((skb_end_pointer(skb)) - FOE_INFO_LEN)))->MAGIC_TAG_PROTECT)
++#define FOE_ENTRY_NUM_LSB_TAIL(skb)  \
++	(((struct dmad_rx_descinfo4 *)	\
++	  ((long)((skb_end_pointer(skb)) - FOE_INFO_LEN)))->foe_entry_num)
++#define FOE_ENTRY_NUM_MSB_TAIL(skb)  \
++	((((struct dmad_rx_descinfo4 *)	\
++	   ((long)((skb_end_pointer(skb)) - FOE_INFO_LEN)))->foe_entry_num) >> 14)
++#define FOE_ENTRY_NUM_TAIL(skb)  \
++	(((struct dmad_rx_descinfo4 *)	\
++	  ((long)((skb_end_pointer(skb)) - FOE_INFO_LEN)))->foe_entry_num)
++#define FOE_ALG_TAIL(skb)  \
++	(((struct dmad_rx_descinfo4 *)((long)((skb_end_pointer(skb)) - FOE_INFO_LEN)))->ALG)
++#define FOE_AI_TAIL(skb)  \
++	(((struct dmad_rx_descinfo4 *)((long)((skb_end_pointer(skb)) - FOE_INFO_LEN)))->CRSN)
++#define FOE_SP_TAIL(skb)  \
++	(((struct dmad_rx_descinfo4 *)((long)((skb_end_pointer(skb)) - FOE_INFO_LEN)))->SPORT)
++#define FOE_MAGIC_TAG_TAIL(skb)  \
++	(((struct dmad_rx_descinfo4 *)((long)((skb_end_pointer(skb)) - FOE_INFO_LEN)))->IF)
++
++#define FOE_WDMA_ID_TAIL(skb)  \
++	(((struct dmad_rx_descinfo4 *)((long)((skb_end_pointer(skb)) - FOE_INFO_LEN)))->WDMAID)
++#define FOE_RX_ID_TAIL(skb)  \
++	(((struct dmad_rx_descinfo4 *)((long)((skb_end_pointer(skb)) - FOE_INFO_LEN)))->RXID)
++#define FOE_WC_ID_TAIL(skb)  \
++	(((struct dmad_rx_descinfo4 *)((long)((skb_end_pointer(skb)) - FOE_INFO_LEN)))->WCID)
++#define FOE_BSS_ID_TAIL(skb)  \
++	(((struct dmad_rx_descinfo4 *)((long)((skb_end_pointer(skb)) - FOE_INFO_LEN)))->BSSID)
++#define FOE_USR_INFO_TAIL(skb)	\
++	(((struct dmad_rx_descinfo4 *)((long)((skb_end_pointer(skb)) - FOE_INFO_LEN)))->USR_INFO)
++#define FOE_TID_TAIL(skb)  \
++	(((struct dmad_rx_descinfo4 *)((long)((skb_end_pointer(skb)) - FOE_INFO_LEN)))->TID)
++#define FOE_IS_FIXEDRATE_TAIL(skb)  \
++	(((struct dmad_rx_descinfo4 *)  \
++	((long)((skb_end_pointer(skb)) - FOE_INFO_LEN)))->IS_FIXEDRATE)
++#define FOE_IS_PRIOR_TAIL(skb)  \
++	(((struct dmad_rx_descinfo4 *)((long)((skb_end_pointer(skb)) - FOE_INFO_LEN)))->IS_PRIOR)
++#define FOE_IS_SP_TAIL(skb)	 \
++	(((struct dmad_rx_descinfo4 *)((long)((skb_end_pointer(skb)) - FOE_INFO_LEN)))->IS_SP)
++#define FOE_HF_TAIL(skb)  \
++	(((struct dmad_rx_descinfo4 *)((long)((skb_end_pointer(skb)) - FOE_INFO_LEN)))->HF)
++#define FOE_AMSDU_TAIL(skb)  \
++	(((struct dmad_rx_descinfo4 *)((long)((skb_end_pointer(skb)) - FOE_INFO_LEN)))->AMSDU)
++
++#define FOE_PPE_TAIL(skb)  \
++	(((struct dmad_rx_descinfo4 *)((long)((skb_end_pointer(skb)) - FOE_INFO_LEN)))->ppe)
++#else
+ #define FOE_TAG_PROTECT_TAIL(skb)  \
+ 	(((struct pdma_rx_desc_info4 *)	\
+ 	  ((long)((skb_end_pointer(skb)) - FOE_INFO_LEN)))->MAGIC_TAG_PROTECT)
+@@ -408,6 +457,7 @@ struct cb_rx_desc_info4 {
+ 
+ #define FOE_PPE_TAIL(skb)  \
+ 	(((struct pdma_rx_desc_info4 *)((long)((skb_end_pointer(skb)) - FOE_INFO_LEN)))->ppe)
++#endif
+ /*********************************************************************/
+ #define FOE_WDMA_ID_CB(skb)  \
+ 	(((struct cb_rx_desc_info4 *)((skb)->head))->WDMAID)
+@@ -425,12 +475,21 @@ struct cb_rx_desc_info4 {
+ #define FOE_MINFO_NTYPE_HEAD(skb)	(((struct head_rx_descinfo4 *)((skb)->head))->ntype)
+ #define FOE_MINFO_CHID_HEAD(skb)	(((struct head_rx_descinfo4 *)((skb)->head))->chid)
+ 
++#if defined(CONFIG_MEDIATEK_NETSYS_V3)
++#define FOE_MINFO_TAIL(skb)  \
++	(((struct dmad_rx_descinfo4 *)((long)((skb_end_pointer(skb)) - FOE_INFO_LEN)))->minfo)
++#define FOE_MINFO_NTYPE_TAIL(skb)  \
++	(((struct dmad_rx_descinfo4 *)((long)((skb_end_pointer(skb)) - FOE_INFO_LEN)))->ntype)
++#define FOE_MINFO_CHID_TAIL(skb)  \
++	(((struct dmad_rx_descinfo4 *)((long)((skb_end_pointer(skb)) - FOE_INFO_LEN)))->chid)
++#else
+ #define FOE_MINFO_TAIL(skb)  \
+ 	(((struct pdma_rx_desc_info4 *)((long)((skb_end_pointer(skb)) - FOE_INFO_LEN)))->minfo)
+ #define FOE_MINFO_NTYPE_TAIL(skb)  \
+ 	(((struct pdma_rx_desc_info4 *)((long)((skb_end_pointer(skb)) - FOE_INFO_LEN)))->ntype)
+ #define FOE_MINFO_CHID_TAIL(skb)  \
+ 	(((struct pdma_rx_desc_info4 *)((long)((skb_end_pointer(skb)) - FOE_INFO_LEN)))->chid)
++#endif
+ 
+ #if defined(CONFIG_RA_HW_NAT_PPTP_L2TP)
+ #define FOE_SOURCE(skb)	(((struct head_rx_descinfo4 *)((skb)->head))->SOURCE)

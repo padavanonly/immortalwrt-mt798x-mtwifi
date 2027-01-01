@@ -1,0 +1,324 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 16:00:00 +0800
+Subject: [PATCH] usb: xhci-mtk/option: harden port reset, compliance mode, and WWAN IDs
+
+Consolidate xHCI-MTK shutdown/reset/compliance updates, missing linux/phy.h
+include, and USB serial option WWAN device table additions.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+diff --git a/drivers/usb/core/phy.h b/drivers/usb/core/phy.h
+--- a/drivers/usb/core/phy.h
++++ b/drivers/usb/core/phy.h
+@@ -8,6 +8,8 @@
+ #ifndef __USB_CORE_PHY_H_
+ #define __USB_CORE_PHY_H_
+ 
++#include <linux/phy/phy.h>
++
+ struct device;
+ struct usb_phy_roothub;
+ 
+diff --git a/drivers/usb/host/Kconfig b/drivers/usb/host/Kconfig
+--- a/drivers/usb/host/Kconfig
++++ b/drivers/usb/host/Kconfig
+@@ -77,6 +77,15 @@ config USB_XHCI_MTK
+ 	  found in MediaTek SoCs.
+ 	  If unsure, say N.
+ 
++config USB_XHCI_MTK_DEBUGFS
++	bool "xHCI DEBUGFS support for Mediatek MT79xx"
++	depends on USB_XHCI_MTK && DEBUG_FS
++	default n
++	help
++	  Say 'Y' to enable the debugfs support for the xHCI host controller
++	  found in Mediatek MT79xx SoCs.
++	  If don't need, say N.
++
+ config USB_XHCI_MVEBU
+ 	tristate "xHCI support for Marvell Armada 375/38x/37xx"
+ 	select USB_XHCI_PLATFORM
+diff --git a/drivers/usb/host/Makefile b/drivers/usb/host/Makefile
+--- a/drivers/usb/host/Makefile
++++ b/drivers/usb/host/Makefile
+@@ -19,7 +19,19 @@ ifneq ($(CONFIG_USB_XHCI_DBGCAP), )
+ 	xhci-hcd-y += xhci-dbgcap.o xhci-dbgtty.o
+ endif
+ 
+-xhci-mtk-hcd-y := xhci-mtk.o xhci-mtk-sch.o
++ifneq ($(CONFIG_USB_XHCI_MTK), )
++	xhci-mtk-hcd-y := xhci-mtk.o xhci-mtk-sch.o
++	xhci-mtk-hcd-$(CONFIG_USB_XHCI_MTK_DEBUGFS) += xhci-mtk-test.o
++	xhci-mtk-hcd-$(CONFIG_USB_XHCI_MTK_DEBUGFS) += xhci-mtk-unusual.o
++	xhci-mtk-hcd-$(CONFIG_USB_XHCI_MTK_DEBUGFS) += xhci-mtk-intr-en.o
++	xhci-mtk-hcd-$(CONFIG_USB_XHCI_MTK_DEBUGFS) += xhci-mtk-vrt-vref.o
++	xhci-mtk-hcd-$(CONFIG_USB_XHCI_MTK_DEBUGFS) += xhci-mtk-term-vref.o
++	xhci-mtk-hcd-$(CONFIG_USB_XHCI_MTK_DEBUGFS) += xhci-mtk-hstx-srctrl.o
++	xhci-mtk-hcd-$(CONFIG_USB_XHCI_MTK_DEBUGFS) += xhci-mtk-discth.o
++	xhci-mtk-hcd-$(CONFIG_USB_XHCI_MTK_DEBUGFS) += xhci-mtk-chgdt-en.o
++	xhci-mtk-hcd-$(CONFIG_USB_XHCI_MTK_DEBUGFS) += xhci-mtk-reg.o
++	xhci-mtk-hcd-$(CONFIG_USB_XHCI_MTK_DEBUGFS) += xhci-mtk-preemphasic.o
++endif
+ 
+ xhci-plat-hcd-y := xhci-plat.o
+ ifneq ($(CONFIG_USB_XHCI_MVEBU), )
+diff --git a/drivers/usb/host/xhci-mtk.c b/drivers/usb/host/xhci-mtk.c
+--- a/drivers/usb/host/xhci-mtk.c
++++ b/drivers/usb/host/xhci-mtk.c
+@@ -10,6 +10,7 @@
+ #include <linux/bitfield.h>
+ #include <linux/dma-mapping.h>
+ #include <linux/iopoll.h>
++#include <linux/interrupt.h>
+ #include <linux/kernel.h>
+ #include <linux/mfd/syscon.h>
+ #include <linux/module.h>
+@@ -23,6 +24,13 @@
+ 
+ #include "xhci.h"
+ #include "xhci-mtk.h"
++#include "../core/phy.h"
++#include "xhci-mtk-test.h"
++
++/* COMPLIANCE_CP5_CP7_TXDEEMPH_10G register */
++#define COMPLIANCE_CP5_CP7_TXDEEMPH_10G  0x2428
++#define CP5_CP7_TXDEEMPH_10G		 GENMASK(17, 0)
++#define CP5_CP7_TXDEEMPH_10G_VAL(val)	((val) & 0x03FFFF)
+ 
+ /* ip_pw_ctrl0 register */
+ #define CTRL0_IP_SW_RST	BIT(0)
+@@ -260,7 +268,8 @@ static int xhci_mtk_host_enable(struct xhci_hcd_mtk *mtk)
+ 	return 0;
+ }
+ 
+-static int xhci_mtk_host_disable(struct xhci_hcd_mtk *mtk)
++static int xhci_mtk_host_disable_ports(struct xhci_hcd_mtk *mtk,
++				       bool port_dis)
+ {
+ 	struct mu3c_ippc_regs __iomem *ippc = mtk->ippc_regs;
+ 	u32 value;
+@@ -277,6 +286,8 @@ static int xhci_mtk_host_disable(struct xhci_hcd_mtk *mtk)
+ 
+ 		value = readl(&ippc->u3_ctrl_p[i]);
+ 		value |= CTRL_U3_PORT_PDN;
++		if (port_dis)
++			value |= CTRL_U3_PORT_DIS;
+ 		writel(value, &ippc->u3_ctrl_p[i]);
+ 	}
+ 
+@@ -287,6 +298,8 @@ static int xhci_mtk_host_disable(struct xhci_hcd_mtk *mtk)
+ 
+ 		value = readl(&ippc->u2_ctrl_p[i]);
+ 		value |= CTRL_U2_PORT_PDN;
++		if (port_dis)
++			value |= CTRL_U2_PORT_DIS;
+ 		writel(value, &ippc->u2_ctrl_p[i]);
+ 	}
+ 
+@@ -306,6 +319,11 @@ static int xhci_mtk_host_disable(struct xhci_hcd_mtk *mtk)
+ 	return ret;
+ }
+ 
++static int xhci_mtk_host_disable(struct xhci_hcd_mtk *mtk)
++{
++	return xhci_mtk_host_disable_ports(mtk, false);
++}
++
+ static int xhci_mtk_ssusb_config(struct xhci_hcd_mtk *mtk)
+ {
+ 	struct mu3c_ippc_regs __iomem *ippc = mtk->ippc_regs;
+@@ -318,7 +336,7 @@ static int xhci_mtk_ssusb_config(struct xhci_hcd_mtk *mtk)
+ 	value = readl(&ippc->ip_pw_ctr0);
+ 	value |= CTRL0_IP_SW_RST;
+ 	writel(value, &ippc->ip_pw_ctr0);
+-	udelay(1);
++	usleep_range(50, 100);
+ 	value = readl(&ippc->ip_pw_ctr0);
+ 	value &= ~CTRL0_IP_SW_RST;
+ 	writel(value, &ippc->ip_pw_ctr0);
+@@ -454,6 +472,7 @@ static void xhci_mtk_quirks(struct device *dev, struct xhci_hcd *xhci)
+ 	struct xhci_hcd_mtk *mtk = hcd_to_mtk(hcd);
+ 
+ 	xhci->quirks |= XHCI_MTK_HOST;
++	xhci->quirks |= XHCI_RESET_TO_DEFAULT;
+ 	/*
+ 	 * MTK host controller gives a spurious successful event after a
+ 	 * short transfer. Ignore it.
+@@ -477,6 +496,7 @@ static int xhci_mtk_setup(struct usb_hcd *hcd)
+ {
+ 	struct xhci_hcd_mtk *mtk = hcd_to_mtk(hcd);
+ 	int ret;
++	u32 val;
+ 
+ 	if (usb_hcd_is_primary_hcd(hcd)) {
+ 		ret = xhci_mtk_ssusb_config(mtk);
+@@ -490,8 +510,20 @@ static int xhci_mtk_setup(struct usb_hcd *hcd)
+ 	if (ret)
+ 		return ret;
+ 
+-	if (usb_hcd_is_primary_hcd(hcd))
++	if (usb_hcd_is_primary_hcd(hcd)) {
+ 		ret = xhci_mtk_sch_init(mtk);
++		if (ret)
++			return ret;
++	}
++
++	/* change COMPLIANCE_CP5_CP7_TXDEEMPH_10G  as Gen1 instead Gen2 */
++	if (mtk->p0_speed_fixup) {
++		val  = readl(mtk->hcd->regs + COMPLIANCE_CP5_CP7_TXDEEMPH_10G);
++		val &= ~CP5_CP7_TXDEEMPH_10G;
++		val |= 0x00001;
++		val = CP5_CP7_TXDEEMPH_10G_VAL(val);
++		writel(val, mtk->hcd->regs + COMPLIANCE_CP5_CP7_TXDEEMPH_10G);
++	}
+ 
+ 	return ret;
+ }
+@@ -563,6 +595,9 @@ static int xhci_mtk_probe(struct platform_device *pdev)
+ 
+ 	of_property_read_u32(node, "rx-fifo-depth", &mtk->rxfifo_depth);
+ 
++	mtk->p0_speed_fixup = of_property_read_bool(node,
++						    "mediatek,p0_speed_fixup");
++
+ 	ret = usb_wakeup_of_property_parse(mtk, node);
+ 	if (ret) {
+ 		dev_err(dev, "failed to parse uwk property\n");
+@@ -674,6 +709,8 @@ static int xhci_mtk_probe(struct platform_device *pdev)
+ 	pm_runtime_put_autosuspend(dev);
+ 	pm_runtime_forbid(dev);
+ 
++	hqa_create_attr(dev);
++
+ 	return 0;
+ 
+ dealloc_usb3_hcd:
+@@ -712,6 +749,8 @@ static void xhci_mtk_remove(struct platform_device *pdev)
+ 	struct usb_hcd  *shared_hcd = xhci->shared_hcd;
+ 	struct device *dev = &pdev->dev;
+ 
++	hqa_remove_attr(dev);
++
+ 	pm_runtime_get_sync(dev);
+ 	xhci->xhc_state |= XHCI_STATE_REMOVING;
+ 	dev_pm_clear_wake_irq(dev);
+@@ -728,6 +767,7 @@ static void xhci_mtk_remove(struct platform_device *pdev)
+ 
+ 	usb_put_hcd(hcd);
+ 	xhci_mtk_sch_exit(mtk);
++	xhci_mtk_host_disable_ports(mtk, true);
+ 	clk_bulk_disable_unprepare(BULK_CLKS_NUM, mtk->clks);
+ 	regulator_bulk_disable(BULK_VREGS_NUM, mtk->supplies);
+ 
+@@ -736,6 +776,51 @@ static void xhci_mtk_remove(struct platform_device *pdev)
+ 	pm_runtime_set_suspended(dev);
+ }
+ 
++static void xhci_mtk_shutdown(struct platform_device *pdev)
++{
++	struct xhci_hcd_mtk *mtk = platform_get_drvdata(pdev);
++	struct device *dev = &pdev->dev;
++	struct usb_hcd *hcd;
++	struct xhci_hcd *xhci;
++	int irq;
++
++	if (!mtk || !mtk->hcd)
++		return;
++
++	hcd = mtk->hcd;
++	xhci = hcd_to_xhci(hcd);
++	irq = hcd->irq;
++
++	pm_runtime_get_sync(dev);
++	xhci->xhc_state |= XHCI_STATE_REMOVING;
++	dev_pm_clear_wake_irq(dev);
++	device_init_wakeup(dev, false);
++
++	xhci_shutdown(hcd);
++	if (irq > 0)
++		synchronize_irq(irq);
++
++	/*
++	 * Power down and disable IPPC USB2/USB3 ports and roothub PHYs so
++	 * warm reboots/sysupgrade do not leave sticky SuperSpeed/U0 link state.
++	 */
++	xhci_mtk_host_disable_ports(mtk, true);
++	if (hcd->phy_roothub)
++		usb_phy_roothub_power_off(hcd->phy_roothub);
++
++	/*
++	 * Free shared/main HCD IRQs held by the halted controller cleanly
++	 * before turning off clocks and regulators.
++	 */
++	if (xhci->shared_hcd && xhci->shared_hcd->irq > 0 &&
++	    xhci->shared_hcd->irq != irq)
++		synchronize_irq(xhci->shared_hcd->irq);
++
++	clk_bulk_disable_unprepare(BULK_CLKS_NUM, mtk->clks);
++	regulator_bulk_disable(BULK_VREGS_NUM, mtk->supplies);
++	pm_runtime_put_noidle(dev);
++}
++
+ static int __maybe_unused xhci_mtk_suspend(struct device *dev)
+ {
+ 	struct xhci_hcd_mtk *mtk = dev_get_drvdata(dev);
+@@ -854,6 +939,7 @@ MODULE_DEVICE_TABLE(of, mtk_xhci_of_match);
+ static struct platform_driver mtk_xhci_driver = {
+ 	.probe	= xhci_mtk_probe,
+ 	.remove_new = xhci_mtk_remove,
++	.shutdown = xhci_mtk_shutdown,
+ 	.driver	= {
+ 		.name = "xhci-mtk",
+ 		.pm = DEV_PM_OPS,
+diff --git a/drivers/usb/host/xhci-mtk.h b/drivers/usb/host/xhci-mtk.h
+--- a/drivers/usb/host/xhci-mtk.h
++++ b/drivers/usb/host/xhci-mtk.h
+@@ -162,6 +162,14 @@ struct xhci_hcd_mtk {
+ 	u32 uwk_vers;
+ 	/* quirk */
+ 	u32 rxfifo_depth;
++	bool p0_speed_fixup;
++
++#if IS_ENABLED(CONFIG_USB_XHCI_MTK_DEBUGFS)
++	int     test_mode;
++	size_t  hqa_size;
++	u32     hqa_pos;
++	char   *hqa_buf;
++#endif
+ };
+ 
+ static inline struct xhci_hcd_mtk *hcd_to_mtk(struct usb_hcd *hcd)
+diff --git a/drivers/usb/serial/option.c b/drivers/usb/serial/option.c
+--- a/drivers/usb/serial/option.c
++++ b/drivers/usb/serial/option.c
+@@ -48,6 +48,7 @@ static void option_release(struct usb_serial *serial);
+ static void option_instat_callback(struct urb *urb);
+ 
+ /* Vendor and product IDs */
++#define TDTECH_VENDOR_ID			0x3466
+ #define OPTION_VENDOR_ID			0x0AF0
+ #define OPTION_PRODUCT_COLT			0x5000
+ #define OPTION_PRODUCT_RICOLA			0x6000
+@@ -649,6 +650,12 @@ static void option_instat_callback(struct urb *urb);
+ 
+ 
+ static const struct usb_device_id option_ids[] = {
++	{ USB_VENDOR_AND_INTERFACE_INFO(TDTECH_VENDOR_ID, 0xff, 0x06, 0x10) },
++	{ USB_VENDOR_AND_INTERFACE_INFO(TDTECH_VENDOR_ID, 0xff, 0x06, 0x12) },
++	{ USB_VENDOR_AND_INTERFACE_INFO(TDTECH_VENDOR_ID, 0xff, 0x06, 0x13) },
++	{ USB_VENDOR_AND_INTERFACE_INFO(TDTECH_VENDOR_ID, 0xff, 0x06, 0x14) },
++	{ USB_VENDOR_AND_INTERFACE_INFO(TDTECH_VENDOR_ID, 0xff, 0x06, 0x1B) },
++	{ USB_VENDOR_AND_INTERFACE_INFO(TDTECH_VENDOR_ID, 0xff, 0x06, 0x1C) },
+ 	{ USB_DEVICE(OPTION_VENDOR_ID, OPTION_PRODUCT_COLT) },
+ 	{ USB_DEVICE(OPTION_VENDOR_ID, OPTION_PRODUCT_RICOLA) },
+ 	{ USB_DEVICE(OPTION_VENDOR_ID, OPTION_PRODUCT_RICOLA_LIGHT) },
+@@ -2509,7 +2516,8 @@ static const struct usb_device_id option_ids[] = {
+ 	{ USB_DEVICE_INTERFACE_CLASS(0x305a, 0x1421, 0xff) },			/* GosunCn GM800 (rmnet) */
+ 	{ USB_DEVICE_INTERFACE_CLASS(0x305a, 0x1422, 0xff) },			/* GosunCn GM800 (EAP) */
+ 	{ USB_DEVICE(0x2077, 0x2001) }, /* T&W RNDIS */
+-	{ USB_DEVICE(0x2077, 0x2004) }, /* T&W QMI */
++	{ USB_DEVICE(0x2077, 0x2004), /* T&W QMI */
++	  .driver_info = RSVD(4) },
+ 	{ USB_DEVICE(0x2077, 0x2007) }, /* T&W MBIM */
+ 	{ USB_DEVICE(0x2077, 0x2008) }, /* T&W ECM */
+ 	{ USB_DEVICE(0x33f8, 0x0104),						/* Rolling RW101-GL (laptop RMNET) */

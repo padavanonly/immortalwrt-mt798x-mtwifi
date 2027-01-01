@@ -1,0 +1,699 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH 9/11] rtl837x-dsa: fix pause, MDB CPU tracking, SDS watchdog, SFP+, and TX MTU
+
+Fix CPU 10GBASE-R SerDes pause ability override (0x1F/0x0B[3:2]=0) and
+per-port MAC pause programming (0x6344[9:7]) while preserving 0x7124
+congestion tail-drop. Track explicit user and host MDB bitmasks per
+(MAC, HW VID) so CPU port stays included without leaking LUT entries.
+Add latching-low 0x63E8 double-reads and a conduit-gated CPU SDS0
+watchdog, implement .pcs_disable and MAC_5000FD, and program both RX
+(0x1250 + p<<8) and TX (0x4E90 + p<<2) max frame length registers.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+
+--- a/src/rtl837x_serdes.c
++++ b/src/rtl837x_serdes.c
+@@ -965,11 +965,15 @@
+ 			return ret;
+ 		break;
+ 	case PHY_INTERFACE_MODE_10GBASER:
++		/* 0x1F/0x0B[3:2] forces 10GBASE-R SerDes pause ability directly
++		 * rather than advertising it; keep off so fixed-link conduits
++		 * without pause do not trigger pause storms.
++		 */
+ 		ret = rtl837x_sds_reg_bits_write(priv, sds_idx,
+ 						 PAGE_WDIG, WDIG_10GR_AN,
+ 						 WDIG_10GR_AN_ASYM_PAUSE_MASK |
+ 						  WDIG_10GR_AN_PAUSE_MASK,
+-						 adv);
++						 0);
+ 		if (ret)
+ 			return ret;
+ 		break;
+@@ -1099,6 +1103,10 @@
+ 	u32 tmp;
+ 	int ret;
+ 
++	/* RTL837X_MAC_LINK_STS_REG (0x63E8) is latching-low: read twice. */
++	ret = rtl837x_reg_bits_read(priv, RTL837X_MAC_LINK_STS_REG, BIT(port), &tmp);
++	if (ret < 0)
++		return ret;
+ 	ret = rtl837x_reg_bits_read(priv, RTL837X_MAC_LINK_STS_REG, BIT(port), &tmp);
+ 	if (ret < 0)
+ 		return ret;
+--- a/src/rtl8372n.c
++++ b/src/rtl8372n.c
+@@ -48,6 +48,11 @@
+  */
+ #define RTL837X_MAC_FORCE_MODE_REG(_p)       (0x6344 + ((_p) << 2))
+ #define   RTL837X_MAC_FORCE_MODE_FORCE_LINK_MASK GENMASK(1, 0)
++#define   RTL837X_MAC_FORCE_MODE_TX_PAUSE_MASK   BIT(7)
++#define   RTL837X_MAC_FORCE_MODE_RX_PAUSE_MASK   BIT(8)
++#define   RTL837X_MAC_FORCE_MODE_FC_EN_MASK      BIT(9)
++#define   RTL837X_MAC_FORCE_MODE_FC_MASK         GENMASK(9, 7)
++#define RTL837X_MAC_LINK_STS_REG                 0x63E8
+ 
+ /* Global SMI settings */
+ #define RTL837X_SMI_GLB_CTRL_REG                    0x632C
+@@ -95,6 +100,12 @@
+ #define   RTL837X_MAC_MAX_LEN_HI_MASK                   GENMASK(27, 14)
+ #define RTL837X_MAC_MAX_LEN_MAX                         0x3FFF
+ #define RTL837X_CPU_TAG_OVERHEAD                        8
++/* TX max frame length register uses stride (port << 2), no TAG_INC bit. */
++#define RTL837X_MAC_TX_MAX_LEN_REG(_p)                  (0x4E90 + ((_p) << 2))
++#define RTL837X_PORT_MAX_FRAME_OVERHEAD                 (ETH_HLEN + 2 * VLAN_HLEN + ETH_FCS_LEN)
++#define RTL8372N_SDS_WDOG_INTERVAL                      HZ
++#define RTL8372N_SDS_WDOG_DOWN_TICKS                    3
++#define RTL8372N_SDS_WDOG_MAX_RETRIES                   3
+ 
+ /* L2 forwarding and learning control */
+ #define RTL837X_MAC_L2_GLOBAL_CTRL_REG                  0x5FD4
+@@ -183,7 +194,7 @@
+ #define RTL837X_FLOOD_UNKNOWN_IP6MC_REG                   0x536C
+ #define RTL837X_FLOOD_BCAST_REG                           0x5370
+ 
+-/* Flow control: force link and pause state instead of using autoneg */
++/* Per-port buffer congestion tail-drop threshold (ACT bit12: 1=drop) */
+ #define RTL837X_FC_PORT_ACT_CTRL_REG(_p)                      (0x7124 + (((_p) << 2)))
+ #define   RTL837X_FC_PORT_ACT_CTRL_ACT_MASK                   BIT(12)
+ #define   RTL837X_FC_PORT_ACT_CTRL_ALLOW_PAGE_CNT_MASK        GENMASK(11, 0)
+@@ -437,6 +448,8 @@
+ 	bool have_pcs;
+ 	int index;
+ 	unsigned int neg_mode;
++	__ETHTOOL_DECLARE_LINK_MODE_MASK(advertising);
++	bool pcs_configured;
+ 	bool link_up;
+ 	bool stats_init;
+ };
+@@ -450,8 +463,23 @@
+ 	u8 addr[ETH_ALEN];
+ };
+ 
++struct rtl837x_mdb_entry {
++	struct list_head list;
++	u8 addr[ETH_ALEN];
++	u16 vid;
++	u32 user_mbr;
++	u32 host_mbr;
++};
++
+ struct rtl8372n {
+ 	struct list_head bridge_l2_entries;
++	struct list_head mdb_entries;
++	struct delayed_work sds_wdog;
++	int cpu_port;
++	bool sds_wdog_init;
++	bool conduit_operational;
++	u8 sds_down_cnt;
++	u8 sds_retry_cnt;
+ 	netdev_features_t tx_features_backup;
+ 	bool tx_features_saved;
+ 	bool tag_proto_invalid;
+@@ -912,18 +940,17 @@
+  * link flap when the user changes pause/advertising at runtime.
+  * This is intentional until the SerDes behaviour is fully characterised.
+  */
+-static int rtl8372n_sds_pcs_config(struct phylink_pcs *pcs, unsigned int neg_mode,
+-				   phy_interface_t interface,
+-			     const unsigned long *advertising,
+-			     bool permit_pause_to_mac)
++static int rtl8372n_sds_pcs_config_locked(struct rtl8372n_port *port_priv,
++					  unsigned int neg_mode,
++					  phy_interface_t interface,
++					  const unsigned long *advertising)
+ {
+-	struct rtl8372n_port *port_priv = container_of(pcs, struct rtl8372n_port, pcs);
+ 	struct realtek_priv *priv = port_priv->priv;
+ 	u8 sds_idx;
+ 	int port = port_priv->index;
+ 	int ret;
+ 
+-	guard(mutex)(&priv->sds_lock);
++	lockdep_assert_held(&priv->sds_lock);
+ 	sds_idx = PORT_TO_SERDES_IDX(port);
+ 
+ 	dev_dbg(priv->dev, "[%s]PCS config serdes(%d) mode(%s) neg_mode(0x%x)\n", __func__,
+@@ -931,6 +958,8 @@
+ 			  phy_modes(interface), neg_mode);
+ 
+ 	WRITE_ONCE(port_priv->neg_mode, neg_mode);
++	if (advertising && advertising != port_priv->advertising)
++		linkmode_copy(port_priv->advertising, advertising);
+ 
+ 	ret = rtl837x_serdes_off(priv, sds_idx);
+ 	if (ret)
+@@ -988,9 +1017,40 @@
+ 		break;
+ 	}
+ 
++	WRITE_ONCE(port_priv->pcs_configured, true);
+ 	return 0;
+ }
+ 
++static int rtl8372n_sds_pcs_config(struct phylink_pcs *pcs, unsigned int neg_mode,
++				   phy_interface_t interface,
++				   const unsigned long *advertising,
++				   bool permit_pause_to_mac)
++{
++	struct rtl8372n_port *port_priv = container_of(pcs, struct rtl8372n_port, pcs);
++	struct realtek_priv *priv = port_priv->priv;
++
++	(void)permit_pause_to_mac;
++	guard(mutex)(&priv->sds_lock);
++	return rtl8372n_sds_pcs_config_locked(port_priv, neg_mode, interface,
++						advertising);
++}
++
++static void rtl8372n_sds_pcs_disable(struct phylink_pcs *pcs)
++{
++	struct rtl8372n_port *port_priv = container_of(pcs, struct rtl8372n_port, pcs);
++	struct realtek_priv *priv = port_priv->priv;
++	int ret;
++
++	guard(mutex)(&priv->sds_lock);
++	if (READ_ONCE(priv->stopping))
++		return;
++	WRITE_ONCE(port_priv->pcs_configured, false);
++	ret = rtl837x_serdes_off(priv, PORT_TO_SERDES_IDX(port_priv->index));
++	if (ret)
++		dev_err(priv->dev, "Failed to disable SerDes %d: %d\n",
++			PORT_TO_SERDES_IDX(port_priv->index), ret);
++}
++
+ static void rtl8372n_sds_pcs_link_up(struct phylink_pcs *pcs, unsigned int neg_mode,
+ 				     phy_interface_t interface, int speed, int duplex)
+ {
+@@ -1022,6 +1082,7 @@
+ 	.pcs_inband_caps = rtl8372n_sds_pcs_inband_caps,
+ 	.pcs_get_state = rtl8372n_sds_pcs_get_state,
+ 	.pcs_config = rtl8372n_sds_pcs_config,
++	.pcs_disable = rtl8372n_sds_pcs_disable,
+ 	.pcs_link_up = rtl8372n_sds_pcs_link_up,
+ 	.pcs_an_restart = rtl8372n_sds_pcs_an_restart,
+ };
+@@ -1039,7 +1100,15 @@
+ 	struct rtl8372n_port *port_priv;
+ 	int ret;
+ 
+-	if (!operational || !cpu_dp || cpu_dp->ds != ds || READ_ONCE(priv->stopping))
++	if (!cpu_dp || cpu_dp->ds != ds)
++		return;
++
++	WRITE_ONCE(chip_data->cpu_port, cpu_dp->index);
++	WRITE_ONCE(chip_data->conduit_operational, operational);
++	WRITE_ONCE(chip_data->sds_down_cnt, 0);
++	WRITE_ONCE(chip_data->sds_retry_cnt, 0);
++
++	if (!operational || READ_ONCE(priv->stopping))
+ 		return;
+ 
+ 	dev_dbg(priv->dev, "conduit %s operational, retriggering CPU port SerDes\n",
+@@ -1050,7 +1119,8 @@
+ 		return;
+ 
+ 	guard(mutex)(&priv->sds_lock);
+-	if (READ_ONCE(priv->stopping))
++	if (READ_ONCE(priv->stopping) || !READ_ONCE(port_priv->pcs_configured) ||
++	    READ_ONCE(port_priv->interface) == PHY_INTERFACE_MODE_NA)
+ 		return;
+ 
+ 	switch (READ_ONCE(port_priv->interface)) {
+@@ -1091,7 +1161,7 @@
+ 		__set_bit(PHY_INTERFACE_MODE_USXGMII,
+ 			  config->supported_interfaces);
+ 
+-		config->mac_capabilities = MAC_10000FD | MAC_2500FD | MAC_1000 |
++		config->mac_capabilities = MAC_10000FD | MAC_5000FD | MAC_2500FD | MAC_1000 |
+ 					   MAC_100 | MAC_10 |
+ 					   MAC_SYM_PAUSE | MAC_ASYM_PAUSE;
+ 	} else {
+@@ -1146,13 +1216,21 @@
+ 	struct realtek_priv *priv;
+ 	struct rtl8372n *chip_data;
+ 	struct dsa_port *dp = dsa_phylink_to_port(config);
++	int ret;
+ 
+ 	priv = dp->ds->priv;
+ 	chip_data = priv->chip_data;
+ 	WRITE_ONCE(chip_data->ports[dp->index].link_up, false);
+ 
+-	if (!rtl8372n_is_serdes_port(dp->index))
+-		return;
++	if (!READ_ONCE(priv->stopping)) {
++		ret = regmap_clear_bits(priv->map,
++					RTL837X_MAC_FORCE_MODE_REG(dp->index),
++					RTL837X_MAC_FORCE_MODE_FC_MASK);
++		if (ret)
++			dev_warn_ratelimited(priv->dev,
++					      "port %d: failed to clear FC force: %d\n",
++					      dp->index, ret);
++	}
+ 
+ 	dev_dbg(priv->dev, "[%s]: port:%d interface:%s\n", __func__,
+ 		dp->index, phy_modes(interface));
+@@ -1166,13 +1244,28 @@
+ 	struct realtek_priv *priv;
+ 	struct rtl8372n *chip_data;
+ 	struct dsa_port *dp = dsa_phylink_to_port(config);
++	u32 fc = RTL837X_MAC_FORCE_MODE_FC_EN_MASK;
++	int ret;
+ 
+ 	priv = dp->ds->priv;
+ 	chip_data = priv->chip_data;
+ 	WRITE_ONCE(chip_data->ports[dp->index].link_up, true);
+ 
+-	if (!rtl8372n_is_serdes_port(dp->index))
+-		return;
++	if (tx_pause)
++		fc |= RTL837X_MAC_FORCE_MODE_TX_PAUSE_MASK;
++	if (rx_pause)
++		fc |= RTL837X_MAC_FORCE_MODE_RX_PAUSE_MASK;
++
++	if (!READ_ONCE(priv->stopping)) {
++		ret = regmap_update_bits(priv->map,
++					 RTL837X_MAC_FORCE_MODE_REG(dp->index),
++					 RTL837X_MAC_FORCE_MODE_FC_MASK, fc);
++		if (ret)
++			dev_warn_ratelimited(priv->dev,
++					      "port %d: failed to set pause (tx=%d rx=%d): %d\n",
++					      dp->index, tx_pause, rx_pause, ret);
++	}
++
+ 	dev_dbg(priv->dev,
+ 		"[%s]: port:%d mode:%s speed:%s duplex:%s tx_pause:%d rx_pause:%d\n", __func__,
+ 			   dp->index, phy_modes(interface), phy_speed_to_str(speed),
+@@ -2051,7 +2144,9 @@
+ 				    int new_mtu)
+ {
+ 	struct realtek_priv *priv = ds->priv;
+-	u32 len = new_mtu + VLAN_ETH_HLEN + ETH_FCS_LEN;
++	u32 len = new_mtu + RTL837X_PORT_MAX_FRAME_OVERHEAD;
++	u32 val;
++	int ret;
+ 
+ 	if (dsa_is_cpu_port(ds, port))
+ 		len += RTL837X_CPU_TAG_OVERHEAD;
+@@ -2059,16 +2154,22 @@
+ 	if (len > RTL837X_MAC_MAX_LEN_MAX)
+ 		return -EINVAL;
+ 
+-	return regmap_update_bits(priv->map, RTL837X_MAC_MAX_LEN_REG(port),
++	val = FIELD_PREP(RTL837X_MAC_MAX_LEN_LO_MASK, len) |
++	      FIELD_PREP(RTL837X_MAC_MAX_LEN_HI_MASK, len);
++	ret = regmap_update_bits(priv->map, RTL837X_MAC_MAX_LEN_REG(port),
++				 RTL837X_MAC_MAX_LEN_LO_MASK |
++				 RTL837X_MAC_MAX_LEN_HI_MASK, val);
++	if (ret)
++		return ret;
++
++	return regmap_update_bits(priv->map, RTL837X_MAC_TX_MAX_LEN_REG(port),
+ 				  RTL837X_MAC_MAX_LEN_LO_MASK |
+-				  RTL837X_MAC_MAX_LEN_HI_MASK,
+-				  FIELD_PREP(RTL837X_MAC_MAX_LEN_LO_MASK, len) |
+-				  FIELD_PREP(RTL837X_MAC_MAX_LEN_HI_MASK, len));
++				  RTL837X_MAC_MAX_LEN_HI_MASK, val);
+ }
+ 
+ static int rtl8372n_port_max_mtu(struct dsa_switch *ds, int port)
+ {
+-	return RTL837X_MAC_MAX_LEN_MAX - VLAN_ETH_HLEN - ETH_FCS_LEN -
++	return RTL837X_MAC_MAX_LEN_MAX - RTL837X_PORT_MAX_FRAME_OVERHEAD -
+ 	       RTL837X_CPU_TAG_OVERHEAD;
+ }
+ 
+@@ -2154,6 +2255,7 @@
+ {
+ 	struct rtl8372n *chip_data = priv->chip_data;
+ 	struct rtl837x_bridge_l2_entry *ent, *tmp;
++	struct rtl837x_mdb_entry *ment, *mtmp;
+ 
+ 	if (!chip_data || !chip_data->bridge_l2_entries.next)
+ 		return;
+@@ -2163,6 +2265,12 @@
+ 		list_del(&ent->list);
+ 		kfree(ent);
+ 	}
++	if (chip_data->mdb_entries.next) {
++		list_for_each_entry_safe(ment, mtmp, &chip_data->mdb_entries, list) {
++			list_del(&ment->list);
++			kfree(ment);
++		}
++	}
+ 	mutex_unlock(&priv->lut_lock);
+ }
+ 
+@@ -2729,44 +2837,86 @@
+ 	return 0;
+ }
+ 
++static struct rtl837x_mdb_entry *
++rtl8372n_mdb_find_locked(struct rtl8372n *chip_data, const u8 *addr, u16 vid)
++{
++	struct rtl837x_mdb_entry *ment;
++
++	list_for_each_entry(ment, &chip_data->mdb_entries, list) {
++		if (ment->vid == vid && ether_addr_equal(ment->addr, addr))
++			return ment;
++	}
++	return NULL;
++}
++
+ static int
+ rtl8372n_port_mdb_add_vid_locked(struct realtek_priv *priv, int port,
+ 				 const u8 *addr, u16 vid)
+ {
++	struct rtl8372n *chip_data = priv->chip_data;
++	struct dsa_switch *ds = priv->ds;
+ 	struct rtl837x_lut_entry entry = {0};
++	struct rtl837x_mdb_entry *ment;
++	u32 user_mbr, host_mbr, hw_mbr;
++	bool is_cpu = dsa_is_cpu_port(ds, port);
++	bool is_new = false;
+ 	int ret;
+ 
+ 	lockdep_assert_held(&priv->lut_lock);
++	ment = rtl8372n_mdb_find_locked(chip_data, addr, vid);
++	if (!ment) {
++		ment = kzalloc(sizeof(*ment), GFP_KERNEL);
++		if (!ment)
++			return -ENOMEM;
++		ether_addr_copy(ment->addr, addr);
++		ment->vid = vid;
++		is_new = true;
++	}
++
++	user_mbr = ment->user_mbr;
++	host_mbr = ment->host_mbr;
++	if (is_cpu)
++		host_mbr |= BIT(port);
++	else
++		user_mbr |= BIT(port);
++	hw_mbr = user_mbr | host_mbr;
++	if (user_mbr)
++		hw_mbr |= dsa_cpu_ports(ds);
++
+ 	memcpy(entry.mc.key.mac_addr, addr, ETH_ALEN);
+ 	entry.type = RTL837X_LUT_TYPE_L2_MC;
+ 	entry.mc.key.vid_fid = vid;
+ 	entry.mc.key.ivl = true;
+ 	ret = rtl837x_lut_query(priv, RTL837X_LUT_METHOD_MAC, &entry);
+ 	if (ret != -ENOENT && ret != 0)
+-		return ret;
++		goto fail;
+ 
+-	if (ret == 0) {
+-		dev_dbg(priv->dev,
+-			"[%s]:found mac:%pM port:%d vid:%04d addr:%04d\n",
+-			__func__, addr, port, vid, entry.addr);
+-		if (entry.type != RTL837X_LUT_TYPE_L2_MC) {
+-			dev_err(priv->dev,
+-				"[%s]: got an unexpected entry from LUT table\n",
+-				__func__);
+-			return -EINVAL;
+-		}
++	if (ret == 0 && entry.type != RTL837X_LUT_TYPE_L2_MC) {
++		dev_err(priv->dev,
++			"[%s]: got an unexpected entry from LUT table\n",
++			__func__);
++		ret = -EINVAL;
++		goto fail;
+ 	}
+ 
+-	entry.mc.mbr |= BIT(port);
++	entry.mc.mbr = hw_mbr;
+ 	ret = rtl837x_lut_set(priv, &entry);
+-	if (ret == -ENOENT) {
+-		dev_dbg(priv->dev,
+-			"[%s]:addfailed mac:%pM port:%d vid:%04d\n",
+-			__func__, addr, port, vid);
+-		return -ENOSPC;
+-	}
+-	dev_dbg(priv->dev, "[%s]:addsucceed mac:%pM port:%d vid:%04d addr: %04d\n",
+-		__func__, addr, port, vid, entry.addr);
++	if (ret == -ENOENT)
++		ret = -ENOSPC;
++	if (ret)
++		goto fail;
++
++	ment->user_mbr = user_mbr;
++	ment->host_mbr = host_mbr;
++	if (is_new)
++		list_add_tail(&ment->list, &chip_data->mdb_entries);
++	dev_dbg(priv->dev, "[%s]:addsucceed mac:%pM port:%d vid:%04d mbr:0x%x\n",
++		__func__, addr, port, vid, hw_mbr);
++	return 0;
++
++fail:
++	if (is_new)
++		kfree(ment);
+ 	return ret;
+ }
+ 
+@@ -2786,49 +2936,77 @@
+ rtl8372n_port_mdb_del_vid_locked(struct realtek_priv *priv, int port,
+ 				 const u8 *addr, u16 vid)
+ {
++	struct rtl8372n *chip_data = priv->chip_data;
++	struct dsa_switch *ds = priv->ds;
+ 	struct rtl837x_lut_entry entry = {0};
++	struct rtl837x_mdb_entry *ment;
++	u32 user_mbr = 0, host_mbr = 0, hw_mbr = 0;
++	bool is_cpu = dsa_is_cpu_port(ds, port);
+ 	int ret;
+ 
+ 	lockdep_assert_held(&priv->lut_lock);
+-	dev_dbg(priv->dev, "[%s]:mac:%pM port:%d vid:%04d\n",
+-		__func__, addr, port, vid);
++	ment = rtl8372n_mdb_find_locked(chip_data, addr, vid);
++	if (ment) {
++		user_mbr = ment->user_mbr;
++		host_mbr = ment->host_mbr;
++		if (is_cpu)
++			host_mbr &= ~BIT(port);
++		else
++			user_mbr &= ~BIT(port);
++		hw_mbr = user_mbr | host_mbr;
++		if (user_mbr)
++			hw_mbr |= dsa_cpu_ports(ds);
++	}
+ 
+ 	memcpy(entry.mc.key.mac_addr, addr, ETH_ALEN);
+ 	entry.type = RTL837X_LUT_TYPE_L2_MC;
+ 	entry.mc.key.vid_fid = vid;
+ 	entry.mc.key.ivl = true;
+ 	ret = rtl837x_lut_query(priv, RTL837X_LUT_METHOD_MAC, &entry);
+-	if (ret == -ENOENT)
++	if (ret == -ENOENT) {
++		if (ment && !hw_mbr) {
++			list_del(&ment->list);
++			kfree(ment);
++		} else if (ment) {
++			ment->user_mbr = user_mbr;
++			ment->host_mbr = host_mbr;
++		}
+ 		return 0;
++	}
++	if (ret)
++		return ret;
+ 
+-	if (ret == 0) {
+-		dev_dbg(priv->dev,
+-			"[%s]:found mac:%pM port:%d vid:%04d addr:%04d\n",
+-			__func__, addr, port, vid, entry.addr);
+-		if (entry.type != RTL837X_LUT_TYPE_L2_MC) {
+-			dev_err(priv->dev,
+-				"[%s]: got an unexpected entry from LUT table\n",
+-				__func__);
+-			return -EINVAL;
++	if (entry.type != RTL837X_LUT_TYPE_L2_MC) {
++		dev_err(priv->dev,
++			"[%s]: got an unexpected entry from LUT table\n",
++			__func__);
++		return -EINVAL;
++	}
++
++	if (!ment)
++		hw_mbr = entry.mc.mbr & ~BIT(port);
++
++	if (!hw_mbr) {
++		ret = rtl837x_lut_del(priv, entry.addr);
++		if (!ret && ment) {
++			list_del(&ment->list);
++			kfree(ment);
+ 		}
+-	} else {
+ 		return ret;
+ 	}
+ 
+-	entry.mc.mbr &= ~BIT(port);
+-	if (!entry.mc.mbr)
+-		return rtl837x_lut_del(priv, entry.addr);
+-
++	entry.mc.mbr = hw_mbr;
+ 	ret = rtl837x_lut_set(priv, &entry);
+-	if (ret == -ENOENT) {
+-		dev_dbg(priv->dev,
+-			"[%s]:delfailed mac:%pM port:%d vid:%04d\n",
+-			__func__, addr, port, vid);
++	if (ret == -ENOENT)
+ 		return -ENOSPC;
++	if (ret)
++		return ret;
++
++	if (ment) {
++		ment->user_mbr = user_mbr;
++		ment->host_mbr = host_mbr;
+ 	}
+-	dev_dbg(priv->dev, "[%s]:delsucceed mac:%pM port:%d vid:%04d addr: %04d\n",
+-		__func__, addr, port, vid, entry.addr);
+-	return ret;
++	return 0;
+ }
+ 
+ static int
+@@ -3463,9 +3641,10 @@
+ 			return ret;
+ 	}
+ 
+-	/* Clean the force link bit */
++	/* Clean the force link and pause override bits */
+ 	ret = regmap_clear_bits(priv->map, RTL837X_MAC_FORCE_MODE_REG(port),
+-				RTL837X_MAC_FORCE_MODE_FORCE_LINK_MASK);
++				RTL837X_MAC_FORCE_MODE_FORCE_LINK_MASK |
++				RTL837X_MAC_FORCE_MODE_FC_MASK);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -3617,6 +3796,91 @@
+ 	spin_unlock_bh(&p->stats_lock);
+ }
+ 
++static void rtl8372n_sds_wdog_work(struct work_struct *work)
++{
++	struct rtl8372n *chip_data = container_of(to_delayed_work(work),
++						  struct rtl8372n, sds_wdog);
++	struct rtl8372n_port *port_priv;
++	struct realtek_priv *priv;
++	phy_interface_t iface;
++	int cpu_port, ret;
++	u32 link = 0;
++
++	cpu_port = READ_ONCE(chip_data->cpu_port);
++	if (cpu_port < 0 || cpu_port >= RTL837X_NUM_PORTS)
++		goto rearm;
++	port_priv = &chip_data->ports[cpu_port];
++	priv = port_priv->priv;
++	if (!priv || READ_ONCE(priv->stopping))
++		return;
++	if (!READ_ONCE(chip_data->conduit_operational) || !port_priv->have_pcs)
++		goto rearm;
++
++	mutex_lock(&priv->sds_lock);
++	if (READ_ONCE(priv->stopping)) {
++		mutex_unlock(&priv->sds_lock);
++		return;
++	}
++	if (!READ_ONCE(chip_data->conduit_operational) ||
++	    !READ_ONCE(port_priv->pcs_configured)) {
++		mutex_unlock(&priv->sds_lock);
++		goto rearm;
++	}
++	iface = READ_ONCE(port_priv->interface);
++	if (iface == PHY_INTERFACE_MODE_NA) {
++		mutex_unlock(&priv->sds_lock);
++		goto rearm;
++	}
++
++	/* RTL837X_MAC_LINK_STS_REG (0x63E8) is latching-low: read twice. */
++	ret = rtl837x_reg_bits_read(priv, RTL837X_MAC_LINK_STS_REG,
++				    BIT(cpu_port), &link);
++	if (!ret)
++		ret = rtl837x_reg_bits_read(priv, RTL837X_MAC_LINK_STS_REG,
++					    BIT(cpu_port), &link);
++	if (!ret && (link & 1)) {
++		chip_data->sds_down_cnt = 0;
++		chip_data->sds_retry_cnt = 0;
++		mutex_unlock(&priv->sds_lock);
++		goto rearm;
++	}
++
++	if (!ret && chip_data->sds_retry_cnt < RTL8372N_SDS_WDOG_MAX_RETRIES) {
++		chip_data->sds_down_cnt++;
++		if (chip_data->sds_down_cnt >= RTL8372N_SDS_WDOG_DOWN_TICKS) {
++			u8 sds_idx = PORT_TO_SERDES_IDX(cpu_port);
++
++			chip_data->sds_down_cnt = 0;
++			chip_data->sds_retry_cnt++;
++			if (chip_data->sds_retry_cnt == 1 &&
++			    (iface == PHY_INTERFACE_MODE_USXGMII ||
++			     iface == PHY_INTERFACE_MODE_10GBASER)) {
++				dev_warn(priv->dev,
++					 "CPU port %d SerDes down, soft reset (attempt %u)\n",
++					 cpu_port, chip_data->sds_retry_cnt);
++				(void)rtl837x_serdes_reset_10G(priv, sds_idx);
++			} else {
++				unsigned int neg_mode = READ_ONCE(port_priv->neg_mode);
++
++				dev_warn(priv->dev,
++					 "CPU port %d SerDes down, full re-init (attempt %u)\n",
++					 cpu_port, chip_data->sds_retry_cnt);
++				(void)rtl837x_serdes_off(priv, sds_idx);
++				msleep(100);
++				(void)rtl8372n_sds_pcs_config_locked(port_priv, neg_mode,
++								     iface,
++								     port_priv->advertising);
++			}
++		}
++	}
++	mutex_unlock(&priv->sds_lock);
++
++rearm:
++	port_priv = &chip_data->ports[chip_data->cpu_port >= 0 ? chip_data->cpu_port : 0];
++	if (port_priv->priv && !READ_ONCE(port_priv->priv->stopping))
++		schedule_delayed_work(&chip_data->sds_wdog, RTL8372N_SDS_WDOG_INTERVAL);
++}
++
+ static void rtl8372n_stats_start(struct dsa_switch *ds)
+ {
+ 	struct rtl8372n *chip_data;
+@@ -3634,6 +3898,8 @@
+ 		p->stats_init = true;
+ 		schedule_delayed_work(&p->mib_work, 0);
+ 	}
++	if (chip_data->sds_wdog_init && !READ_ONCE(priv->stopping))
++		schedule_delayed_work(&chip_data->sds_wdog, RTL8372N_SDS_WDOG_INTERVAL);
+ }
+ 
+ void rtl8372n_stats_stop(struct dsa_switch *ds)
+@@ -3650,6 +3916,9 @@
+ 	if (!chip_data)
+ 		return;
+ 
++	if (chip_data->sds_wdog_init)
++		cancel_delayed_work_sync(&chip_data->sds_wdog);
++
+ 	for (i = 0; i < RTL837X_NUM_PORTS; i++) {
+ 		if (chip_data->ports[i].stats_init)
+ 			cancel_delayed_work_sync(&chip_data->ports[i].mib_work);
+@@ -3722,6 +3991,10 @@
+ 	int ret;
+ 
+ 	INIT_LIST_HEAD(&chip_data->bridge_l2_entries);
++	INIT_LIST_HEAD(&chip_data->mdb_entries);
++	chip_data->cpu_port = -1;
++	INIT_DELAYED_WORK(&chip_data->sds_wdog, rtl8372n_sds_wdog_work);
++	chip_data->sds_wdog_init = true;
+ 
+ 	dsa_switch_for_each_port(dp, ds) {
+ 		if (dsa_port_is_dsa(dp)) {
+--- a/src/rtl837x_mdio.c
++++ b/src/rtl837x_mdio.c
+@@ -318,6 +318,7 @@
+ 	WRITE_ONCE(priv->stopping, true);
+ 	rtl837x_hwmon_exit(priv);
+ 	rtl837x_debug_proc_deinit(priv);
++	rtl8372n_stats_stop(priv->ds);
+ 	dsa_unregister_switch(priv->ds);
+ }
+ 

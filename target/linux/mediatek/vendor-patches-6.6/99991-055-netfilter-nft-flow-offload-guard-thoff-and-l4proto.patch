@@ -1,0 +1,27 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH] netfilter: nft_flow_offload: reject related, fragmented, and missing-thoff packets
+
+Guard nft_flow_offload_eval() against IP_CT_RELATED/RELATED_REPLY ICMP errors
+carrying a TCP conntrack, non-first fragments, missing L4 transport info or
+thoff==0, and mismatched pkt->tprot vs conntrack tuple protonum.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+--- a/net/netfilter/nft_flow_offload.c
++++ b/net/netfilter/nft_flow_offload.c
+@@ -525,6 +525,15 @@
+ 	if (!ct)
+ 		goto out;
+ 
++	if (ctinfo == IP_CT_RELATED || ctinfo == IP_CT_RELATED_REPLY)
++		goto out;
++
++	if (!(pkt->flags & NFT_PKTINFO_L4PROTO) || pkt->fragoff || nft_thoff(pkt) == 0)
++		goto out;
++
++	if (pkt->tprot != ct->tuplehash[IP_CT_DIR_ORIGINAL].tuple.dst.protonum)
++		goto out;
++
+ 	switch (ct->tuplehash[IP_CT_DIR_ORIGINAL].tuple.dst.protonum) {
+ 	case IPPROTO_TCP:
+ 		if (ct->proto.tcp.state != TCP_CONNTRACK_ESTABLISHED)

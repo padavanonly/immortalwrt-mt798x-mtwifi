@@ -1,0 +1,512 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 16:30:00 +0800
+Subject: [PATCH] net: ethernet: mtk_hnat: track active FOE entries with per-PPE bitmap
+
+Allocate a per-PPE foe_active_bitmap alongside the FOE table bundle in
+hnat_alloc_ppe_bundle(), publish it in hnat_start(), detach CPU table,
+bitmap, and nh_meta aliases together under entry_lock in
+hnat_clear_ppe_aliases() before freeing coherent DMA or host memory,
+mark bits on BIND and pre-filled UNBIND commits under entry_lock, clear
+them in warm init/disable/quiesce, and iterate set bits in both
+entry_delete_by_mac() (reading foe_table_cpu under entry_lock) and
+chunked hnat_flush_batch() with linear fallback.
+
+Co-authored-by: MediaTek <developer@mediatek.com>
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+---
+diff --git a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
+@@ -1290,33 +1290,68 @@ int entry_delete_by_mac(u8 *mac)
+ 	}
+ 
+ 	for (i = 0; i < CFG_PPE_NUM; i++) {
+-		entry = hnat_priv->foe_table_cpu[i];
+-		if (!entry)
+-			continue;
+ 		cnt = 0;
+ 		spin_lock_bh(&hnat_priv->entry_lock);
+-		for (index = 0; index < hnat_priv->foe_etry_num;
+-		     entry++, index++) {
+-			bool pre_filled;
+-
+-			pre_filled = entry->bfib1.state == UNBIND &&
+-				     is_hnat_pre_filled(entry);
+-			if ((entry->bfib1.state != BIND && !pre_filled) ||
+-			    (!entry_mac_cmp(entry, mac, ENTRY_CMP_BOTH) &&
+-			     !hnat_entry_orig_smac_cmp(i, index, mac)))
+-				continue;
++		entry = hnat_priv->foe_table_cpu[i];
++		if (!entry) {
++			spin_unlock_bh(&hnat_priv->entry_lock);
++			continue;
++		}
++		if (hnat_priv->foe_active_bitmap[i]) {
++			unsigned long *bm = hnat_priv->foe_active_bitmap[i];
++			unsigned long bit;
+ 
+-			__entry_delete(entry);
+-			if (pre_filled)
+-				foe_clear_pre_filled(entry);
+-			if (hnat_priv->nh_meta[i]) {
+-				hnat_priv->nh_meta[i][index].valid = 0;
+-				hnat_priv->nh_meta[i][index].orig_smac_valid = 0;
++			for_each_set_bit(bit, bm, hnat_priv->foe_etry_num) {
++				struct foe_entry *e = entry + bit;
++				bool pre_filled;
++
++				pre_filled = e->bfib1.state == UNBIND &&
++					     is_hnat_pre_filled(e);
++				if (e->bfib1.state != BIND && !pre_filled) {
++					__clear_bit(bit, bm);
++					continue;
++				}
++				if (!entry_mac_cmp(e, mac, ENTRY_CMP_BOTH) &&
++				    !hnat_entry_orig_smac_cmp(i, bit, mac))
++					continue;
++
++				__clear_bit(bit, bm);
++				__entry_delete(e);
++				if (pre_filled)
++					foe_clear_pre_filled(e);
++				if (hnat_priv->nh_meta[i]) {
++					hnat_priv->nh_meta[i][bit].valid = 0;
++					hnat_priv->nh_meta[i][bit].orig_smac_valid = 0;
++				}
++				if (debug_level >= 2)
++					pr_info("[%s]: delete entry idx = %d_%lu\n",
++						__func__, i, bit);
++				cnt++;
++			}
++		} else {
++			for (index = 0; index < hnat_priv->foe_etry_num;
++			     entry++, index++) {
++				bool pre_filled;
++
++				pre_filled = entry->bfib1.state == UNBIND &&
++					     is_hnat_pre_filled(entry);
++				if ((entry->bfib1.state != BIND && !pre_filled) ||
++				    (!entry_mac_cmp(entry, mac, ENTRY_CMP_BOTH) &&
++				     !hnat_entry_orig_smac_cmp(i, index, mac)))
++					continue;
++
++				__entry_delete(entry);
++				if (pre_filled)
++					foe_clear_pre_filled(entry);
++				if (hnat_priv->nh_meta[i]) {
++					hnat_priv->nh_meta[i][index].valid = 0;
++					hnat_priv->nh_meta[i][index].orig_smac_valid = 0;
++				}
++				if (debug_level >= 2)
++					pr_info("[%s]: delete entry idx = %d_%d\n",
++						__func__, i, index);
++				cnt++;
+ 			}
+-			if (debug_level >= 2)
+-				pr_info("[%s]: delete entry idx = %d_%d\n",
+-					__func__, i, index);
+-			cnt++;
+ 		}
+ 		spin_unlock_bh(&hnat_priv->entry_lock);
+ 		if (cnt > 0 || hnat_cache_clear_pending(i))
+@@ -1555,63 +1590,128 @@ static u32 hnat_flush_batch(const struct mtk_roam_batch *batch, bool match_meta,
+ 				break;
+ 			}
+ 
+-			end = min(start + chunk,
+-				  hnat_priv->foe_etry_num);
+-			for (hash_index = start; hash_index < end;
+-			     hash_index++) {
+-				struct foe_entry *entry =
+-					hnat_priv->foe_table_cpu[i] + hash_index;
+-				struct hnat_foe_nh_meta *meta =
+-					hnat_priv->nh_meta[i] ?
+-					&hnat_priv->nh_meta[i][hash_index] :
+-					NULL;
+-				bool pre_filled;
+-				u32 k, matches = 0;
+-
+-				pre_filled = match_meta &&
+-					     entry->bfib1.state == UNBIND &&
+-					     is_hnat_pre_filled(entry);
+-				if (entry->bfib1.state != BIND && !pre_filled)
+-					continue;
+-
+-				for (k = 0; k < batch->count; k++) {
+-					const u8 *mac = batch->keys[k].mac;
+-
+-					if (entry_mac_cmp(entry, mac, ENTRY_CMP_BOTH) ||
+-					    hnat_entry_orig_smac_cmp(i, hash_index, mac))
+-						matches |= BIT(k);
+-				}
+-				if (!matches)
+-					continue;
+-				if (result)
+-					result->matched_entries++;
+-				hits |= matches;
+-
+-				if (match_meta) {
+-					cr_set_field(hnat_priv->ppe_base[i] +
+-						     PPE_TB_CFG,
+-						     SMA, SMA_ONLY_FWD_CPU);
+-					__entry_delete(entry);
+-					if (result)
+-						result->invalidated_entries++;
+-					foe_clear_pre_filled(entry);
+-					if (meta) {
+-						meta->valid = 0;
+-						meta->orig_smac_valid = 0;
++			{
++				unsigned long *bm = hnat_priv->foe_active_bitmap[i];
++				u32 visited = 0;
++
++				if (bm) {
++					end = hnat_priv->foe_etry_num;
++					for (hash_index = find_next_bit(bm, hnat_priv->foe_etry_num, start);
++					     hash_index < hnat_priv->foe_etry_num;
++					     hash_index = find_next_bit(bm, hnat_priv->foe_etry_num, hash_index + 1)) {
++						struct foe_entry *entry = hnat_priv->foe_table_cpu[i] + hash_index;
++						struct hnat_foe_nh_meta *meta = hnat_priv->nh_meta[i] ?
++							&hnat_priv->nh_meta[i][hash_index] : NULL;
++						bool is_prefill_entry, pre_filled;
++						u32 k, matches = 0;
++
++						if (++visited > chunk) {
++							end = hash_index;
++							break;
++						}
++						is_prefill_entry = entry->bfib1.state == UNBIND &&
++								   is_hnat_pre_filled(entry);
++						if (entry->bfib1.state != BIND && !is_prefill_entry) {
++							__clear_bit(hash_index, bm);
++							continue;
++						}
++						pre_filled = match_meta && is_prefill_entry;
++						if (entry->bfib1.state != BIND && !pre_filled)
++							continue;
++
++						for (k = 0; k < batch->count; k++) {
++							const u8 *mac = batch->keys[k].mac;
++
++							if (entry_mac_cmp(entry, mac, ENTRY_CMP_BOTH) ||
++							    hnat_entry_orig_smac_cmp(i, hash_index, mac))
++								matches |= BIT(k);
++						}
++						if (!matches)
++							continue;
++						if (result)
++							result->matched_entries++;
++						hits |= matches;
++
++						__clear_bit(hash_index, bm);
++						if (match_meta) {
++							cr_set_field(hnat_priv->ppe_base[i] + PPE_TB_CFG,
++								     SMA, SMA_ONLY_FWD_CPU);
++							__entry_delete(entry);
++							if (result)
++								result->invalidated_entries++;
++							foe_clear_pre_filled(entry);
++							if (meta) {
++								meta->valid = 0;
++								meta->orig_smac_valid = 0;
++							}
++						} else {
++							__entry_delete(entry);
++							if (result)
++								result->invalidated_entries++;
++							if (meta) {
++								meta->valid = 0;
++								meta->orig_smac_valid = 0;
++							}
++							if (debug_level >= 2)
++								pr_info("[%s]: delete entry idx = %u_%u\n",
++									__func__, i, hash_index);
++						}
++						dirty_mask |= BIT(i);
+ 					}
+ 				} else {
+-					__entry_delete(entry);
+-					if (result)
+-						result->invalidated_entries++;
+-					if (meta) {
+-						meta->valid = 0;
+-						meta->orig_smac_valid = 0;
++					end = min(start + chunk, hnat_priv->foe_etry_num);
++					for (hash_index = start; hash_index < end; hash_index++) {
++						struct foe_entry *entry = hnat_priv->foe_table_cpu[i] + hash_index;
++						struct hnat_foe_nh_meta *meta = hnat_priv->nh_meta[i] ?
++							&hnat_priv->nh_meta[i][hash_index] : NULL;
++						bool pre_filled;
++						u32 k, matches = 0;
++
++						pre_filled = match_meta &&
++							     entry->bfib1.state == UNBIND &&
++							     is_hnat_pre_filled(entry);
++						if (entry->bfib1.state != BIND && !pre_filled)
++							continue;
++
++						for (k = 0; k < batch->count; k++) {
++							const u8 *mac = batch->keys[k].mac;
++
++							if (entry_mac_cmp(entry, mac, ENTRY_CMP_BOTH) ||
++							    hnat_entry_orig_smac_cmp(i, hash_index, mac))
++								matches |= BIT(k);
++						}
++						if (!matches)
++							continue;
++						if (result)
++							result->matched_entries++;
++						hits |= matches;
++
++						if (match_meta) {
++							cr_set_field(hnat_priv->ppe_base[i] + PPE_TB_CFG,
++								     SMA, SMA_ONLY_FWD_CPU);
++							__entry_delete(entry);
++							if (result)
++								result->invalidated_entries++;
++							foe_clear_pre_filled(entry);
++							if (meta) {
++								meta->valid = 0;
++								meta->orig_smac_valid = 0;
++							}
++						} else {
++							__entry_delete(entry);
++							if (result)
++								result->invalidated_entries++;
++							if (meta) {
++								meta->valid = 0;
++								meta->orig_smac_valid = 0;
++							}
++							if (debug_level >= 2)
++								pr_info("[%s]: delete entry idx = %u_%u\n",
++									__func__, i, hash_index);
++						}
++						dirty_mask |= BIT(i);
+ 					}
+-					if (debug_level >= 2)
+-						pr_info("[%s]: delete entry idx = %u_%u\n",
+-							__func__, i, hash_index);
+ 				}
+-				dirty_mask |= BIT(i);
+ 			}
+ 			spin_unlock_bh(&hnat_priv->entry_lock);
+ 
+@@ -1982,6 +2082,7 @@ struct hnat_ppe_alloc {
+ 	struct hnat_accounting *acct;
+ 	struct hnat_ct_cursor *ct_cursor;
+ 	struct hnat_foe_nh_meta *nh_meta;
++	unsigned long *foe_active_bitmap;
+ };
+ 
+ struct hnat_alloc_context {
+@@ -1997,6 +2098,8 @@ static void hnat_free_ppe_bundle(struct hnat_alloc_context *alloc,
+ 	unsigned long foe_bytes = entries * sizeof(struct foe_entry);
+ 	unsigned long mib_bytes = entries * sizeof(struct mib_entry);
+ 
++	bitmap_free(bundle->foe_active_bitmap);
++	bundle->foe_active_bitmap = NULL;
+ 	kfree(bundle->nh_meta);
+ 	bundle->nh_meta = NULL;
+ 	kfree(bundle->ct_cursor);
+@@ -2032,6 +2135,10 @@ static int hnat_alloc_ppe_bundle(void *context, unsigned int ppe_id,
+ 	if (!bundle->nh_meta)
+ 		goto err_fatal;
+ 
++	bundle->foe_active_bitmap = bitmap_zalloc(entries, GFP_KERNEL);
++	if (!bundle->foe_active_bitmap)
++		goto err_fatal;
++
+ 	if (alloc->per_flow_accounting) {
+ 		bundle->mib_cpu = dma_alloc_coherent(alloc->dev, mib_bytes,
+ 						    &bundle->mib_dma,
+@@ -2431,6 +2538,7 @@ static int hnat_start(void)
+ 		hnat_priv->acct[ppe_id] = ppe_tables[ppe_id].acct;
+ 		hnat_priv->ct_cursor[ppe_id] = ppe_tables[ppe_id].ct_cursor;
+ 		hnat_priv->nh_meta[ppe_id] = ppe_tables[ppe_id].nh_meta;
++		hnat_priv->foe_active_bitmap[ppe_id] = ppe_tables[ppe_id].foe_active_bitmap;
+ 		hnat_priv->mib[ppe_id].stopping = false;
+ 		memset(&hnat_priv->mib[ppe_id].pending, 0,
+ 		       sizeof(hnat_priv->mib[ppe_id].pending));
+@@ -2551,6 +2659,11 @@ int hnat_quiesce_ppe_locked(struct mtk_hnat *h, struct mtk_eth_hnat_tx *tx,
+ 		}
+ 	}
+ 
++	spin_lock_bh(&h->entry_lock);
++	if (h->foe_active_bitmap[ppe_id])
++		bitmap_zero(h->foe_active_bitmap[ppe_id], h->foe_etry_num);
++	spin_unlock_bh(&h->entry_lock);
++
+ 	/* Disable PPE and clear scan mode / keep-alive */
+ 	cr_set_field(h->ppe_base[ppe_id] + PPE_GLO_CFG, PPE_EN, 0);
+ 	cr_set_field(h->ppe_base[ppe_id] + PPE_TB_CFG, SCAN_MODE, 0);
+@@ -2618,13 +2731,22 @@ int hnat_quiesce_ppe_locked(struct mtk_hnat *h, struct mtk_eth_hnat_tx *tx,
+ 
+ static void hnat_clear_ppe_aliases(struct mtk_hnat *h, u32 id)
+ {
++	unsigned long *old_bm;
++	struct hnat_foe_nh_meta *old_nh_meta;
++
++	spin_lock_bh(&h->entry_lock);
++	old_bm = h->foe_active_bitmap[id];
++	h->foe_active_bitmap[id] = NULL;
+ 	h->foe_table_cpu[id] = NULL;
+ 	h->foe_table_dev[id] = 0;
+ 	h->foe_mib_cpu[id] = NULL;
+ 	h->foe_mib_dev[id] = 0;
+-
+-	kfree(h->nh_meta[id]);
++	old_nh_meta = h->nh_meta[id];
+ 	h->nh_meta[id] = NULL;
++	spin_unlock_bh(&h->entry_lock);
++
++	bitmap_free(old_bm);
++	kfree(old_nh_meta);
+ 
+ 	if (h->data->per_flow_accounting) {
+ 		kfree(h->acct[id]);
+@@ -2637,14 +2759,8 @@ static void hnat_clear_ppe_aliases(struct mtk_hnat *h, u32 id)
+ static int hnat_release_ppe_tables_locked(
+ 	struct mtk_hnat *h, struct mtk_eth_hnat_tx *tx, u32 id)
+ {
+-	int err;
+-
+-	err = mtk_eth_free_ppe_dma_locked(tx, id);
+-	if (err)
+-		return err;
+-
+ 	hnat_clear_ppe_aliases(h, id);
+-	return 0;
++	return mtk_eth_free_ppe_dma_locked(tx, id);
+ }
+ 
+ void hnat_retain_unquiesced_ppe_tables(struct mtk_hnat *h,
+@@ -2848,12 +2964,24 @@ int hnat_disable_hook(void)
+ 
+ 		cnt = 0;
+ 		spin_lock_bh(&hnat_priv->entry_lock);
+-		for (hash_index = 0; hash_index < hnat_priv->foe_etry_num; hash_index++) {
+-			entry = hnat_priv->foe_table_cpu[i] + hash_index;
+-			if (entry->bfib1.state == BIND) {
+-				__entry_delete(entry);
+-				cnt++;
++		if (hnat_priv->foe_table_cpu[i]) {
++			unsigned long *bm = hnat_priv->foe_active_bitmap[i];
++
++			for (hash_index = 0; hash_index < hnat_priv->foe_etry_num; hash_index++) {
++				bool pre_filled;
++
++				entry = hnat_priv->foe_table_cpu[i] + hash_index;
++				pre_filled = entry->bfib1.state == UNBIND &&
++					     is_hnat_pre_filled(entry);
++				if (entry->bfib1.state == BIND || pre_filled) {
++					__entry_delete(entry);
++					if (pre_filled)
++						foe_clear_pre_filled(entry);
++					cnt++;
++				}
+ 			}
++			if (bm)
++				bitmap_zero(bm, hnat_priv->foe_etry_num);
+ 		}
+ 		spin_unlock_bh(&hnat_priv->entry_lock);
+ 
+@@ -2965,13 +3093,15 @@ int hnat_warm_init(void)
+ 			spin_unlock_irqrestore(&hnat_priv->mib[ppe_id].lock, flags);
+ 		}
+ 
+-		if (hnat_priv->nh_meta[ppe_id]) {
+-			spin_lock_bh(&hnat_priv->entry_lock);
++		spin_lock_bh(&hnat_priv->entry_lock);
++		if (hnat_priv->nh_meta[ppe_id])
+ 			memset(hnat_priv->nh_meta[ppe_id], 0,
+ 			       hnat_priv->foe_etry_num *
+ 			       sizeof(struct hnat_foe_nh_meta));
+-			spin_unlock_bh(&hnat_priv->entry_lock);
+-		}
++		if (hnat_priv->foe_active_bitmap[ppe_id])
++			bitmap_zero(hnat_priv->foe_active_bitmap[ppe_id],
++				    hnat_priv->foe_etry_num);
++		spin_unlock_bh(&hnat_priv->entry_lock);
+ 
+ 		ret = hnat_hw_init(ppe_id);
+ 		if (ret) {
+diff --git a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
+@@ -1069,6 +1069,7 @@ struct mtk_hnat {
+ 	void __iomem *ppe_base[MAX_PPE_NUM];
+ 	struct foe_entry *foe_table_cpu[MAX_PPE_NUM];
+ 	dma_addr_t foe_table_dev[MAX_PPE_NUM];
++	unsigned long *foe_active_bitmap[MAX_PPE_NUM];
+ 	u8 enable;
+ 	u8 enable1;
+ 	struct dentry *root;
+@@ -1574,6 +1575,22 @@ static inline void hnat_copy_foe_info(struct foe_entry *dst,
+ 	       sizeof(*dst) - offset);
+ }
+ 
++static inline void hnat_foe_active_bitmap_set_locked(struct mtk_hnat *h,
++						     u32 ppe_id, u32 index,
++						     const struct foe_entry *src)
++{
++	bool pre_filled;
++
++	lockdep_assert_held(&h->entry_lock);
++	if (ppe_id >= MAX_PPE_NUM || index >= h->foe_etry_num ||
++	    !h->foe_active_bitmap[ppe_id])
++		return;
++	pre_filled = (src->bfib1.state == UNBIND &&
++		      is_hnat_pre_filled((struct foe_entry *)src));
++	if (src->bfib1.state == BIND || pre_filled)
++		__set_bit(index, h->foe_active_bitmap[ppe_id]);
++}
++
+ /* Publish IB1 last with WRITE_ONCE after all FOE payload stores. */
+ static inline void hnat_commit_entry(struct foe_entry *dst,
+ 				     const struct foe_entry *src)
+diff --git a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_debugfs.c b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_debugfs.c
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_debugfs.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_debugfs.c
+@@ -4028,6 +4028,7 @@ static ssize_t hnat_static_entry_write(struct file *file,
+ 
+ 	/* Publish IB1 last after payload stores */
+ 	hnat_commit_entry(foe, &entry);
++	hnat_foe_active_bitmap_set_locked(hnat_priv, ppe_id, hash, &entry);
+ 	spin_unlock_bh(&hnat_priv->entry_lock);
+ 
+ 	debug_level = 7;
+diff --git a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
+@@ -6277,6 +6277,7 @@ hnat_skip_fill_inner:
+ 	hnat_record_foe_nh_meta_locked(skb, &hw_path, &entry);
+ 	wmb();
+ 	hnat_commit_entry(foe, &entry);
++	hnat_foe_active_bitmap_set_locked(hnat_priv, ppe_id, foe_idx, &entry);
+ 	hnat_note_ppe_bind_locked(hnat_priv);
+ 	hnat_mib_bind_end(hnat_priv, ppe_id, &guard);
+ 	spin_unlock_bh(&hnat_priv->entry_lock);
+@@ -7296,6 +7297,7 @@ hnat_entry_bind:
+ 	 * prevent racing with hardware accesses.
+ 	 */
+ 	hnat_commit_entry(foe, &entry);
++	hnat_foe_active_bitmap_set_locked(hnat_priv, skb_hnat_ppe(skb), skb_hnat_entry(skb), &entry);
+ #if defined(CONFIG_MEDIATEK_NETSYS_V3)
+ 	if (!whnat)
+ 		hnat_npu_ack_record_bind_locked(hnat_priv,
+@@ -7737,6 +7739,7 @@ int mtk_sw_nat_hook_tx(struct sk_buff *skb, int gmac_no)
+          * prevent racing with hardware accesses.
+          */
+ 	hnat_commit_entry(hw_entry, &entry);
++	hnat_foe_active_bitmap_set_locked(hnat_priv, skb_hnat_ppe(skb), skb_hnat_entry(skb), &entry);
+ 	hnat_note_ppe_bind_locked(hnat_priv);
+ 	hnat_mib_bind_end(hnat_priv, skb_hnat_ppe(skb), &guard);
+ 	{
+@@ -8615,6 +8618,7 @@ mtk_464xlat_post_process(struct sk_buff *skb, const struct net_device *out)
+ 	/* We must ensure all info has been updated before set to hw */
+ 	wmb();
+ 	hnat_commit_entry(foe, &entry);
++	hnat_foe_active_bitmap_set_locked(hnat_priv, ppe_id, hash, &entry);
+ 	if (!was_bound)
+ 		hnat_note_ppe_bind_locked(hnat_priv);
+ 	hnat_mib_bind_end(hnat_priv, ppe_id, &guard);

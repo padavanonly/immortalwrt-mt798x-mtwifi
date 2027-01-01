@@ -1,0 +1,1179 @@
+From: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+Subject: [PATCH 12/12] rtl837x-dsa: harden SVLAN POR restore, unwind, watchdog, LEDs, MTU, and peer-DB checks
+
+- Save and restore SVLAN_CTRL (0x57C4) and SVLAN_TPID (0x6044) across
+  rtl8372n_set_tag_8021q() and rtl8372n_teardown_tag_8021q() so switching
+  between mxl862_8021q and rtl8_4 restores POR values while clearing 0x57C0
+  and per-port DFLT_SVID, preserving untagged and 802.1ad QinQ handling.
+- Remove the redundant ds->tag_8021q_ctx = NULL assignment and
+  rtl8372n_tag_8021q_cleanup_partial() helper superseded by core reverse-order
+  tag_8021q registration unwind, avoiding spurious tag_proto_invalid latches
+  on untouched ports.
+- Serialize cpu_port, conduit_operational, sds_down_cnt, and sds_retry_cnt
+  updates under priv->sds_lock in rtl8372n_conduit_state_change(), log SerDes
+  recovery errors, return -EAGAIN from rtl837x_serdes_reset_10G() when RX is
+  forced disabled so the watchdog falls directly through to full re-init,
+  clear pcs_configured before serdes_off() and on failed re-init, re-check
+  stopping and conduit_operational after msleep(100), and single-latch and
+  bounds-check cpu_port at watchdog rearm.
+- Snapshot RX max length (0x1250 + port<<8) before updating RX/TX max length
+  in rtl8372n_port_change_mtu(), restoring the masked RX field on TX write
+  failure (0x4E90 + port<<2) and logging both error codes if rollback fails.
+  Leave RTL837X_PORT_MAX_FRAME_OVERHEAD unchanged at 26 bytes.
+- Add best-effort err_unlock cleanup in RL6818B/RL6818C internal PHY patch
+  loaders to release asserted patch/lockmain bits on mid-sequence errors, and
+  include RTL837X_PORT_FEATURE_PORT in the 0x632C SMI polling enable loop.
+- Guard mxl862_8021q standalone VID (vid == 0) host FDB/MDB deletion and
+  bridge-leave purging with a peer-DB check over cpu_dp->fdbs/cpu_dp->mdbs.
+  Assert cpu_dp->addr_lists_lock is already held on CPU ports (never
+  re-locking it) and acquire cpu_dp->addr_lists_lock strictly before
+  priv->lut_lock on non-CPU FDB deletes and bridge-leave purges.
+- Add switch-wide priv->led_lock (ordered outside priv->map_lock and never
+  held across LED registration) in rtl837x_led.c, defer LED set refcount and
+  binding updates until MDIO writes succeed, roll back state on errors, and
+  fix rtl837x_led_get_brightness() value type to int.
+
+Signed-off-by: sKyissKy <29267720+sKyissKy@users.noreply.github.com>
+
+--- a/src/rtl837x.h
++++ b/src/rtl837x.h
+@@ -74,6 +74,7 @@
+ 	struct mutex lut_lock;		/* Serializes LUT/MDB/FDB RMW (outer to map_lock) */
+ 	struct mutex sds_lock; /* PCS configuration and CPU SerDes reset */
+ 	struct mutex vlan_lock; /* Serialize port VLAN updates, outside map_lock */
++	struct mutex led_lock; /* Serializes shared led_set[] state, outside map_lock */
+ 	bool stopping;
+ 	struct mutex mib_lock;		/* Protects MIB counter reads */
+ 
+--- a/src/rtl837x_mdio.c
++++ b/src/rtl837x_mdio.c
+@@ -209,6 +209,10 @@
+ 	if (ret)
+ 		return ret;
+ 
++	ret = devm_mutex_init(dev, &priv->led_lock);
++	if (ret)
++		return ret;
++
+ 	ret = devm_mutex_init(dev, &priv->map_lock);
+ 	if (ret)
+ 		return ret;
+--- a/src/rtl837x_led.c
++++ b/src/rtl837x_led.c
+@@ -2,6 +2,7 @@
+ /*
+  * Copyright (C) 2025 StarField Xu <air_jinkela@163.com>
+  */
++#include <linux/mutex.h>
+ #include <linux/property.h>
+ #include <linux/version.h>
+ 
+@@ -202,13 +203,14 @@
+ 	return 0;
+ }
+ 
+-static int rtl837x_apply_port_led_set(struct rtl837x_led *port_led)
++static int rtl837x_apply_port_led_set(struct rtl837x_led *port_led,
++				      struct rtl837x_led_set *led_set)
+ {
+ 	struct realtek_priv *priv = port_led->priv;
+ 
+ 	return rtl837x_reg_bits_write(priv, RTL837X_PORT_LED_SET_SEL_REG,
+ 			    RTL837X_PORT_LED_SET_SEL_MASK(port_led->port_num),
+-			    port_led->led_set->idx
++			    led_set->idx
+ 			);
+ }
+ 
+@@ -218,8 +220,11 @@
+ 	u32 led_cfg_mask[RTL837X_PORT_LED_COUNT] = {0};
+ 	struct rtl837x_led_set *cur, *led_set;
+ 	struct realtek_priv *priv = port_led->priv;
++	bool allocated = false;
+ 	int ret;
+ 
++	lockdep_assert_held(&priv->led_lock);
++
+ 	/*
+ 	 * LED_PORT_SET_SEL_CTRL holds one field per port, so every LED of a
+ 	 * port must use the same set. Build the table this port would have
+@@ -236,9 +241,15 @@
+ 		return 0;
+ 
+ 	if (!led_set && cur && led_set_refread(cur) == 1) {
++		u32 old_mask[RTL837X_PORT_LED_COUNT];
++
+ 		/* Sole user of the set: update its table in place */
++		memcpy(old_mask, cur->led_cfg_mask, sizeof(old_mask));
+ 		memcpy(cur->led_cfg_mask, led_cfg_mask, sizeof(led_cfg_mask));
+-		return rtl837x_apply_led_set(cur);
++		ret = rtl837x_apply_led_set(cur);
++		if (ret)
++			memcpy(cur->led_cfg_mask, old_mask, sizeof(old_mask));
++		return ret;
+ 	}
+ 
+ 	if (!led_set) {
+@@ -247,8 +258,18 @@
+ 			return -ENOSPC;
+ 		memcpy(led_set->led_cfg_mask, led_cfg_mask, sizeof(led_cfg_mask));
+ 		ret = rtl837x_apply_led_set(led_set);
+-		if (ret)
++		if (ret) {
++			memset(led_set->led_cfg_mask, 0, sizeof(led_set->led_cfg_mask));
+ 			return ret;
++		}
++		allocated = true;
++	}
++
++	ret = rtl837x_apply_port_led_set(port_led, led_set);
++	if (ret) {
++		if (allocated)
++			memset(led_set->led_cfg_mask, 0, sizeof(led_set->led_cfg_mask));
++		return ret;
+ 	}
+ 
+ 	led_set_refinc(led_set);
+@@ -256,8 +277,7 @@
+ 		led_set_refdec(cur);
+ 
+ 	rtl837x_port_bind_led_set(priv, port_led->port_num, led_set);
+-
+-	return rtl837x_apply_port_led_set(port_led);
++	return 0;
+ }
+ 
+ static int rtl837x_parse_netdev(unsigned long rules, u32 *offload_trigger)
+@@ -317,12 +337,6 @@
+ 		if (ret)
+ 			return ret;
+ 	} else {
+-		/*
+-		 * Back to GPIO control: drop this port's set reference once no
+-		 * LED of the port is offloaded anymore, so it can be recycled.
+-		 */
+-		rtl837x_port_release_led_set(priv, port_led->port_num, port_led);
+-
+ 		ret = rtl837x_gpio_led_mode_set(priv, port_led->led_pin, true);
+ 		if (ret)
+ 			return ret;
+@@ -335,6 +349,14 @@
+ 					     BIT(port_led->led_pin), 0);
+ 		if (ret)
+ 			return ret;
++
++		/*
++		 * Back to GPIO control: drop this port's set reference once no
++		 * LED of the port is offloaded anymore, so it can be recycled.
++		 */
++		port_led->is_hw_offload = false;
++		rtl837x_port_release_led_set(priv, port_led->port_num, port_led);
++		return 0;
+ 	}
+ 
+ 	port_led->is_hw_offload = enable;
+@@ -348,6 +370,7 @@
+ 	int br_val = port_led->active_low ? 0 : 1;
+ 	int ret;
+ 
++	guard(mutex)(&priv->led_lock);
+ 	ret = rtl837x_set_led_hw_offload(port_led, false);
+ 	if (ret)
+ 		return ret;
+@@ -362,7 +385,7 @@
+ 				      enum led_brightness *brightness)
+ {
+ 	struct realtek_priv *priv = port_led->priv;
+-	u32 val;
++	int val;
+ 	int ret;
+ 
+ 	ret = rtl837x_gpio_value_get(priv, port_led->led_pin, &val);
+@@ -400,7 +423,10 @@
+ rtl837x_cled_hw_control_set(struct led_classdev *ldev, unsigned long rules)
+ {
+ 	struct rtl837x_led *port_led = container_of(ldev, struct rtl837x_led, cdev);
++	u32 prev_mask[RTL837X_PORT_LED_COUNT] = {0};
+ 	struct realtek_priv *priv = port_led->priv;
++	struct rtl837x_led_set *prev_set;
++	bool prev_hw_offload;
+ 	u32 offload_trigger = 0;
+ 	int ret;
+ 
+@@ -411,6 +437,15 @@
+ 	if (ret)
+ 		return ret;
+ 
++	guard(mutex)(&priv->led_lock);
++	if (READ_ONCE(priv->stopping))
++		return -ESHUTDOWN;
++
++	prev_set = rtl837x_port_get_led_set(priv, port_led->port_num);
++	if (prev_set)
++		memcpy(prev_mask, prev_set->led_cfg_mask, sizeof(prev_mask));
++	prev_hw_offload = port_led->is_hw_offload;
++
+ 	ret = rtl837x_set_port_led_hw_offload_trigger(port_led, offload_trigger);
+ 	if (ret)
+ 		return ret;
+@@ -418,7 +453,41 @@
+ 		offload_trigger
+ 			);
+ 
+-	return rtl837x_set_led_hw_offload(port_led, true);
++	ret = rtl837x_set_led_hw_offload(port_led, true);
++	if (ret) {
++		struct rtl837x_led_set *new_set = rtl837x_port_get_led_set(priv, port_led->port_num);
++
++		if (new_set != prev_set) {
++			if (prev_set) {
++				bool need_apply = (led_set_refread(prev_set) == 0);
++
++				memcpy(prev_set->led_cfg_mask, prev_mask, sizeof(prev_mask));
++				if (need_apply && rtl837x_apply_led_set(prev_set))
++					dev_warn(priv->dev,
++						 "failed to restore LED set %u mask\n",
++						 prev_set->idx);
++				led_set_refinc(prev_set);
++				if (rtl837x_apply_port_led_set(port_led, prev_set))
++					dev_warn(priv->dev,
++						 "failed to restore port %u LED set %u\n",
++						 port_led->port_num, prev_set->idx);
++			}
++			if (new_set)
++				led_set_refdec(new_set);
++			rtl837x_port_bind_led_set(priv, port_led->port_num, prev_set);
++		} else if (prev_set &&
++			   memcmp(prev_set->led_cfg_mask, prev_mask, sizeof(prev_mask))) {
++			memcpy(prev_set->led_cfg_mask, prev_mask, sizeof(prev_mask));
++			if (rtl837x_apply_led_set(prev_set))
++				dev_warn(priv->dev,
++					 "failed to restore LED set %u mask\n",
++					 prev_set->idx);
++		}
++		port_led->is_hw_offload = prev_hw_offload;
++		return ret;
++	}
++
++	return 0;
+ }
+ 
+ static int
+@@ -430,6 +499,7 @@
+ 	u32 tmp;
+ 	int ret;
+ 
++	guard(mutex)(&priv->led_lock);
+ 	if (READ_ONCE(priv->stopping))
+ 		return -ESHUTDOWN;
+ 
+--- a/src/rtl837x_serdes.c
++++ b/src/rtl837x_serdes.c
+@@ -498,8 +498,8 @@
+ 	// check serdes rx status
+ 	// 0,2,3: rx is enabled
+ 	// 1    : rx is disabled
+-	if (rx_sts == 1) // do nothing when rx is disabled
+-		return 0;
++	if (rx_sts == 1) // RX is forced off; signal caller to run full re-init
++		return -EAGAIN;
+ 
+ 	// enable rx test
+ 	// switch debug port (What is this?)
+--- a/src/rtl837x_phy_patch.c
++++ b/src/rtl837x_phy_patch.c
+@@ -943,111 +943,143 @@
+ 		{0x8fdb, 0x00}, {0x8fdc, 0x00}, {0x8fdd, 0x00}, {0x8fde, 0x00},
+ 		{0x8fdf, 0x20}, {0x8fe0, 0x0c},
+ 	};
++	bool b820_b4 = false, b82e_locked = false, b820_b7 = false;
++	bool b896_unlocked = false, a4a0_b10 = false;
+ 	size_t i;
+ 	int ret;
+ 
+ 	ret = rtl837x_phy_bits_write(priv, port, 0xb820, BIT(4), 1);
+ 	if (ret) return ret;
++	b820_b4 = true;
+ 	ret = rtl837x_phy_poll_val(priv, port, 0xb800, BIT(6), 1);
+-	if (ret) return ret;
++	if (ret) goto err_unlock;
+ 
+ 	ret = rtl837x_phy_write_c45(priv, port, MDIO_MMD_VEND2, 0xa436, 0x8023);
+-	if (ret) return ret;
++	if (ret) goto err_unlock;
+ 	ret = rtl837x_phy_write_c45(priv, port, MDIO_MMD_VEND2, 0xa438, 0x1801);
+-	if (ret) return ret;
++	if (ret) goto err_unlock;
+ 	ret = rtl837x_phy_write_c45(priv, port, MDIO_MMD_VEND2, 0xa436, 0xb82e);
+-	if (ret) return ret;
++	if (ret) goto err_unlock;
+ 	ret = rtl837x_phy_write_c45(priv, port, MDIO_MMD_VEND2, 0xa438, 1);
+-	if (ret) return ret;
++	if (ret) goto err_unlock;
++	b82e_locked = true;
+ 	ret = rtl837x_phy_bits_write(priv, port, 0xb820, BIT(7), 1);
+-	if (ret) return ret;
++	if (ret) goto err_unlock;
++	b820_b7 = true;
+ 
+ 	ret = rtl837x_apply_pair_table(priv, port, n0_patch_6818B_230724_patch,
+ 				       ARRAY_SIZE(n0_patch_6818B_230724_patch));
+-	if (ret) return ret;
++	if (ret) goto err_unlock;
+ 	ret = rtl837x_apply_pair_table(priv, port, n2_tp3_patch_6818B_230724_patch,
+ 				       ARRAY_SIZE(n2_tp3_patch_6818B_230724_patch));
+-	if (ret) return ret;
++	if (ret) goto err_unlock;
+ 	ret = rtl837x_apply_pair_table(priv, port, uc2_patch_6818B_230815_patch,
+ 				       ARRAY_SIZE(uc2_patch_6818B_230815_patch));
+-	if (ret) return ret;
++	if (ret) goto err_unlock;
+ 	ret = rtl837x_phy_bits_write(priv, port, 0xb820, BIT(7), 0);
+-	if (ret) return ret;
++	if (ret) goto err_unlock;
++	b820_b7 = false;
+ 	ret = rtl837x_apply_pair_table(priv, port, uc_patch_6818B_20221211_patch,
+ 				       ARRAY_SIZE(uc_patch_6818B_20221211_patch));
+-	if (ret) return ret;
++	if (ret) goto err_unlock;
+ 
+ 	ret = rtl837x_phy_bits_write(priv, port, 0xb896, BIT(0), 0);
+-	if (ret) return ret;
++	if (ret) goto err_unlock;
++	b896_unlocked = true;
+ 	ret = rtl837x_phy_bits_write(priv, port, 0xb892, 0xff00, 0);
+-	if (ret) return ret;
++	if (ret) goto err_unlock;
+ 	ret = rtl837x_apply_sram_table(priv, port, data_ram_patch_6818B_220714_patch,
+ 				       ARRAY_SIZE(data_ram_patch_6818B_220714_patch),
+ 				       rtl837x_data_ram_write_8b);
+-	if (ret) return ret;
++	if (ret) goto err_unlock;
+ 	ret = rtl837x_phy_bits_write(priv, port, 0xb896, BIT(0), 1);
+-	if (ret) return ret;
++	if (ret) goto err_unlock;
++	b896_unlocked = false;
+ 	ret = rtl837x_uc2_sram_write_8b(priv, port, 0x8217, 0x1e);
+-	if (ret) return ret;
++	if (ret) goto err_unlock;
+ 
+ 	ret = rtl837x_phy_write_c45(priv, port, MDIO_MMD_VEND2, 0xa436, 0);
+-	if (ret) return ret;
++	if (ret) goto err_unlock;
+ 	ret = rtl837x_phy_write_c45(priv, port, MDIO_MMD_VEND2, 0xa438, 0);
+-	if (ret) return ret;
++	if (ret) goto err_unlock;
+ 	ret = rtl837x_phy_bits_write(priv, port, 0xb82e, BIT(0), 0);
+-	if (ret) return ret;
++	if (ret) goto err_unlock;
++	b82e_locked = false;
+ 	ret = rtl837x_phy_write_c45(priv, port, MDIO_MMD_VEND2, 0xa436, 0x8023);
+-	if (ret) return ret;
++	if (ret) goto err_unlock;
+ 	ret = rtl837x_phy_write_c45(priv, port, MDIO_MMD_VEND2, 0xa438, 0);
+-	if (ret) return ret;
++	if (ret) goto err_unlock;
+ 	ret = rtl837x_phy_bits_write(priv, port, 0xb820, BIT(4), 0);
+-	if (ret) return ret;
++	if (ret) goto err_unlock;
++	b820_b4 = false;
+ 	ret = rtl837x_phy_poll_val(priv, port, 0xb800, BIT(6), 0);
+-	if (ret) return ret;
++	if (ret) goto err_unlock;
+ 	ret = rtl837x_phy_bits_write(priv, port, 0xa4a0, BIT(10), 1);
+-	if (ret) return ret;
++	if (ret) goto err_unlock;
++	a4a0_b10 = true;
+ 	ret = rtl837x_phy_poll_val(priv, port, 0xa600, 0x00ff, 1);
+-	if (ret) return ret;
++	if (ret) goto err_unlock;
+ 
+ 	ret = rtl837x_uc1_sram_write_8b(priv, port, 0x8017, 0x07);
+-	if (ret) return ret;
++	if (ret) goto err_unlock;
+ 	ret = rtl837x_apply_sram_table(priv, port, alg_tune_2p5G_6818B_220701_patch,
+ 				       ARRAY_SIZE(alg_tune_2p5G_6818B_220701_patch),
+ 				       rtl837x_uc2_sram_write_8b);
+-	if (ret) return ret;
++	if (ret) goto err_unlock;
+ 	ret = rtl837x_apply_sram_table(priv, port, alg_tune_giga_6818B_220617_patch,
+ 				       ARRAY_SIZE(alg_tune_giga_6818B_220617_patch),
+ 				       rtl837x_uc1_sram_write_8b);
+-	if (ret) return ret;
++	if (ret) goto err_unlock;
+ 	ret = rtl837x_phy_bits_write(priv, port, 0xa87e, 0x1f00, 0x06);
+-	if (ret) return ret;
++	if (ret) goto err_unlock;
+ 	ret = rtl837x_apply_sram_table(priv, port, alg_tune_fnet_6818_220628_patch,
+ 				       ARRAY_SIZE(alg_tune_fnet_6818_220628_patch),
+ 				       rtl837x_uc1_sram_write_8b);
+-	if (ret) return ret;
++	if (ret) goto err_unlock;
+ 	ret = rtl837x_apply_rtct_table(priv, port, rtct_para_6818B_221211_patch,
+ 				       ARRAY_SIZE(rtct_para_6818B_221211_patch));
+-	if (ret) return ret;
++	if (ret) goto err_unlock;
+ 
+ 	ret = rtl837x_phy_bits_write(priv, port, 0xa86a, BIT(0), 0);
+-	if (ret) return ret;
++	if (ret) goto err_unlock;
+ 	for (i = 0; i < ARRAY_SIZE(uc1_tail); i++) {
+ 		ret = rtl837x_uc1_sram_write_8b(priv, port, uc1_tail[i].addr, uc1_tail[i].val);
+-		if (ret) return ret;
++		if (ret) goto err_unlock;
+ 	}
+ 	for (i = 0; i < ARRAY_SIZE(uc2_tail); i++) {
+ 		ret = rtl837x_uc2_sram_write_8b(priv, port, uc2_tail[i].addr, uc2_tail[i].val);
+-		if (ret) return ret;
++		if (ret) goto err_unlock;
+ 	}
+ 	ret = rtl837x_phy_bits_write(priv, port, 0xbf84, 0x0007, 0x04);
+-	if (ret) return ret;
++	if (ret) goto err_unlock;
+ 	ret = rtl837x_phy_bits_write(priv, port, 0xbf8c, 0x07c0, 0x00);
+-	if (ret) return ret;
++	if (ret) goto err_unlock;
+ 	ret = rtl837x_phy_write_c45(priv, port, MDIO_MMD_VEND2, 0xa5d0, 0);
+-	if (ret) return ret;
++	if (ret) goto err_unlock;
+ 	ret = rtl837x_phy_bits_write(priv, port, 0xa428, BIT(9), 0);
+-	if (ret) return ret;
+-	return rtl837x_phy_bits_write(priv, port, 0xa47e, 0x00c0, 1);
++	if (ret) goto err_unlock;
++	ret = rtl837x_phy_bits_write(priv, port, 0xa47e, 0x00c0, 1);
++	if (ret) goto err_unlock;
++	return 0;
++
++err_unlock:
++	if (a4a0_b10)
++		(void)rtl837x_phy_bits_write(priv, port, 0xa4a0, BIT(10), 0);
++	if (b896_unlocked)
++		(void)rtl837x_phy_bits_write(priv, port, 0xb896, BIT(0), 1);
++	if (b820_b7)
++		(void)rtl837x_phy_bits_write(priv, port, 0xb820, BIT(7), 0);
++	if (b82e_locked) {
++		(void)rtl837x_phy_write_c45(priv, port, MDIO_MMD_VEND2, 0xa436, 0);
++		(void)rtl837x_phy_write_c45(priv, port, MDIO_MMD_VEND2, 0xa438, 0);
++		(void)rtl837x_phy_bits_write(priv, port, 0xb82e, BIT(0), 0);
++	}
++	if (b820_b4) {
++		(void)rtl837x_phy_write_c45(priv, port, MDIO_MMD_VEND2, 0xa436, 0x8023);
++		(void)rtl837x_phy_write_c45(priv, port, MDIO_MMD_VEND2, 0xa438, 0);
++		(void)rtl837x_phy_bits_write(priv, port, 0xb820, BIT(4), 0);
++	}
++	return ret;
+ }
+ 
+ static int rtl837x_patch_rl6818c_port(struct realtek_priv *priv, int port)
+@@ -1063,90 +1095,122 @@
+ 		{0x8fe2, 0x0c},
+ 		{0x8fd3, 0x00}, {0x8fd4, 0x15}, {0x8fd5, 0x15},
+ 	};
++	bool b820_b4 = false, b82e_locked = false, b820_b7 = false;
++	bool b896_unlocked = false, a4a0_b10 = false;
+ 	size_t i;
+ 	int ret;
+ 
+ 	ret = rtl837x_phy_bits_write(priv, port, 0xb820, BIT(4), 1);
+ 	if (ret) return ret;
++	b820_b4 = true;
+ 	ret = rtl837x_phy_poll_val(priv, port, 0xb800, BIT(6), 1);
+-	if (ret) return ret;
++	if (ret) goto err_unlock;
+ 
+ 	ret = rtl837x_phy_write_c45(priv, port, MDIO_MMD_VEND2, 0xa436, 0x8023);
+-	if (ret) return ret;
++	if (ret) goto err_unlock;
+ 	ret = rtl837x_phy_write_c45(priv, port, MDIO_MMD_VEND2, 0xa438, 0x1802);
+-	if (ret) return ret;
++	if (ret) goto err_unlock;
+ 	ret = rtl837x_phy_write_c45(priv, port, MDIO_MMD_VEND2, 0xa436, 0xb82e);
+-	if (ret) return ret;
++	if (ret) goto err_unlock;
+ 	ret = rtl837x_phy_write_c45(priv, port, MDIO_MMD_VEND2, 0xa438, 1);
+-	if (ret) return ret;
++	if (ret) goto err_unlock;
++	b82e_locked = true;
+ 	ret = rtl837x_phy_bits_write(priv, port, 0xb820, BIT(7), 1);
+-	if (ret) return ret;
++	if (ret) goto err_unlock;
++	b820_b7 = true;
+ 
+ 	ret = rtl837x_apply_pair_table(priv, port, rst_smtr_patch_6818C_230703_patch,
+ 				       ARRAY_SIZE(rst_smtr_patch_6818C_230703_patch));
+-	if (ret) return ret;
++	if (ret) goto err_unlock;
+ 	ret = rtl837x_apply_pair_table(priv, port, n2_patch_6818C_231206_patch,
+ 				       ARRAY_SIZE(n2_patch_6818C_231206_patch));
+-	if (ret) return ret;
++	if (ret) goto err_unlock;
+ 	ret = rtl837x_apply_pair_table(priv, port, uc2_patch_6818C_231206_patch,
+ 				       ARRAY_SIZE(uc2_patch_6818C_231206_patch));
+-	if (ret) return ret;
++	if (ret) goto err_unlock;
+ 	ret = rtl837x_phy_bits_write(priv, port, 0xb820, BIT(7), 0);
+-	if (ret) return ret;
++	if (ret) goto err_unlock;
++	b820_b7 = false;
+ 	ret = rtl837x_apply_pair_table(priv, port, uc_patch_6818C_221117_patch,
+ 				       ARRAY_SIZE(uc_patch_6818C_221117_patch));
+-	if (ret) return ret;
++	if (ret) goto err_unlock;
+ 
+ 	ret = rtl837x_phy_bits_write(priv, port, 0xb896, BIT(0), 0);
+-	if (ret) return ret;
++	if (ret) goto err_unlock;
++	b896_unlocked = true;
+ 	ret = rtl837x_phy_bits_write(priv, port, 0xb892, 0xff00, 0);
+-	if (ret) return ret;
++	if (ret) goto err_unlock;
+ 	ret = rtl837x_apply_sram_table(priv, port, data_ram_patch_6818C_221026_patch,
+ 				       ARRAY_SIZE(data_ram_patch_6818C_221026_patch),
+ 				       rtl837x_data_ram_write_8b);
+-	if (ret) return ret;
++	if (ret) goto err_unlock;
+ 	ret = rtl837x_phy_bits_write(priv, port, 0xb896, BIT(0), 1);
+-	if (ret) return ret;
++	if (ret) goto err_unlock;
++	b896_unlocked = false;
+ 
+ 	ret = rtl837x_phy_write_c45(priv, port, MDIO_MMD_VEND2, 0xa436, 0);
+-	if (ret) return ret;
++	if (ret) goto err_unlock;
+ 	ret = rtl837x_phy_write_c45(priv, port, MDIO_MMD_VEND2, 0xa438, 0);
+-	if (ret) return ret;
++	if (ret) goto err_unlock;
+ 	ret = rtl837x_phy_bits_write(priv, port, 0xb82e, BIT(0), 0);
+-	if (ret) return ret;
++	if (ret) goto err_unlock;
++	b82e_locked = false;
+ 	ret = rtl837x_phy_write_c45(priv, port, MDIO_MMD_VEND2, 0xa436, 0x8023);
+-	if (ret) return ret;
++	if (ret) goto err_unlock;
+ 	ret = rtl837x_phy_write_c45(priv, port, MDIO_MMD_VEND2, 0xa438, 0);
+-	if (ret) return ret;
++	if (ret) goto err_unlock;
+ 	ret = rtl837x_phy_bits_write(priv, port, 0xb820, BIT(4), 0);
+-	if (ret) return ret;
++	if (ret) goto err_unlock;
++	b820_b4 = false;
+ 	ret = rtl837x_phy_poll_val(priv, port, 0xb800, BIT(6), 0);
+-	if (ret) return ret;
++	if (ret) goto err_unlock;
+ 	ret = rtl837x_phy_bits_write(priv, port, 0xa4a0, BIT(10), 1);
+-	if (ret) return ret;
++	if (ret) goto err_unlock;
++	a4a0_b10 = true;
+ 	ret = rtl837x_phy_poll_val(priv, port, 0xa600, 0x00ff, 1);
+-	if (ret) return ret;
++	if (ret) goto err_unlock;
+ 
+ 	ret = rtl837x_apply_rtct_table(priv, port, RTCT_para_6818C_231206_patch,
+ 				       ARRAY_SIZE(RTCT_para_6818C_231206_patch));
+-	if (ret) return ret;
++	if (ret) goto err_unlock;
+ 	for (i = 0; i < ARRAY_SIZE(uc1_tail); i++) {
+ 		ret = rtl837x_uc1_sram_write_8b(priv, port, uc1_tail[i].addr, uc1_tail[i].val);
+-		if (ret) return ret;
++		if (ret) goto err_unlock;
+ 	}
+ 	ret = rtl837x_phy_bits_write(priv, port, 0xa47e, 0x00c0, 1);
+-	if (ret) return ret;
++	if (ret) goto err_unlock;
+ 	for (i = 0; i < ARRAY_SIZE(uc2_tail); i++) {
+ 		ret = rtl837x_uc2_sram_write_8b(priv, port, uc2_tail[i].addr, uc2_tail[i].val);
+-		if (ret) return ret;
++		if (ret) goto err_unlock;
+ 	}
+ 	ret = rtl837x_phy_bits_write(priv, port, 0xbf84, 0x0007, 0x04);
+-	if (ret) return ret;
++	if (ret) goto err_unlock;
+ 	ret = rtl837x_phy_bits_write(priv, port, 0xbf8c, 0x07c0, 0x00);
+-	if (ret) return ret;
++	if (ret) goto err_unlock;
+ 	ret = rtl837x_phy_write_c45(priv, port, MDIO_MMD_VEND2, 0xa5d0, 0);
+-	if (ret) return ret;
+-	return rtl837x_phy_bits_write(priv, port, 0xa428, BIT(9), 0);
++	if (ret) goto err_unlock;
++	ret = rtl837x_phy_bits_write(priv, port, 0xa428, BIT(9), 0);
++	if (ret) goto err_unlock;
++	return 0;
++
++err_unlock:
++	if (a4a0_b10)
++		(void)rtl837x_phy_bits_write(priv, port, 0xa4a0, BIT(10), 0);
++	if (b896_unlocked)
++		(void)rtl837x_phy_bits_write(priv, port, 0xb896, BIT(0), 1);
++	if (b820_b7)
++		(void)rtl837x_phy_bits_write(priv, port, 0xb820, BIT(7), 0);
++	if (b82e_locked) {
++		(void)rtl837x_phy_write_c45(priv, port, MDIO_MMD_VEND2, 0xa436, 0);
++		(void)rtl837x_phy_write_c45(priv, port, MDIO_MMD_VEND2, 0xa438, 0);
++		(void)rtl837x_phy_bits_write(priv, port, 0xb82e, BIT(0), 0);
++	}
++	if (b820_b4) {
++		(void)rtl837x_phy_write_c45(priv, port, MDIO_MMD_VEND2, 0xa436, 0x8023);
++		(void)rtl837x_phy_write_c45(priv, port, MDIO_MMD_VEND2, 0xa438, 0);
++		(void)rtl837x_phy_bits_write(priv, port, 0xb820, BIT(4), 0);
++	}
++	return ret;
+ }
+ 
+ int rtl837x_internal_phy_patch(struct realtek_priv *priv, u16 phymask)
+--- a/src/rtl8372n.c
++++ b/src/rtl8372n.c
+@@ -484,6 +484,9 @@
+ 	u8 sds_retry_cnt;
+ 	netdev_features_t tx_features_backup;
+ 	bool tx_features_saved;
++	u32 svlan_ctrl_saved;
++	u32 svlan_tpid_saved;
++	bool svlan_regs_saved;
+ 	bool tag_proto_invalid;
+ 	bool pvid_enabled[RTL837X_NUM_PORTS];
+ 	struct rtl8372n_port ports[RTL837X_NUM_PORTS];
+@@ -1113,6 +1116,7 @@
+ 	if (!cpu_dp || cpu_dp->ds != ds)
+ 		return;
+ 
++	guard(mutex)(&priv->sds_lock);
+ 	WRITE_ONCE(chip_data->cpu_port, cpu_dp->index);
+ 	WRITE_ONCE(chip_data->conduit_operational, operational);
+ 	WRITE_ONCE(chip_data->sds_down_cnt, 0);
+@@ -1125,11 +1129,7 @@
+ 		conduit->name);
+ 
+ 	port_priv = &chip_data->ports[cpu_dp->index];
+-	if (!port_priv->have_pcs)
+-		return;
+-
+-	guard(mutex)(&priv->sds_lock);
+-	if (READ_ONCE(priv->stopping) || !READ_ONCE(port_priv->pcs_configured) ||
++	if (!port_priv->have_pcs || !READ_ONCE(port_priv->pcs_configured) ||
+ 	    READ_ONCE(port_priv->interface) == PHY_INTERFACE_MODE_NA)
+ 		return;
+ 
+@@ -1394,7 +1394,6 @@
+ 
+ static int rtl8372n_tag_8021q_vlan_del(struct dsa_switch *ds, int port,
+ 				       u16 vid);
+-static int rtl8372n_tag_8021q_cleanup_partial(struct dsa_switch *ds);
+ 
+ static int rtl8372n_set_tag_rtl(struct dsa_switch *ds)
+ {
+@@ -1452,6 +1451,7 @@
+ static int rtl8372n_set_tag_8021q(struct dsa_switch *ds)
+ {
+ 	struct realtek_priv *priv = ds->priv;
++	struct rtl8372n *chip_data = priv->chip_data;
+ 	u32 val;
+ 	int ret;
+ 
+@@ -1459,6 +1459,22 @@
+ 	if (ret)
+ 		return ret;
+ 
++	if (!chip_data->svlan_regs_saved) {
++		u32 saved_ctrl, saved_tpid;
++
++		ret = regmap_read(priv->map, RTL837X_SVLAN_CTRL_REG, &saved_ctrl);
++		if (ret)
++			return ret;
++
++		ret = regmap_read(priv->map, RTL837X_SVLAN_TPID_REG, &saved_tpid);
++		if (ret)
++			return ret;
++
++		chip_data->svlan_ctrl_saved = saved_ctrl;
++		chip_data->svlan_tpid_saved = saved_tpid;
++		chip_data->svlan_regs_saved = true;
++	}
++
+ 	val = FIELD_PREP(RTL837X_SVLAN_CTRL_PRIORITY_REF_MASK,
+ 			 RTL837X_SVLAN_CTRL_PRIORITY_REF_CTAG) |
+ 	      FIELD_PREP(RTL837X_SVLAN_CTRL_UNTAG_ACTION_MASK,
+@@ -1490,55 +1506,13 @@
+ 			return ret;
+ 	}
+ 
+-	ret = dsa_tag_8021q_register(ds, htons(ETH_P_8021Q));
+-	if (ret) {
+-		int cleanup_ret;
+-
+-		/* 6.6 frees ctx without unwinding VLANs already installed. */
+-		ds->tag_8021q_ctx = NULL;
+-		cleanup_ret = rtl8372n_tag_8021q_cleanup_partial(ds);
+-		if (cleanup_ret) {
+-			struct rtl8372n *chip_data = priv->chip_data;
+-
+-			chip_data->tag_proto_invalid = true;
+-			dev_err(priv->dev,
+-				"failed to clean partial tag_8021q registration: %d\n",
+-				cleanup_ret);
+-		}
+-		return ret;
+-	}
+-
+-	return 0;
+-}
+-
+-static int rtl8372n_tag_8021q_cleanup_partial(struct dsa_switch *ds)
+-{
+-	struct dsa_port *user_dp, *dp;
+-	int first_error = 0;
+-
+-	/* dsa_tag_8021q_setup() configures every user port in sequence. */
+-	dsa_switch_for_each_user_port(user_dp, ds) {
+-		u16 vid = dsa_tag_8021q_standalone_vid(user_dp);
+-
+-		dsa_switch_for_each_port(dp, ds) {
+-			int ret;
+-
+-			if (dsa_port_is_unused(dp))
+-				continue;
+-			if (dsa_port_is_user(dp) && dp != user_dp)
+-				continue;
+-			ret = rtl8372n_tag_8021q_vlan_del(ds, dp->index, vid);
+-			if (ret && !first_error)
+-				first_error = ret;
+-		}
+-	}
+-
+-	return first_error;
++	return dsa_tag_8021q_register(ds, htons(ETH_P_8021Q));
+ }
+ 
+ static int rtl8372n_teardown_tag_8021q(struct dsa_switch *ds)
+ {
+ 	struct realtek_priv *priv = ds->priv;
++	struct rtl8372n *chip_data = priv->chip_data;
+ 	struct dsa_port *dp = NULL;
+ 	int ret;
+ 
+@@ -1558,6 +1532,20 @@
+ 			return ret;
+ 	}
+ 
++	if (chip_data->svlan_regs_saved) {
++		ret = regmap_write(priv->map, RTL837X_SVLAN_TPID_REG,
++				   chip_data->svlan_tpid_saved);
++		if (ret)
++			return ret;
++
++		ret = regmap_write(priv->map, RTL837X_SVLAN_CTRL_REG,
++				   chip_data->svlan_ctrl_saved);
++		if (ret)
++			return ret;
++
++		chip_data->svlan_regs_saved = false;
++	}
++
+ 	return rtl8372n_flush_dynamic_l2(ds);
+ }
+ 
+@@ -2191,8 +2179,9 @@
+ {
+ 	struct realtek_priv *priv = ds->priv;
+ 	u32 len = new_mtu + RTL837X_PORT_MAX_FRAME_OVERHEAD;
+-	u32 val;
+-	int ret;
++	u32 mask = RTL837X_MAC_MAX_LEN_LO_MASK | RTL837X_MAC_MAX_LEN_HI_MASK;
++	u32 old_rx, val;
++	int ret, rb_ret;
+ 
+ 	if (dsa_is_cpu_port(ds, port))
+ 		len += RTL837X_CPU_TAG_OVERHEAD;
+@@ -2200,17 +2189,35 @@
+ 	if (len > RTL837X_MAC_MAX_LEN_MAX)
+ 		return -EINVAL;
+ 
++	ret = regmap_read(priv->map, RTL837X_MAC_MAX_LEN_REG(port), &old_rx);
++	if (ret)
++		return ret;
++
+ 	val = FIELD_PREP(RTL837X_MAC_MAX_LEN_LO_MASK, len) |
+ 	      FIELD_PREP(RTL837X_MAC_MAX_LEN_HI_MASK, len);
+ 	ret = regmap_update_bits(priv->map, RTL837X_MAC_MAX_LEN_REG(port),
+-				 RTL837X_MAC_MAX_LEN_LO_MASK |
+-				 RTL837X_MAC_MAX_LEN_HI_MASK, val);
++				 mask, val);
+ 	if (ret)
+ 		return ret;
+ 
+-	return regmap_update_bits(priv->map, RTL837X_MAC_TX_MAX_LEN_REG(port),
+-				  RTL837X_MAC_MAX_LEN_LO_MASK |
+-				  RTL837X_MAC_MAX_LEN_HI_MASK, val);
++	ret = regmap_update_bits(priv->map, RTL837X_MAC_TX_MAX_LEN_REG(port),
++				 mask, val);
++	if (ret) {
++		rb_ret = regmap_update_bits(priv->map,
++					    RTL837X_MAC_MAX_LEN_REG(port),
++					    mask, old_rx & mask);
++		if (rb_ret)
++			dev_warn(priv->dev,
++				 "port %d TX MTU write failed (%d) and RX MTU rollback failed (%d)\n",
++				 port, ret, rb_ret);
++		else
++			dev_warn(priv->dev,
++				 "port %d TX MTU write failed (%d); restored RX MTU reg\n",
++				 port, ret);
++		return ret;
++	}
++
++	return 0;
+ }
+ 
+ static int rtl8372n_port_max_mtu(struct dsa_switch *ds, int port)
+@@ -2362,16 +2369,47 @@
+ 	return ret;
+ }
+ 
++static bool rtl8372n_standalone_peer_db_present(struct dsa_port *cpu_dp,
++						bool is_mdb,
++						const struct dsa_port *user_dp,
++						const u8 *addr,
++						enum dsa_db_type del_type)
++{
++	const struct list_head *list = is_mdb ? &cpu_dp->mdbs : &cpu_dp->fdbs;
++	struct net_device *br_dev;
++	struct dsa_mac_addr *a;
++
++	lockdep_assert_held(&cpu_dp->addr_lists_lock);
++	if (!user_dp)
++		return false;
++
++	br_dev = (del_type == DSA_DB_PORT) ? dsa_port_bridge_dev_get(user_dp) : NULL;
++	list_for_each_entry(a, list, list) {
++		if (a->vid || !ether_addr_equal(a->addr, addr))
++			continue;
++		if (del_type == DSA_DB_BRIDGE &&
++		    a->db.type == DSA_DB_PORT && a->db.dp == user_dp)
++			return true;
++		if (del_type == DSA_DB_PORT &&
++		    a->db.type == DSA_DB_BRIDGE && br_dev &&
++		    a->db.bridge.dev == br_dev)
++			return true;
++	}
++	return false;
++}
++
+ static void
+ rtl8372n_bridge_l2_purge_port(struct dsa_switch *ds, int port,
+ 			      struct dsa_bridge bridge)
+ {
+ 	struct realtek_priv *priv = ds->priv;
+ 	struct rtl8372n *chip_data = priv->chip_data;
++	struct dsa_port *leaving_dp = dsa_to_port(ds, port);
++	struct dsa_port *cpu_dp = leaving_dp->cpu_dp;
+ 	struct rtl837x_bridge_l2_entry *ent, *tmp;
+ 	struct dsa_port *dp;
+ 	bool has_other_ports = false;
+-	u16 leave_vid = dsa_tag_8021q_standalone_vid(dsa_to_port(ds, port));
++	u16 leave_vid = dsa_tag_8021q_standalone_vid(leaving_dp);
+ 	int ret;
+ 
+ 	/* Exclude the leaving port because port_bridge_join rollback still has dp->bridge set. */
+@@ -2382,21 +2420,37 @@
+ 		}
+ 	}
+ 
++	if (cpu_dp)
++		mutex_lock(&cpu_dp->addr_lists_lock);
+ 	mutex_lock(&priv->lut_lock);
+ 	list_for_each_entry_safe(ent, tmp, &chip_data->bridge_l2_entries, list) {
++		bool skip_leave = false;
++
+ 		if (ent->bridge_num != bridge.num)
+ 			continue;
+-		if (ent->is_mdb)
+-			ret = rtl8372n_port_mdb_del_vid_locked(priv, ent->port,
+-							       ent->addr, leave_vid);
+-		else
+-			ret = rtl8372n_port_fdb_static_del_locked(priv, ent->addr,
+-								  leave_vid);
+-		if (ret)
+-			dev_warn(priv->dev,
+-				 "failed to purge bridge %u %s %pM on port %d vid %u: %d\n",
+-				 bridge.num, ent->is_mdb ? "mdb" : "fdb",
+-				 ent->addr, port, leave_vid, ret);
++		if (cpu_dp) {
++			if (ent->is_mdb && dsa_is_cpu_port(ds, ent->port))
++				skip_leave = rtl8372n_standalone_peer_db_present(
++					cpu_dp, true, leaving_dp, ent->addr,
++					DSA_DB_BRIDGE);
++			else if (!ent->is_mdb)
++				skip_leave = rtl8372n_standalone_peer_db_present(
++					cpu_dp, false, leaving_dp, ent->addr,
++					DSA_DB_BRIDGE);
++		}
++		if (!skip_leave) {
++			if (ent->is_mdb)
++				ret = rtl8372n_port_mdb_del_vid_locked(priv, ent->port,
++								       ent->addr, leave_vid);
++			else
++				ret = rtl8372n_port_fdb_static_del_locked(priv, ent->addr,
++									  leave_vid);
++			if (ret)
++				dev_warn(priv->dev,
++					 "failed to purge bridge %u %s %pM on port %d vid %u: %d\n",
++					 bridge.num, ent->is_mdb ? "mdb" : "fdb",
++					 ent->addr, port, leave_vid, ret);
++		}
+ 
+ 		if (!has_other_ports) {
+ 			list_del(&ent->list);
+@@ -2408,6 +2462,11 @@
+ 				if (dp->index == port ||
+ 				    !dsa_port_offloads_bridge(dp, &bridge))
+ 					continue;
++				if (!ent->is_mdb && cpu_dp &&
++				    rtl8372n_standalone_peer_db_present(
++					cpu_dp, false, dp, ent->addr,
++					DSA_DB_BRIDGE))
++					continue;
+ 				other_vid = dsa_tag_8021q_standalone_vid(dp);
+ 				if (ent->is_mdb)
+ 					ret = rtl8372n_port_mdb_del_vid_locked(priv, port,
+@@ -2426,6 +2485,8 @@
+ 		}
+ 	}
+ 	mutex_unlock(&priv->lut_lock);
++	if (cpu_dp)
++		mutex_unlock(&cpu_dp->addr_lists_lock);
+ }
+ 
+ static int
+@@ -2778,28 +2839,44 @@
+ 		    struct dsa_db db)
+ {
+ 	struct realtek_priv *priv = ds->priv;
++	bool is_cpu = dsa_is_cpu_port(ds, port);
++	struct dsa_port *cpu_dp = NULL;
++	bool lock_cpu_addr = false;
++	bool have_addr_lock;
+ 	int ret;
+ 
+ 	if (db.type != DSA_DB_PORT && db.type != DSA_DB_BRIDGE)
+ 		return -EOPNOTSUPP;
+ 
+-	if (dsa_is_cpu_port(ds, port) &&
++	if (is_cpu &&
+ 	    !(is_8021q_tag(priv->tag_proto) && !vid) &&
+ 	    dsa_fdb_present_in_other_db(ds, port, addr, vid, db))
+ 		return 0;
+ 
+-	if (db.type == DSA_DB_BRIDGE && is_8021q_tag(priv->tag_proto)) {
+-		if (!vid) {
++	if (is_8021q_tag(priv->tag_proto) && !vid) {
++		cpu_dp = is_cpu ? dsa_to_port(ds, port) :
++				  dsa_to_port(ds, port)->cpu_dp;
++		if (is_cpu)
++			lockdep_assert_held(&cpu_dp->addr_lists_lock);
++		else if (cpu_dp && !dsa_is_dsa_port(ds, port))
++			lock_cpu_addr = true;
++		have_addr_lock = is_cpu || lock_cpu_addr;
++
++		if (db.type == DSA_DB_BRIDGE) {
+ 			struct rtl8372n *chip_data = priv->chip_data;
+ 			struct rtl837x_bridge_l2_entry *ent;
+ 			struct dsa_port *dp;
+ 			int err = 0;
+ 
++			if (lock_cpu_addr)
++				mutex_lock(&cpu_dp->addr_lists_lock);
+ 			mutex_lock(&priv->lut_lock);
+ 			ent = rtl8372n_bridge_l2_find_locked(chip_data, db.bridge.num,
+ 							   false, port, addr);
+ 			if (ent && ent->port != port) {
+ 				mutex_unlock(&priv->lut_lock);
++				if (lock_cpu_addr)
++					mutex_unlock(&cpu_dp->addr_lists_lock);
+ 				return 0;
+ 			}
+ 			dsa_switch_for_each_user_port(dp, ds) {
+@@ -2807,6 +2884,10 @@
+ 
+ 				if (!dsa_port_offloads_bridge(dp, &db.bridge))
+ 					continue;
++				if (have_addr_lock && cpu_dp &&
++				    rtl8372n_standalone_peer_db_present(
++					cpu_dp, false, dp, addr, DSA_DB_BRIDGE))
++					continue;
+ 
+ 				standalone_vid = dsa_tag_8021q_standalone_vid(dp);
+ 				ret = rtl8372n_port_fdb_static_del_locked(priv, addr,
+@@ -2819,13 +2900,27 @@
+ 				kfree(ent);
+ 			}
+ 			mutex_unlock(&priv->lut_lock);
++			if (lock_cpu_addr)
++				mutex_unlock(&cpu_dp->addr_lists_lock);
+ 			return err;
+ 		}
+-	}
+ 
+-	if (db.type == DSA_DB_PORT && is_8021q_tag(priv->tag_proto)) {
+-		if (!vid)
+-			vid = dsa_tag_8021q_standalone_vid(db.dp);
++		if (!db.dp)
++			return -EINVAL;
++		if (lock_cpu_addr)
++			mutex_lock(&cpu_dp->addr_lists_lock);
++		if (have_addr_lock && cpu_dp &&
++		    rtl8372n_standalone_peer_db_present(
++			cpu_dp, false, db.dp, addr, DSA_DB_PORT)) {
++			if (lock_cpu_addr)
++				mutex_unlock(&cpu_dp->addr_lists_lock);
++			return 0;
++		}
++		vid = dsa_tag_8021q_standalone_vid(db.dp);
++		ret = rtl8372n_port_fdb_static_del(priv, addr, vid);
++		if (lock_cpu_addr)
++			mutex_unlock(&cpu_dp->addr_lists_lock);
++		return ret;
+ 	}
+ 
+ 	return rtl8372n_port_fdb_static_del(priv, addr, vid);
+@@ -3139,15 +3234,21 @@
+ 		      struct dsa_db db)
+ {
+ 	struct realtek_priv *priv = ds->priv;
++	bool is_cpu = dsa_is_cpu_port(ds, port);
++	struct dsa_port *cpu_dp = NULL;
+ 	struct dsa_port *dp;
+ 	int ret;
+ 
+-	if (dsa_is_cpu_port(ds, port) &&
++	if (is_cpu &&
+ 	    !(is_8021q_tag(priv->tag_proto) && !mdb->vid) &&
+ 	    dsa_mdb_present_in_other_db(ds, port, mdb, db))
+ 		return 0;
+ 
+ 	if (is_8021q_tag(priv->tag_proto) && !mdb->vid) {
++		if (is_cpu) {
++			cpu_dp = dsa_to_port(ds, port);
++			lockdep_assert_held(&cpu_dp->addr_lists_lock);
++		}
+ 		if (db.type == DSA_DB_BRIDGE) {
+ 			struct rtl8372n *chip_data = priv->chip_data;
+ 			struct rtl837x_bridge_l2_entry *ent;
+@@ -3159,6 +3260,11 @@
+ 			dsa_switch_for_each_user_port(dp, ds) {
+ 				if (!dsa_port_offloads_bridge(dp, &db.bridge))
+ 					continue;
++				if (is_cpu && cpu_dp &&
++				    rtl8372n_standalone_peer_db_present(
++					cpu_dp, true, dp, mdb->addr,
++					DSA_DB_BRIDGE))
++					continue;
+ 
+ 				ret = rtl8372n_port_mdb_del_vid_locked(priv, port, mdb->addr,
+ 							dsa_tag_8021q_standalone_vid(dp));
+@@ -3172,9 +3278,16 @@
+ 			mutex_unlock(&priv->lut_lock);
+ 			return err;
+ 		}
+-		if (db.type == DSA_DB_PORT)
++		if (db.type == DSA_DB_PORT) {
++			if (!db.dp)
++				return -EINVAL;
++			if (is_cpu && cpu_dp &&
++			    rtl8372n_standalone_peer_db_present(
++				cpu_dp, true, db.dp, mdb->addr, DSA_DB_PORT))
++				return 0;
+ 			return rtl8372n_port_mdb_del_vid(priv, port, mdb->addr,
+ 							 dsa_tag_8021q_standalone_vid(db.dp));
++		}
+ 		return -EOPNOTSUPP;
+ 	}
+ 
+@@ -3846,7 +3959,7 @@
+ 	struct rtl8372n_port *port_priv;
+ 	struct realtek_priv *priv;
+ 	phy_interface_t iface;
+-	int cpu_port, ret;
++	int cpu_port, c, ret;
+ 	u32 link = 0;
+ 
+ 	cpu_port = READ_ONCE(chip_data->cpu_port);
+@@ -3892,6 +4005,7 @@
+ 		chip_data->sds_down_cnt++;
+ 		if (chip_data->sds_down_cnt >= RTL8372N_SDS_WDOG_DOWN_TICKS) {
+ 			u8 sds_idx = PORT_TO_SERDES_IDX(cpu_port);
++			bool do_reinit = true;
+ 
+ 			chip_data->sds_down_cnt = 0;
+ 			chip_data->sds_retry_cnt++;
+@@ -3901,25 +4015,57 @@
+ 				dev_warn(priv->dev,
+ 					 "CPU port %d SerDes down, soft reset (attempt %u)\n",
+ 					 cpu_port, chip_data->sds_retry_cnt);
+-				(void)rtl837x_serdes_reset_10G(priv, sds_idx);
+-			} else {
++				ret = rtl837x_serdes_reset_10G(priv, sds_idx);
++				if (ret == -EAGAIN) {
++					dev_warn(priv->dev,
++						 "CPU port %d SerDes %u RX disabled, falling back to full re-init\n",
++						 cpu_port, sds_idx);
++				} else {
++					if (ret)
++						dev_warn(priv->dev,
++							 "CPU port %d SerDes %u soft reset failed: %d\n",
++							 cpu_port, sds_idx, ret);
++					do_reinit = false;
++				}
++			}
++			if (do_reinit) {
+ 				unsigned int neg_mode = READ_ONCE(port_priv->neg_mode);
+ 
+ 				dev_warn(priv->dev,
+ 					 "CPU port %d SerDes down, full re-init (attempt %u)\n",
+ 					 cpu_port, chip_data->sds_retry_cnt);
+-				(void)rtl837x_serdes_off(priv, sds_idx);
++				WRITE_ONCE(port_priv->pcs_configured, false);
++				ret = rtl837x_serdes_off(priv, sds_idx);
++				if (ret)
++					dev_warn(priv->dev,
++						 "CPU port %d SerDes %u power-off failed: %d\n",
++						 cpu_port, sds_idx, ret);
+ 				msleep(100);
+-				(void)rtl8372n_sds_pcs_config_locked(port_priv, neg_mode,
++				if (READ_ONCE(priv->stopping)) {
++					mutex_unlock(&priv->sds_lock);
++					return;
++				}
++				if (!READ_ONCE(chip_data->conduit_operational)) {
++					mutex_unlock(&priv->sds_lock);
++					goto rearm;
++				}
++				ret = rtl8372n_sds_pcs_config_locked(port_priv, neg_mode,
+ 								     iface,
+ 								     port_priv->advertising);
++				if (ret) {
++					WRITE_ONCE(port_priv->pcs_configured, false);
++					dev_warn(priv->dev,
++						 "CPU port %d SerDes %u full re-init failed: %d\n",
++						 cpu_port, sds_idx, ret);
++				}
+ 			}
+ 		}
+ 	}
+ 	mutex_unlock(&priv->sds_lock);
+ 
+ rearm:
+-	port_priv = &chip_data->ports[chip_data->cpu_port >= 0 ? chip_data->cpu_port : 0];
++	c = READ_ONCE(chip_data->cpu_port);
++	port_priv = &chip_data->ports[(c >= 0 && c < RTL837X_NUM_PORTS) ? c : 0];
+ 	if (port_priv->priv && !READ_ONCE(port_priv->priv->stopping))
+ 		schedule_delayed_work(&chip_data->sds_wdog, RTL8372N_SDS_WDOG_INTERVAL);
+ }
+@@ -4136,7 +4282,8 @@
+ 	dsa_switch_for_each_available_port(dp, ds) {
+ 		u32 pf = chip_data->chip_info->port_feature[dp->index];
+ 
+-		if (pf & (RTL837X_PORT_FEATURE_INTERNAL |
++		if (pf & (RTL837X_PORT_FEATURE_PORT |
++			  RTL837X_PORT_FEATURE_INTERNAL |
+ 			  RTL837X_PORT_FEATURE_SERDES |
+ 			  RTL837X_PORT_FEATURE_QSXGMII)) {
+ 			ret = regmap_set_bits(priv->map, RTL837X_SMI_GLB_CTRL_REG,
