@@ -1,0 +1,39 @@
+--- a/src/rtl837x_gpio.c
++++ b/src/rtl837x_gpio.c
+@@ -228,18 +228,15 @@
+ 	return 0;
+ }
+ 
+-static int rtl837x_gpiochip_set(struct gpio_chip *gc, unsigned int offset, int value)
++static void rtl837x_gpiochip_set(struct gpio_chip *gc, unsigned int offset, int value)
+ {
+ 	struct rtl837x_gpio *gpio = gpiochip_get_data(gc);
+ 	struct realtek_priv *priv = gpio->priv;
+ 	int ret;
+ 
+ 	ret = rtl837x_gpio_value_set(priv, offset, value);
+-	if (ret) {
++	if (ret)
+ 		dev_err(priv->dev, "gpio(%d): failed to write gpio val %x", offset, ret);
+-		return -EIO;
+-	}
+-	return 0;
+ }
+ 
+ static int rtl837x_gpiochip_get(struct gpio_chip *gc, unsigned int offset)
+--- a/src/rtl837x_led.c
++++ b/src/rtl837x_led.c
+@@ -4,6 +4,13 @@
+  */
+ #include "rtl837x.h"
+ #include "rtl837x_gpio.h"
++
++#ifndef fwnode_for_each_child_node_scoped
++#define fwnode_for_each_child_node_scoped(parent, child) \
++	for (struct fwnode_handle *child __free(fwnode_handle) = \
++		fwnode_get_next_child_node(parent, NULL); \
++	     child; child = fwnode_get_next_child_node(parent, child))
++#endif
+ 
+ /* Global LED pad enable */
+ #define RTL837X_LED_GLB_IO_EN_REG    0x65DC

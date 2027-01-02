@@ -32,5 +32,18 @@
 			status = "okay";
 		};
 	};
-};
 
+	fragment@2 {
+		target-path = "/soc/phy@11e4a000";
+		__overlay__ {
+			mediatek,2port-1lane;
+		};
+	};
+
+	fragment@3 {
+		target-path = "/soc/pcie@11280000";
+		__overlay__ {
+			max-link-width = <1>;
+		};
+	};
+};

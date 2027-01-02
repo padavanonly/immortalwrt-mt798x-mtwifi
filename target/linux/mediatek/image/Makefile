@@ -6,6 +6,11 @@
 include $(TOPDIR)/rules.mk
 include $(INCLUDE_DIR)/image.mk
 
+# Keep the native WED binding for mt76 images.
+ifeq ($(CONFIG_PACKAGE_kmod-mt_wifi7),y)
+  DTS_CPPFLAGS += -DMTK_MTWIFI7
+endif
+
 DEVICE_VARS += NETGEAR_ENC_MODEL NETGEAR_ENC_REGION NETGEAR_ENC_HW_ID_LIST NETGEAR_ENC_MODEL_LIST
 
 loadaddr-$(CONFIG_TARGET_mediatek_mt7622) := 0x44000000

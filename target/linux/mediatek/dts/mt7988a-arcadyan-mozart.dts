@@ -303,6 +303,10 @@
 };
 
 &pcie0 {
+	/delete-property/ wifi-reset-gpios;
+	/delete-property/ wifi-reset-msleep;
+	/delete-property/ wifi-deassert-msleep;
+
 	status = "okay";
 
 	pcie@0,0 {

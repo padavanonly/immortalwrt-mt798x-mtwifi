@@ -93,6 +93,9 @@
 };
 
 &pcie0 {
+	wifi-reset-gpios = <&pio 38 GPIO_ACTIVE_LOW>;
+	wifi-reset-msleep = <100>;
+	wifi-deassert-msleep = <500>;
 	pinctrl-names = "default";
 	pinctrl-0 = <&pcie0_pins>;
 	status = "okay";
