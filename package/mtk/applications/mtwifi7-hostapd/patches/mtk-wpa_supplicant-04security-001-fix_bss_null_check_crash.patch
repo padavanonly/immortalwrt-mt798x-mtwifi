@@ -1,0 +1,26 @@
+Index: hostapd/wpa_supplicant/sme.c
+===================================================================
+--- hostapd.orig/wpa_supplicant/sme.c
++++ hostapd/wpa_supplicant/sme.c
+@@ -174,6 +174,10 @@ static struct wpabuf * sme_auth_build_sa
+ 				wpa_printf(MSG_DEBUG,
+ 		   		"SAE: get empty rsnxe, try to use another non-hidden bss entry(ssid=%s)!", bss->ssid);
+ 				rsnxe = wpa_bss_get_rsnxe(bss);
++			} else {
++				wpa_printf(MSG_DEBUG,
++					"SAE: BSS not available after probe fallback");
++				return NULL;
+ 			}
+ 		}
+ 
+@@ -182,6 +186,10 @@ static struct wpabuf * sme_auth_build_sa
+ 			rsnxe_capa = rsnxe[2 + 4];
+ 		else if (rsnxe && rsnxe[1] >= 1)
+ 			rsnxe_capa = rsnxe[2];
++	} else {
++		wpa_printf(MSG_DEBUG,
++				"SAE: BSS not available, could not find in scan result");
++		return NULL;
+ 	}
+ #ifdef CONFIG_MTK_IEEE80211BE
+ 	ml_set_sae_auth_commit_req_ml_ie(&sae, wpa_s->sme.ext_ie, wpa_s->sme.ext_ie_len);

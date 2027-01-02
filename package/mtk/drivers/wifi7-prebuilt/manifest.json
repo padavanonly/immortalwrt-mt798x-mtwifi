@@ -1,0 +1,747 @@
+{
+  "packages": {
+    "mt7987-be3600.tar.zst": {
+      "sha256": "921081647470e4bfc681a4d5523bd6e90be1d41c1ef772aea4a529052ae9ce7b",
+      "size": 7031128,
+      "soc": "mt7987",
+      "sku": "be3600",
+      "chip": "mt7993",
+      "kernel": "6.12.121",
+      "kernel_config_sha256": "ea54527b34d25267b3ed4fe4e6a5228c56a4886e9f0b088ccbd98ccc2aa22051",
+      "kernel_vermagic": "403c34eccef70d9fff51c03b8c53c187",
+      "profile_sha256": "0039de836fdd07287cda730d6135071d49ac202d9e30e98f4e1838aa4a69aaa3",
+      "modules": {
+        "mtk_warp": {
+          "file": "warp7/mtk_warp_prebuilt.o_shipped",
+          "sha256": "d65d38307ec92de17a1f5d0ad8114f2ac44b6edb3d9552bbe5c669b43ba644fe",
+          "size": 279864,
+          "sections": 23,
+          "relocations": 5350,
+          "symbols": 677
+        },
+        "mt_wifi_osal": {
+          "file": "mt_wifi_osal/mt_wifi_osal_prebuilt.o_shipped",
+          "sha256": "6d31b4e68f2e5ba88ba280a2e1e77ff69ff5f5c935fe3cf4e257ecaa2694b9f1",
+          "size": 279464,
+          "sections": 24,
+          "relocations": 3466,
+          "symbols": 1888
+        },
+        "mt_wifi": {
+          "file": "mt_wifi7/mt_wifi_prebuilt.o_shipped",
+          "sha256": "2649481096a0f5a607fa7d87c02b44680de78ac8499a70c408ee795d43837482",
+          "size": 19302624,
+          "sections": 24,
+          "relocations": 330962,
+          "symbols": 20217
+        },
+        "mtk_hwifi": {
+          "file": "mt_hwifi/mtk_hwifi_prebuilt.o_shipped",
+          "sha256": "b751e5e4382e1174eb789252b6a3cd565d7284d1a2fa3058be2129dc4f5b504a",
+          "size": 209464,
+          "sections": 21,
+          "relocations": 3317,
+          "symbols": 755
+        },
+        "mtk_pci": {
+          "file": "mt_hwifi/mtk_pci_prebuilt.o_shipped",
+          "sha256": "4b82703beb2bc2549186bcceacbf78690cb555399b1c5f02384c4fa4238f3aba",
+          "size": 52656,
+          "sections": 21,
+          "relocations": 592,
+          "symbols": 225
+        },
+        "mtk_wed": {
+          "file": "mt_hwifi/mtk_wed_prebuilt.o_shipped",
+          "sha256": "c86777161fc09e8d4453614f372171f3d5e3d410d2c02a3b3ef96f97b001d39d",
+          "size": 22592,
+          "sections": 17,
+          "relocations": 224,
+          "symbols": 143
+        },
+        "connac_if": {
+          "file": "mt_hwifi/connac_if_prebuilt.o_shipped",
+          "sha256": "5c07de197ea9696558f9fcbda609d254ce923290710c9025aa4b9cf3c51f61bb",
+          "size": 27432,
+          "sections": 18,
+          "relocations": 313,
+          "symbols": 154
+        },
+        "mt7993": {
+          "file": "mt_hwifi/mt7993_prebuilt.o_shipped",
+          "sha256": "624ed94e3bdaf14f90c64c7d96b0f6001ca7457232c759df8ff82e9eaa6ad061",
+          "size": 2638520,
+          "sections": 18,
+          "relocations": 324,
+          "symbols": 134
+        },
+        "mt799b": {
+          "file": "mt_hwifi/mt799b_prebuilt.o_shipped",
+          "sha256": "9aaf2043e521f610cca4be90fbd73e2652e5124b88cdd131a7794d8a354faa99",
+          "size": 20544,
+          "sections": 18,
+          "relocations": 153,
+          "symbols": 81
+        },
+        "mt7993_dbg": {
+          "file": "mt_hwifi/mt7993_dbg_prebuilt.o_shipped",
+          "sha256": "1cf1588d05b76152604c2ddc02304e910dff194b1701f385b67964029e4c9ca6",
+          "size": 20744,
+          "sections": 16,
+          "relocations": 204,
+          "symbols": 70
+        }
+      }
+    },
+    "mt7987-be5040.tar.zst": {
+      "sha256": "1ff483b018619876d10ea2c8ef14a7785d71d42e02a16e299c792bc5a02898f9",
+      "size": 8329643,
+      "soc": "mt7987",
+      "sku": "be5040",
+      "chip": "mt7992",
+      "kernel": "6.12.121",
+      "kernel_config_sha256": "ea54527b34d25267b3ed4fe4e6a5228c56a4886e9f0b088ccbd98ccc2aa22051",
+      "kernel_vermagic": "403c34eccef70d9fff51c03b8c53c187",
+      "profile_sha256": "f23c25c2d761576bbb63458fbc588877a4a4cbe54d31cdb8995da2193e7d4ccc",
+      "modules": {
+        "mtk_warp": {
+          "file": "warp7/mtk_warp_prebuilt.o_shipped",
+          "sha256": "d65d38307ec92de17a1f5d0ad8114f2ac44b6edb3d9552bbe5c669b43ba644fe",
+          "size": 279864,
+          "sections": 23,
+          "relocations": 5350,
+          "symbols": 677
+        },
+        "mt_wifi_osal": {
+          "file": "mt_wifi_osal/mt_wifi_osal_prebuilt.o_shipped",
+          "sha256": "6d31b4e68f2e5ba88ba280a2e1e77ff69ff5f5c935fe3cf4e257ecaa2694b9f1",
+          "size": 279464,
+          "sections": 24,
+          "relocations": 3466,
+          "symbols": 1888
+        },
+        "mt_wifi": {
+          "file": "mt_wifi7/mt_wifi_prebuilt.o_shipped",
+          "sha256": "b0d9fcc0e3713dfd58b9732637d5d11cf2bd37b3c73aff2c1d93dddd89022b3b",
+          "size": 19104560,
+          "sections": 24,
+          "relocations": 325737,
+          "symbols": 20155
+        },
+        "mtk_hwifi": {
+          "file": "mt_hwifi/mtk_hwifi_prebuilt.o_shipped",
+          "sha256": "b751e5e4382e1174eb789252b6a3cd565d7284d1a2fa3058be2129dc4f5b504a",
+          "size": 209464,
+          "sections": 21,
+          "relocations": 3317,
+          "symbols": 755
+        },
+        "mtk_pci": {
+          "file": "mt_hwifi/mtk_pci_prebuilt.o_shipped",
+          "sha256": "4b82703beb2bc2549186bcceacbf78690cb555399b1c5f02384c4fa4238f3aba",
+          "size": 52656,
+          "sections": 21,
+          "relocations": 592,
+          "symbols": 225
+        },
+        "mtk_wed": {
+          "file": "mt_hwifi/mtk_wed_prebuilt.o_shipped",
+          "sha256": "c86777161fc09e8d4453614f372171f3d5e3d410d2c02a3b3ef96f97b001d39d",
+          "size": 22592,
+          "sections": 17,
+          "relocations": 224,
+          "symbols": 143
+        },
+        "connac_if": {
+          "file": "mt_hwifi/connac_if_prebuilt.o_shipped",
+          "sha256": "5c07de197ea9696558f9fcbda609d254ce923290710c9025aa4b9cf3c51f61bb",
+          "size": 27432,
+          "sections": 18,
+          "relocations": 313,
+          "symbols": 154
+        },
+        "mt7992": {
+          "file": "mt_hwifi/mt7992_prebuilt.o_shipped",
+          "sha256": "0bbcf480d8d737ead25d685991a7caba74c4a3729374fb28c6e9806ca8ec6e6e",
+          "size": 3998912,
+          "sections": 18,
+          "relocations": 339,
+          "symbols": 130
+        },
+        "mt799a": {
+          "file": "mt_hwifi/mt799a_prebuilt.o_shipped",
+          "sha256": "4c24e525213e1730bb06a96d939ce8e6c89d940b146756bffb373f81cb126c86",
+          "size": 19936,
+          "sections": 18,
+          "relocations": 143,
+          "symbols": 76
+        },
+        "mt7992_dbg": {
+          "file": "mt_hwifi/mt7992_dbg_prebuilt.o_shipped",
+          "sha256": "8596b1437595fabffa788cc124d9e17e722ca7a2536b45bdd6b5e3d9fc446f51",
+          "size": 20736,
+          "sections": 16,
+          "relocations": 205,
+          "symbols": 70
+        }
+      }
+    },
+    "mt7987-be7200.tar.zst": {
+      "sha256": "e60f264c931b4e8ca80f397ca81ce532cb16f54825d83467ca1124e9365a5198",
+      "size": 8410860,
+      "soc": "mt7987",
+      "sku": "be7200",
+      "chip": "mt7992",
+      "kernel": "6.12.121",
+      "kernel_config_sha256": "ea54527b34d25267b3ed4fe4e6a5228c56a4886e9f0b088ccbd98ccc2aa22051",
+      "kernel_vermagic": "403c34eccef70d9fff51c03b8c53c187",
+      "profile_sha256": "5d6a8df4f272bf8c6e8d34ff057e34283a6f98d628bd4673c3abb0fc475ba4e4",
+      "modules": {
+        "mtk_warp": {
+          "file": "warp7/mtk_warp_prebuilt.o_shipped",
+          "sha256": "d65d38307ec92de17a1f5d0ad8114f2ac44b6edb3d9552bbe5c669b43ba644fe",
+          "size": 279864,
+          "sections": 23,
+          "relocations": 5350,
+          "symbols": 677
+        },
+        "mt_wifi_osal": {
+          "file": "mt_wifi_osal/mt_wifi_osal_prebuilt.o_shipped",
+          "sha256": "6d31b4e68f2e5ba88ba280a2e1e77ff69ff5f5c935fe3cf4e257ecaa2694b9f1",
+          "size": 279464,
+          "sections": 24,
+          "relocations": 3466,
+          "symbols": 1888
+        },
+        "mt_wifi": {
+          "file": "mt_wifi7/mt_wifi_prebuilt.o_shipped",
+          "sha256": "b0d9fcc0e3713dfd58b9732637d5d11cf2bd37b3c73aff2c1d93dddd89022b3b",
+          "size": 19104560,
+          "sections": 24,
+          "relocations": 325737,
+          "symbols": 20155
+        },
+        "mtk_hwifi": {
+          "file": "mt_hwifi/mtk_hwifi_prebuilt.o_shipped",
+          "sha256": "b751e5e4382e1174eb789252b6a3cd565d7284d1a2fa3058be2129dc4f5b504a",
+          "size": 209464,
+          "sections": 21,
+          "relocations": 3317,
+          "symbols": 755
+        },
+        "mtk_pci": {
+          "file": "mt_hwifi/mtk_pci_prebuilt.o_shipped",
+          "sha256": "4b82703beb2bc2549186bcceacbf78690cb555399b1c5f02384c4fa4238f3aba",
+          "size": 52656,
+          "sections": 21,
+          "relocations": 592,
+          "symbols": 225
+        },
+        "mtk_wed": {
+          "file": "mt_hwifi/mtk_wed_prebuilt.o_shipped",
+          "sha256": "c86777161fc09e8d4453614f372171f3d5e3d410d2c02a3b3ef96f97b001d39d",
+          "size": 22592,
+          "sections": 17,
+          "relocations": 224,
+          "symbols": 143
+        },
+        "connac_if": {
+          "file": "mt_hwifi/connac_if_prebuilt.o_shipped",
+          "sha256": "5c07de197ea9696558f9fcbda609d254ce923290710c9025aa4b9cf3c51f61bb",
+          "size": 27432,
+          "sections": 18,
+          "relocations": 313,
+          "symbols": 154
+        },
+        "mt7992": {
+          "file": "mt_hwifi/mt7992_prebuilt.o_shipped",
+          "sha256": "5ce7675606057d73e39884d512d92b98521e2d69953118c69c4b4b90c6a72269",
+          "size": 4080256,
+          "sections": 18,
+          "relocations": 339,
+          "symbols": 130
+        },
+        "mt799a": {
+          "file": "mt_hwifi/mt799a_prebuilt.o_shipped",
+          "sha256": "4c24e525213e1730bb06a96d939ce8e6c89d940b146756bffb373f81cb126c86",
+          "size": 19936,
+          "sections": 18,
+          "relocations": 143,
+          "symbols": 76
+        },
+        "mt7992_dbg": {
+          "file": "mt_hwifi/mt7992_dbg_prebuilt.o_shipped",
+          "sha256": "8596b1437595fabffa788cc124d9e17e722ca7a2536b45bdd6b5e3d9fc446f51",
+          "size": 20736,
+          "sections": 16,
+          "relocations": 205,
+          "symbols": 70
+        }
+      }
+    },
+    "mt7988-be14000.tar.zst": {
+      "sha256": "1007e1efba9454f2e62597e25797ab292839641d98b86ab2d41bd38aa368d882",
+      "size": 9717671,
+      "soc": "mt7988",
+      "sku": "be14000",
+      "chip": "mt7990",
+      "kernel": "6.12.121",
+      "kernel_config_sha256": "ea54527b34d25267b3ed4fe4e6a5228c56a4886e9f0b088ccbd98ccc2aa22051",
+      "kernel_vermagic": "403c34eccef70d9fff51c03b8c53c187",
+      "profile_sha256": "74804b4c75c37c29a776790ed178e55541d58cf57925f25291a2238319588a92",
+      "modules": {
+        "mtk_warp": {
+          "file": "warp7/mtk_warp_prebuilt.o_shipped",
+          "sha256": "559df7adcacc2f3af708167f6257ec82bd1944437b406c49ad0961e32441f5c3",
+          "size": 417728,
+          "sections": 23,
+          "relocations": 8094,
+          "symbols": 993
+        },
+        "mt_wifi_osal": {
+          "file": "mt_wifi_osal/mt_wifi_osal_prebuilt.o_shipped",
+          "sha256": "6d31b4e68f2e5ba88ba280a2e1e77ff69ff5f5c935fe3cf4e257ecaa2694b9f1",
+          "size": 279464,
+          "sections": 24,
+          "relocations": 3466,
+          "symbols": 1888
+        },
+        "mt_wifi": {
+          "file": "mt_wifi7/mt_wifi_prebuilt.o_shipped",
+          "sha256": "7d525deda28464c757a3974b97f554857ca156cad9f1541c031b0f6d72d7cc0d",
+          "size": 19071888,
+          "sections": 24,
+          "relocations": 325021,
+          "symbols": 20191
+        },
+        "mtk_hwifi": {
+          "file": "mt_hwifi/mtk_hwifi_prebuilt.o_shipped",
+          "sha256": "b751e5e4382e1174eb789252b6a3cd565d7284d1a2fa3058be2129dc4f5b504a",
+          "size": 209464,
+          "sections": 21,
+          "relocations": 3317,
+          "symbols": 755
+        },
+        "mtk_pci": {
+          "file": "mt_hwifi/mtk_pci_prebuilt.o_shipped",
+          "sha256": "4b82703beb2bc2549186bcceacbf78690cb555399b1c5f02384c4fa4238f3aba",
+          "size": 52656,
+          "sections": 21,
+          "relocations": 592,
+          "symbols": 225
+        },
+        "mtk_wed": {
+          "file": "mt_hwifi/mtk_wed_prebuilt.o_shipped",
+          "sha256": "c86777161fc09e8d4453614f372171f3d5e3d410d2c02a3b3ef96f97b001d39d",
+          "size": 22592,
+          "sections": 17,
+          "relocations": 224,
+          "symbols": 143
+        },
+        "connac_if": {
+          "file": "mt_hwifi/connac_if_prebuilt.o_shipped",
+          "sha256": "5c07de197ea9696558f9fcbda609d254ce923290710c9025aa4b9cf3c51f61bb",
+          "size": 27432,
+          "sections": 18,
+          "relocations": 313,
+          "symbols": 154
+        },
+        "mt7990": {
+          "file": "mt_hwifi/mt7990_prebuilt.o_shipped",
+          "sha256": "19e9e76d61a211073f02b1a99cc9355f8947d58a17d799f1e696ea71cc3d9426",
+          "size": 5400128,
+          "sections": 18,
+          "relocations": 270,
+          "symbols": 126
+        },
+        "mt7991": {
+          "file": "mt_hwifi/mt7991_prebuilt.o_shipped",
+          "sha256": "248c9221212adcc5a08fc36f40bfe15fe47164efd4b2a4f669411da1a64ee7ba",
+          "size": 16832,
+          "sections": 18,
+          "relocations": 132,
+          "symbols": 73
+        }
+      }
+    },
+    "mt7988-be3600.tar.zst": {
+      "sha256": "b3099525ece8077b9d97098e216f04a35a4775fd565105d91e1bc6beb383623f",
+      "size": 7066963,
+      "soc": "mt7988",
+      "sku": "be3600",
+      "chip": "mt7993",
+      "kernel": "6.12.121",
+      "kernel_config_sha256": "ea54527b34d25267b3ed4fe4e6a5228c56a4886e9f0b088ccbd98ccc2aa22051",
+      "kernel_vermagic": "403c34eccef70d9fff51c03b8c53c187",
+      "profile_sha256": "adff9e52948dcd878f78da8c2881cf9385d005e499beec637a7ffc4ba5ce3be5",
+      "modules": {
+        "mtk_warp": {
+          "file": "warp7/mtk_warp_prebuilt.o_shipped",
+          "sha256": "559df7adcacc2f3af708167f6257ec82bd1944437b406c49ad0961e32441f5c3",
+          "size": 417728,
+          "sections": 23,
+          "relocations": 8094,
+          "symbols": 993
+        },
+        "mt_wifi_osal": {
+          "file": "mt_wifi_osal/mt_wifi_osal_prebuilt.o_shipped",
+          "sha256": "6d31b4e68f2e5ba88ba280a2e1e77ff69ff5f5c935fe3cf4e257ecaa2694b9f1",
+          "size": 279464,
+          "sections": 24,
+          "relocations": 3466,
+          "symbols": 1888
+        },
+        "mt_wifi": {
+          "file": "mt_wifi7/mt_wifi_prebuilt.o_shipped",
+          "sha256": "2649481096a0f5a607fa7d87c02b44680de78ac8499a70c408ee795d43837482",
+          "size": 19302624,
+          "sections": 24,
+          "relocations": 330962,
+          "symbols": 20217
+        },
+        "mtk_hwifi": {
+          "file": "mt_hwifi/mtk_hwifi_prebuilt.o_shipped",
+          "sha256": "b751e5e4382e1174eb789252b6a3cd565d7284d1a2fa3058be2129dc4f5b504a",
+          "size": 209464,
+          "sections": 21,
+          "relocations": 3317,
+          "symbols": 755
+        },
+        "mtk_pci": {
+          "file": "mt_hwifi/mtk_pci_prebuilt.o_shipped",
+          "sha256": "4b82703beb2bc2549186bcceacbf78690cb555399b1c5f02384c4fa4238f3aba",
+          "size": 52656,
+          "sections": 21,
+          "relocations": 592,
+          "symbols": 225
+        },
+        "mtk_wed": {
+          "file": "mt_hwifi/mtk_wed_prebuilt.o_shipped",
+          "sha256": "c86777161fc09e8d4453614f372171f3d5e3d410d2c02a3b3ef96f97b001d39d",
+          "size": 22592,
+          "sections": 17,
+          "relocations": 224,
+          "symbols": 143
+        },
+        "connac_if": {
+          "file": "mt_hwifi/connac_if_prebuilt.o_shipped",
+          "sha256": "5c07de197ea9696558f9fcbda609d254ce923290710c9025aa4b9cf3c51f61bb",
+          "size": 27432,
+          "sections": 18,
+          "relocations": 313,
+          "symbols": 154
+        },
+        "mt7993": {
+          "file": "mt_hwifi/mt7993_prebuilt.o_shipped",
+          "sha256": "624ed94e3bdaf14f90c64c7d96b0f6001ca7457232c759df8ff82e9eaa6ad061",
+          "size": 2638520,
+          "sections": 18,
+          "relocations": 324,
+          "symbols": 134
+        },
+        "mt799b": {
+          "file": "mt_hwifi/mt799b_prebuilt.o_shipped",
+          "sha256": "9aaf2043e521f610cca4be90fbd73e2652e5124b88cdd131a7794d8a354faa99",
+          "size": 20544,
+          "sections": 18,
+          "relocations": 153,
+          "symbols": 81
+        },
+        "mt7993_dbg": {
+          "file": "mt_hwifi/mt7993_dbg_prebuilt.o_shipped",
+          "sha256": "1cf1588d05b76152604c2ddc02304e910dff194b1701f385b67964029e4c9ca6",
+          "size": 20744,
+          "sections": 16,
+          "relocations": 204,
+          "symbols": 70
+        }
+      }
+    },
+    "mt7988-be5040.tar.zst": {
+      "sha256": "14148bac74d4110235f9c15a159c501718470921186c21f971e72be76916e5d9",
+      "size": 8365641,
+      "soc": "mt7988",
+      "sku": "be5040",
+      "chip": "mt7992",
+      "kernel": "6.12.121",
+      "kernel_config_sha256": "ea54527b34d25267b3ed4fe4e6a5228c56a4886e9f0b088ccbd98ccc2aa22051",
+      "kernel_vermagic": "403c34eccef70d9fff51c03b8c53c187",
+      "profile_sha256": "c2802cd971cdb709a01ee9f96437a31659f4c7546024350f197c4f592710cae0",
+      "modules": {
+        "mtk_warp": {
+          "file": "warp7/mtk_warp_prebuilt.o_shipped",
+          "sha256": "559df7adcacc2f3af708167f6257ec82bd1944437b406c49ad0961e32441f5c3",
+          "size": 417728,
+          "sections": 23,
+          "relocations": 8094,
+          "symbols": 993
+        },
+        "mt_wifi_osal": {
+          "file": "mt_wifi_osal/mt_wifi_osal_prebuilt.o_shipped",
+          "sha256": "6d31b4e68f2e5ba88ba280a2e1e77ff69ff5f5c935fe3cf4e257ecaa2694b9f1",
+          "size": 279464,
+          "sections": 24,
+          "relocations": 3466,
+          "symbols": 1888
+        },
+        "mt_wifi": {
+          "file": "mt_wifi7/mt_wifi_prebuilt.o_shipped",
+          "sha256": "b0d9fcc0e3713dfd58b9732637d5d11cf2bd37b3c73aff2c1d93dddd89022b3b",
+          "size": 19104560,
+          "sections": 24,
+          "relocations": 325737,
+          "symbols": 20155
+        },
+        "mtk_hwifi": {
+          "file": "mt_hwifi/mtk_hwifi_prebuilt.o_shipped",
+          "sha256": "b751e5e4382e1174eb789252b6a3cd565d7284d1a2fa3058be2129dc4f5b504a",
+          "size": 209464,
+          "sections": 21,
+          "relocations": 3317,
+          "symbols": 755
+        },
+        "mtk_pci": {
+          "file": "mt_hwifi/mtk_pci_prebuilt.o_shipped",
+          "sha256": "4b82703beb2bc2549186bcceacbf78690cb555399b1c5f02384c4fa4238f3aba",
+          "size": 52656,
+          "sections": 21,
+          "relocations": 592,
+          "symbols": 225
+        },
+        "mtk_wed": {
+          "file": "mt_hwifi/mtk_wed_prebuilt.o_shipped",
+          "sha256": "c86777161fc09e8d4453614f372171f3d5e3d410d2c02a3b3ef96f97b001d39d",
+          "size": 22592,
+          "sections": 17,
+          "relocations": 224,
+          "symbols": 143
+        },
+        "connac_if": {
+          "file": "mt_hwifi/connac_if_prebuilt.o_shipped",
+          "sha256": "5c07de197ea9696558f9fcbda609d254ce923290710c9025aa4b9cf3c51f61bb",
+          "size": 27432,
+          "sections": 18,
+          "relocations": 313,
+          "symbols": 154
+        },
+        "mt7992": {
+          "file": "mt_hwifi/mt7992_prebuilt.o_shipped",
+          "sha256": "0bbcf480d8d737ead25d685991a7caba74c4a3729374fb28c6e9806ca8ec6e6e",
+          "size": 3998912,
+          "sections": 18,
+          "relocations": 339,
+          "symbols": 130
+        },
+        "mt799a": {
+          "file": "mt_hwifi/mt799a_prebuilt.o_shipped",
+          "sha256": "4c24e525213e1730bb06a96d939ce8e6c89d940b146756bffb373f81cb126c86",
+          "size": 19936,
+          "sections": 18,
+          "relocations": 143,
+          "symbols": 76
+        },
+        "mt7992_dbg": {
+          "file": "mt_hwifi/mt7992_dbg_prebuilt.o_shipped",
+          "sha256": "8596b1437595fabffa788cc124d9e17e722ca7a2536b45bdd6b5e3d9fc446f51",
+          "size": 20736,
+          "sections": 16,
+          "relocations": 205,
+          "symbols": 70
+        }
+      }
+    },
+    "mt7988-be7200.tar.zst": {
+      "sha256": "5ee300e7b9bbbbac13621d9ea8dd491a657cf2879cab1af33eb3cf33a57fbd01",
+      "size": 8448015,
+      "soc": "mt7988",
+      "sku": "be7200",
+      "chip": "mt7992",
+      "kernel": "6.12.121",
+      "kernel_config_sha256": "ea54527b34d25267b3ed4fe4e6a5228c56a4886e9f0b088ccbd98ccc2aa22051",
+      "kernel_vermagic": "403c34eccef70d9fff51c03b8c53c187",
+      "profile_sha256": "3482a4661f7f3fb24e740057144295366f929ec9108a7160d5930d89d0a4263a",
+      "modules": {
+        "mtk_warp": {
+          "file": "warp7/mtk_warp_prebuilt.o_shipped",
+          "sha256": "559df7adcacc2f3af708167f6257ec82bd1944437b406c49ad0961e32441f5c3",
+          "size": 417728,
+          "sections": 23,
+          "relocations": 8094,
+          "symbols": 993
+        },
+        "mt_wifi_osal": {
+          "file": "mt_wifi_osal/mt_wifi_osal_prebuilt.o_shipped",
+          "sha256": "6d31b4e68f2e5ba88ba280a2e1e77ff69ff5f5c935fe3cf4e257ecaa2694b9f1",
+          "size": 279464,
+          "sections": 24,
+          "relocations": 3466,
+          "symbols": 1888
+        },
+        "mt_wifi": {
+          "file": "mt_wifi7/mt_wifi_prebuilt.o_shipped",
+          "sha256": "b0d9fcc0e3713dfd58b9732637d5d11cf2bd37b3c73aff2c1d93dddd89022b3b",
+          "size": 19104560,
+          "sections": 24,
+          "relocations": 325737,
+          "symbols": 20155
+        },
+        "mtk_hwifi": {
+          "file": "mt_hwifi/mtk_hwifi_prebuilt.o_shipped",
+          "sha256": "b751e5e4382e1174eb789252b6a3cd565d7284d1a2fa3058be2129dc4f5b504a",
+          "size": 209464,
+          "sections": 21,
+          "relocations": 3317,
+          "symbols": 755
+        },
+        "mtk_pci": {
+          "file": "mt_hwifi/mtk_pci_prebuilt.o_shipped",
+          "sha256": "4b82703beb2bc2549186bcceacbf78690cb555399b1c5f02384c4fa4238f3aba",
+          "size": 52656,
+          "sections": 21,
+          "relocations": 592,
+          "symbols": 225
+        },
+        "mtk_wed": {
+          "file": "mt_hwifi/mtk_wed_prebuilt.o_shipped",
+          "sha256": "c86777161fc09e8d4453614f372171f3d5e3d410d2c02a3b3ef96f97b001d39d",
+          "size": 22592,
+          "sections": 17,
+          "relocations": 224,
+          "symbols": 143
+        },
+        "connac_if": {
+          "file": "mt_hwifi/connac_if_prebuilt.o_shipped",
+          "sha256": "5c07de197ea9696558f9fcbda609d254ce923290710c9025aa4b9cf3c51f61bb",
+          "size": 27432,
+          "sections": 18,
+          "relocations": 313,
+          "symbols": 154
+        },
+        "mt7992": {
+          "file": "mt_hwifi/mt7992_prebuilt.o_shipped",
+          "sha256": "5ce7675606057d73e39884d512d92b98521e2d69953118c69c4b4b90c6a72269",
+          "size": 4080256,
+          "sections": 18,
+          "relocations": 339,
+          "symbols": 130
+        },
+        "mt799a": {
+          "file": "mt_hwifi/mt799a_prebuilt.o_shipped",
+          "sha256": "4c24e525213e1730bb06a96d939ce8e6c89d940b146756bffb373f81cb126c86",
+          "size": 19936,
+          "sections": 18,
+          "relocations": 143,
+          "symbols": 76
+        },
+        "mt7992_dbg": {
+          "file": "mt_hwifi/mt7992_dbg_prebuilt.o_shipped",
+          "sha256": "8596b1437595fabffa788cc124d9e17e722ca7a2536b45bdd6b5e3d9fc446f51",
+          "size": 20736,
+          "sections": 16,
+          "relocations": 205,
+          "symbols": 70
+        }
+      }
+    }
+  },
+  "shared_objects": {
+    "d65d38307ec92de17a1f5d0ad8114f2ac44b6edb3d9552bbe5c669b43ba644fe": [
+      "mt7987-be3600.tar.zst/mtk_warp",
+      "mt7987-be5040.tar.zst/mtk_warp",
+      "mt7987-be7200.tar.zst/mtk_warp"
+    ],
+    "6d31b4e68f2e5ba88ba280a2e1e77ff69ff5f5c935fe3cf4e257ecaa2694b9f1": [
+      "mt7987-be3600.tar.zst/mt_wifi_osal",
+      "mt7987-be5040.tar.zst/mt_wifi_osal",
+      "mt7987-be7200.tar.zst/mt_wifi_osal",
+      "mt7988-be14000.tar.zst/mt_wifi_osal",
+      "mt7988-be3600.tar.zst/mt_wifi_osal",
+      "mt7988-be5040.tar.zst/mt_wifi_osal",
+      "mt7988-be7200.tar.zst/mt_wifi_osal"
+    ],
+    "2649481096a0f5a607fa7d87c02b44680de78ac8499a70c408ee795d43837482": [
+      "mt7987-be3600.tar.zst/mt_wifi",
+      "mt7988-be3600.tar.zst/mt_wifi"
+    ],
+    "b751e5e4382e1174eb789252b6a3cd565d7284d1a2fa3058be2129dc4f5b504a": [
+      "mt7987-be3600.tar.zst/mtk_hwifi",
+      "mt7987-be5040.tar.zst/mtk_hwifi",
+      "mt7987-be7200.tar.zst/mtk_hwifi",
+      "mt7988-be14000.tar.zst/mtk_hwifi",
+      "mt7988-be3600.tar.zst/mtk_hwifi",
+      "mt7988-be5040.tar.zst/mtk_hwifi",
+      "mt7988-be7200.tar.zst/mtk_hwifi"
+    ],
+    "4b82703beb2bc2549186bcceacbf78690cb555399b1c5f02384c4fa4238f3aba": [
+      "mt7987-be3600.tar.zst/mtk_pci",
+      "mt7987-be5040.tar.zst/mtk_pci",
+      "mt7987-be7200.tar.zst/mtk_pci",
+      "mt7988-be14000.tar.zst/mtk_pci",
+      "mt7988-be3600.tar.zst/mtk_pci",
+      "mt7988-be5040.tar.zst/mtk_pci",
+      "mt7988-be7200.tar.zst/mtk_pci"
+    ],
+    "c86777161fc09e8d4453614f372171f3d5e3d410d2c02a3b3ef96f97b001d39d": [
+      "mt7987-be3600.tar.zst/mtk_wed",
+      "mt7987-be5040.tar.zst/mtk_wed",
+      "mt7987-be7200.tar.zst/mtk_wed",
+      "mt7988-be14000.tar.zst/mtk_wed",
+      "mt7988-be3600.tar.zst/mtk_wed",
+      "mt7988-be5040.tar.zst/mtk_wed",
+      "mt7988-be7200.tar.zst/mtk_wed"
+    ],
+    "5c07de197ea9696558f9fcbda609d254ce923290710c9025aa4b9cf3c51f61bb": [
+      "mt7987-be3600.tar.zst/connac_if",
+      "mt7987-be5040.tar.zst/connac_if",
+      "mt7987-be7200.tar.zst/connac_if",
+      "mt7988-be14000.tar.zst/connac_if",
+      "mt7988-be3600.tar.zst/connac_if",
+      "mt7988-be5040.tar.zst/connac_if",
+      "mt7988-be7200.tar.zst/connac_if"
+    ],
+    "624ed94e3bdaf14f90c64c7d96b0f6001ca7457232c759df8ff82e9eaa6ad061": [
+      "mt7987-be3600.tar.zst/mt7993",
+      "mt7988-be3600.tar.zst/mt7993"
+    ],
+    "9aaf2043e521f610cca4be90fbd73e2652e5124b88cdd131a7794d8a354faa99": [
+      "mt7987-be3600.tar.zst/mt799b",
+      "mt7988-be3600.tar.zst/mt799b"
+    ],
+    "1cf1588d05b76152604c2ddc02304e910dff194b1701f385b67964029e4c9ca6": [
+      "mt7987-be3600.tar.zst/mt7993_dbg",
+      "mt7988-be3600.tar.zst/mt7993_dbg"
+    ],
+    "b0d9fcc0e3713dfd58b9732637d5d11cf2bd37b3c73aff2c1d93dddd89022b3b": [
+      "mt7987-be5040.tar.zst/mt_wifi",
+      "mt7987-be7200.tar.zst/mt_wifi",
+      "mt7988-be5040.tar.zst/mt_wifi",
+      "mt7988-be7200.tar.zst/mt_wifi"
+    ],
+    "0bbcf480d8d737ead25d685991a7caba74c4a3729374fb28c6e9806ca8ec6e6e": [
+      "mt7987-be5040.tar.zst/mt7992",
+      "mt7988-be5040.tar.zst/mt7992"
+    ],
+    "4c24e525213e1730bb06a96d939ce8e6c89d940b146756bffb373f81cb126c86": [
+      "mt7987-be5040.tar.zst/mt799a",
+      "mt7987-be7200.tar.zst/mt799a",
+      "mt7988-be5040.tar.zst/mt799a",
+      "mt7988-be7200.tar.zst/mt799a"
+    ],
+    "8596b1437595fabffa788cc124d9e17e722ca7a2536b45bdd6b5e3d9fc446f51": [
+      "mt7987-be5040.tar.zst/mt7992_dbg",
+      "mt7987-be7200.tar.zst/mt7992_dbg",
+      "mt7988-be5040.tar.zst/mt7992_dbg",
+      "mt7988-be7200.tar.zst/mt7992_dbg"
+    ],
+    "5ce7675606057d73e39884d512d92b98521e2d69953118c69c4b4b90c6a72269": [
+      "mt7987-be7200.tar.zst/mt7992",
+      "mt7988-be7200.tar.zst/mt7992"
+    ],
+    "559df7adcacc2f3af708167f6257ec82bd1944437b406c49ad0961e32441f5c3": [
+      "mt7988-be14000.tar.zst/mtk_warp",
+      "mt7988-be3600.tar.zst/mtk_warp",
+      "mt7988-be5040.tar.zst/mtk_warp",
+      "mt7988-be7200.tar.zst/mtk_warp"
+    ]
+  }
+}

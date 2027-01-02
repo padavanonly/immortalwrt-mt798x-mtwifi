@@ -1,0 +1,23 @@
+Index: hostapd/src/utils/wpa_debug.c
+===================================================================
+--- hostapd.orig/src/utils/wpa_debug.c
++++ hostapd/src/utils/wpa_debug.c
+@@ -69,12 +69,16 @@ static int wpa_to_android_level(int leve
+ void wpa_debug_print_timestamp(void)
+ {
+ #ifndef CONFIG_ANDROID_LOG
+-	struct os_time tv;
++	struct os_reltime tv;
++	int ret;
+ 
+ 	if (!wpa_debug_timestamp)
+ 		return;
+ 
+-	os_get_time(&tv);
++	ret = os_get_reltime(&tv);
++	if (ret != 0)
++		return;
++
+ #ifdef CONFIG_DEBUG_FILE
+ 	if (out_file)
+ 		fprintf(out_file, "%ld.%06u: ", (long) tv.sec,

@@ -1,0 +1,129 @@
+#!/bin/sh /etc/rc.common
+START=07
+
+# The primary PCI function owns the EEPROM. A second lane alone is not
+# a second device. Pair the auxiliary function only with its own primary.
+wifi7_topology() {
+	local pci id aux= main= expected=
+	case "$chip" in
+		mt7990) expected=0x7991 ;;
+		mt7992) expected=0x799a ;;
+		mt7993) expected=0x799b ;;
+		*) return 1 ;;
+	esac
+	for pci in /sys/bus/pci/devices/*; do
+		[ -f "$pci/vendor" ] && [ "$(cat "$pci/vendor")" = 0x14c3 ] || continue
+		id=$(cat "$pci/device")
+		case "$id" in
+			0x7990|0x7992|0x7993)
+				[ -z "$main" ] && [ "$id" = "0x${chip#mt}" ] || return 1
+				main="$pci" ;;
+			0x7991|0x799a|0x799b)
+				[ -z "$aux" ] && [ "$id" = "$expected" ] || return 1
+				aux="mt${id#0x}" ;;
+		esac
+	done
+	[ -n "$main" ] || return 1
+	if [ "$chip" = mt7990 ]; then
+		[ "$soc" = mt7988 ] || return 1
+		[ -z "$aux" ] || option=1
+		printf 'mt7990 option_type=%s rro_enable=1 intr_option_set=0\n' "$option"
+		[ -z "$aux" ] || printf '%s\n' "$aux"
+		return 0
+	fi
+	[ -f "$main/of_node/nvmem-cells" ] || return 1
+	wifi="$main/of_node"
+
+	case "$soc" in
+		mt7987) rro=5; [ "$chip" = mt7992 ] && option=5 ;;
+		mt7988) rro=4 ;;
+		*) return 1 ;;
+	esac
+	if [ -n "$aux" ]; then
+		option=1
+		intr=4
+	fi
+	printf '%s option_type=%s rro_mode=%s intr_option_set=%s\n' "$chip" "$option" "$rro" "$intr"
+	if [ -n "$aux" ]; then
+		printf '%s\n' "$aux"
+	fi
+}
+
+be14_setup() {
+	local src=/etc/wireless/mediatek base radio offset=2
+	local eeprom="$src/MT7990_EEPROM_iFEM233.bin"
+
+	# BE14 always uses the SDK iFEM233 image, independent of DT and Factory.
+	[ "$(wc -c < "$eeprom")" = 7680 ] || return 1
+	cp "$eeprom" "$dir/e2p" || return 1
+	cp "$src/l1profile.template" "$dir/l1profile.dat" || return 1
+	cp "$src/mt7990.b2.dat" "$dir/" || return 1
+
+	# Keep the shared calibration image intact. Give each board its own BSSIDs.
+	. /lib/functions/system.sh
+	read -r base < /sys/class/net/eth0/address || return 1
+	[ "$base" != 00:00:00:00:00:00 ] || return 1
+	base=$(macaddr_setbit_la "$base") || return 1
+	for radio in ra0 rai0 rax0; do
+		macaddr_add "$base" "$offset" > "$dir/$radio.mac" || return 1
+		offset=$((offset + 1))
+	done
+}
+
+boot() {
+	local low= high= base= cid board
+	local dir=/tmp/mtwifi7 wifi chip soc rro option=0 intr=0
+	umask 077
+	mkdir -p "$dir" || return 1
+	rm -f "$dir/modules"
+	read -r chip soc < /etc/wireless/mediatek/hardware || return 1
+	wifi7_topology > "$dir/modules.new" || {
+		logger -t mtwifi7 "Missing or mismatched $chip PCI functions or EEPROM on $soc"
+		return 1
+	}
+	cp /etc/wireless/mediatek/"$chip".b[01].dat "$dir/" || return 1
+	if [ "$chip" = mt7990 ]; then
+		be14_setup || {
+			logger -t mtwifi7 'BE14 requires SDK iFEM233 EEPROM and eth0 MAC'
+			return 1
+		}
+		mv "$dir/modules.new" "$dir/modules"
+		return $?
+	fi
+	board=$(cat /tmp/sysinfo/board_name 2>/dev/null)
+	case "$board" in
+	hiveton,h5000m)
+		. /lib/functions/system.sh
+		cid=$(cat /sys/class/block/mmcblk0/device/cid 2>/dev/null)
+		if [ "${#cid}" -ne 32 ] || ! [ -f /etc/wireless/mediatek/h5000m-eeprom.bin ]; then
+			logger -t mtwifi7 'H5000M requires a readable eMMC CID and BE5040 profile'
+			return 1
+		fi
+		case "$cid" in *[!0-9a-fA-F]*) return 1 ;; esac
+		base=$(macaddr_generate_from_mmc_cid mmcblk0)
+		;;
+	ruijie,rg-be68-ultra|\
+	ruijie,rg-be68-ultra-mod|\
+	ruijie,rg-be72-pro|\
+	ruijie,rg-be72-pro-mod)
+		. /lib/functions/system.sh
+		base=$(mtd_get_mac_ascii product_info ethaddr)
+		;;
+	*) base=auto ;;
+	esac
+	if [ "$base" != auto ]; then
+		[ "${#base}" -eq 17 ] || {
+			logger -t mtwifi7 "Missing base MAC for $board"
+			return 1
+		}
+		low=$(macaddr_add "$base" 2) || return 1
+		high=$(macaddr_add "$base" 3) || return 1
+	fi
+	lua /usr/lib/lua/mtwifi7/nvmem.lua "$wifi" "$chip" "$board" "$low" "$high" \
+		/sys/bus/nvmem/devices/*/of_node/nvmem-layout/*/reg || {
+		logger -t mtwifi7 'Cannot load EEPROM or band MAC addresses from device tree'
+		return 1
+	}
+	# Publish the module list only after all firmware inputs are ready.
+	mv "$dir/modules.new" "$dir/modules"
+}

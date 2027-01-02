@@ -35,3 +35,14 @@ git-src
 .cproject
 .ccache
 .vscode*
+
+# Private Wi-Fi 7 SDK and local build inputs
+/package/mtk/drivers/mt_wifi7/src/
+/package/mtk/drivers/mt_wifi7/patches/
+/package/mtk/drivers/mt_wifi_osal/src/
+/package/mtk/drivers/mt_hwifi/src/
+/package/mtk/drivers/warp7/src/
+/wifi7-private/
+/.config.before-mtwifi*
+/.config.mtwifi7.bak
+/.configbak

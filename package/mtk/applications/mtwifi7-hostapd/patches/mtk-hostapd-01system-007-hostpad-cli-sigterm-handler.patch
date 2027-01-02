@@ -1,0 +1,41 @@
+Index: hostapd/hostapd/hostapd_cli.c
+===================================================================
+--- hostapd.orig/hostapd/hostapd_cli.c
++++ hostapd/hostapd/hostapd_cli.c
+@@ -47,6 +47,7 @@ static char ** list_cmd_list(void);
+ static void hostapd_cli_receive(int sock, void *eloop_ctx, void *sock_ctx);
+ static void update_stations(struct wpa_ctrl *ctrl);
+ static void cli_event(const char *str);
++static int action_terminate = 0;
+ 
+ 
+ static void usage(void)
+@@ -2039,6 +2040,10 @@ static void hostapd_cli_cleanup(void)
+ 	os_program_deinit();
+ }
+ 
++static void hostapd_cli_handle_signal(int sig)
++{
++	action_terminate = 1;
++}
+ 
+ static void hostapd_cli_action(struct wpa_ctrl *ctrl)
+ {
+@@ -2047,10 +2052,16 @@ static void hostapd_cli_action(struct wp
+ 	struct timeval tv;
+ 	char buf[256];
+ 	size_t len;
++	struct sigaction sa;
+ 
+ 	fd = wpa_ctrl_get_fd(ctrl);
++	os_memset(&sa, 0, sizeof(sa));
++	sa.sa_handler = hostapd_cli_handle_signal;
++	if (sigaction(SIGTERM, &sa, NULL) < 0) {
++		perror("sigaction(SIGTERM) failed");
++	}
+ 
+-	while (!hostapd_cli_quit) {
++	while (!hostapd_cli_quit && !action_terminate) {
+ 		FD_ZERO(&rfds);
+ 		FD_SET(fd, &rfds);
+ 		tv.tv_sec = ping_interval;

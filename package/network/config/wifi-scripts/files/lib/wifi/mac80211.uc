@@ -1,5 +1,5 @@
 #!/usr/bin/env ucode
-import { readfile } from "fs";
+import { readfile, realpath } from "fs";
 import * as uci from 'uci';
 
 const bands_order = [ "60G", "6G", "5G", "2G" ];
@@ -32,6 +32,11 @@ function radio_exists(path, macaddr, phy, radio) {
 }
 
 for (let phy_name, phy in board.wlan) {
+	// MT7992 fullmac registers a wiphy but creates its own AP interfaces.
+	// Leave mt7996e and other mac80211 devices on the regular detection path.
+	if (realpath(`/sys/class/ieee80211/${phy_name}/device/driver`) == '/sys/bus/pci/drivers/mt7992')
+		continue;
+
 	let info = phy.info;
 	if (!info || !length(info.bands))
 		continue;

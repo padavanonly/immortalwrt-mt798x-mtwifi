@@ -1,0 +1,33 @@
+--- a/mt_wifi/embedded/fsm/sta_mgmt_sync.c
++++ b/mt_wifi/embedded/fsm/sta_mgmt_sync.c
+@@ -490,14 +490,13 @@
+ 				bUseBGProtection = FALSE;
+ 			}
+ 
+-			if ((wdev->channel <= 14) && (bUseBGProtection != OPSTATUS_TEST_FLAG(pAd, fOP_STATUS_BG_PROTECTION_INUSED))) {
+-				if (bUseBGProtection) {
+-					OPSTATUS_SET_FLAG(pAd, fOP_STATUS_BG_PROTECTION_INUSED);
++			/* The AP and station can have different ERP requirements. */
++			if ((wdev->channel <= 14) &&
++			    bUseBGProtection != !!(wdev->protection & SET_PROTECT(ERP))) {
++				if (bUseBGProtection)
+ 					wdev->protection |= SET_PROTECT(ERP);
+-				} else {
+-					OPSTATUS_CLEAR_FLAG(pAd, fOP_STATUS_BG_PROTECTION_INUSED);
+-					wdev->protection &= ~(SET_PROTECT(ERP));
+-				}
++				else
++					wdev->protection &= ~SET_PROTECT(ERP);
+ 
+ 				HW_SET_PROTECT(pAd, wdev, PROT_PROTOCOL, 0, 0);
+ 				MTWF_DBG(pAd, DBG_CAT_CLIENT, DBG_SUBCAT_ALL, DBG_LVL_INFO,
+--- a/mt_wifi/embedded/fsm/sta_mgmt_cntl.c
++++ b/mt_wifi/embedded/fsm/sta_mgmt_cntl.c
+@@ -3582,7 +3582,6 @@
+ 	 *	2. turn on/off RTS/CTS and/or CTS-to-self protection
+ 	 *	3. short preamble
+ 	 */
+-	OPSTATUS_CLEAR_FLAG(pAd, fOP_STATUS_BG_PROTECTION_INUSED);
+ #ifdef EXT_BUILD_CHANNEL_LIST
+ 
+ 	/* Country IE of the AP will be evaluated and will be used. */

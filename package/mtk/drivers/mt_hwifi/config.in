@@ -1,0 +1,34 @@
+if PACKAGE_kmod-mt_hwifi
+
+config MTK_HWIFI_WED_SUPPORT
+	bool "MT7987/MT7988 WED for MT7990/MT7992/MT7993"
+	depends on MTK_WIFI7_WHNAT_SUPPORT
+
+config MTK_HWIFI_PCI_SUPPORT
+	bool "HWIFI PCIE/AXI Support"
+	default y
+	select PACKAGE_kmod-mtk_pci
+	depends on PACKAGE_kmod-mt_hwifi
+
+config MTK_HWIFI_CONNAC_IF_SUPPORT
+	bool "HWIFI abstraction layer for CONNAC3/5 interface"
+	default y
+	select PACKAGE_kmod-connac_if
+	depends on PACKAGE_kmod-mt_hwifi
+
+config MTK_HWIFI_MT7990
+	bool
+	default y if MTK_WIFI7_BE14000
+	select PACKAGE_kmod-mt7990
+
+config MTK_HWIFI_MT7992
+	bool
+	default y if MTK_WIFI7_BE7200 || MTK_WIFI7_BE5040
+	select PACKAGE_kmod-mt7992
+
+config MTK_HWIFI_MT7993
+	bool
+	default y if MTK_WIFI7_BE3600
+	select PACKAGE_kmod-mt7993
+
+endif

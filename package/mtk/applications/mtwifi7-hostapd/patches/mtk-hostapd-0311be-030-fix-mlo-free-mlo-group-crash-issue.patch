@@ -1,0 +1,23 @@
+Index: hostapd/src/ml/ml_common.c
+===================================================================
+--- hostapd.orig/src/ml/ml_common.c
++++ hostapd/src/ml/ml_common.c
+@@ -788,18 +788,6 @@ int ml_group_deinit(struct hostapd_data
+ 	os_free(ml_group);
+ 	hapd->ml_group = NULL;
+ 
+-	for (i = 0; i < hapd->iface->interfaces->count; i++) {
+-		struct hostapd_iface *iface = hapd->iface->interfaces->iface[i];
+-
+-		for (k = 0; k < iface->num_bss; k++) {
+-			struct hostapd_data *tmp_hapd = iface->bss[k];
+-
+-			if (tmp_hapd && tmp_hapd->ml_group == ml_group) {
+-				tmp_hapd->ml_group = NULL;
+-			}
+-		}
+-	}
+-
+ 	return 0;
+ }
+ 

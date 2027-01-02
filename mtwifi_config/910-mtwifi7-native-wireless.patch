@@ -1,0 +1,317 @@
+--- a/htdocs/luci-static/resources/view/network/wireless.js
++++ b/htdocs/luci-static/resources/view/network/wireless.js
+@@ -116,7 +116,7 @@
+ 
+ function render_network_badge(radioNet) {
+ 	return render_signal_badge(
+-		radioNet.isUp() ? radioNet.getSignalPercent() : -1,
++		(radioNet.isUp() || mtwifi7Active(radioNet)) ? radioNet.getSignalPercent() : -1,
+ 		radioNet.getSignal(), radioNet.getNoise(), false, radioNet.getMode());
+ }
+ 
+@@ -142,11 +142,100 @@
+ 	return node;
+ }
+ 
++const mtwifi7Scan = rpc.declare({
++	object: 'iwinfo', method: 'scan', params: ['device'],
++	nobatch: true, expect: { results: [] }
++});
++
++function mtwifi7Active(net) {
++	return uci.get('wireless', net.getWifiDeviceName(), 'type') === 'mtwifi7' &&
++		net.ubus('dev', 'up') === true && !!net.ubus('net', 'ifname');
++}
++
++function mtwifi7Options(s, dev, net) {
++	const id = net.getWifiDeviceName();
++	dev.taboption('general', MTWifi7FrequencyValue, '_freq', '<br />' + _('Operating frequency'));
++	let o = dev.taboption('advanced', form.Value, 'country', _('Country Code'));
++	o.rmempty = false;
++	o.validate = (section, value) => /^[A-Z]{2}$/.test(value) || _('Use ISO/IEC 3166 alpha2 country codes.');
++	o = dev.taboption('advanced', form.Value, 'txpower', _('Transmit Power') + ' (%)');
++	o.datatype = 'range(1,100)';
++	o.placeholder = '100';
++
++	o = s.option(form.SectionValue, '_interface', form.NamedSection, net.getName(), 'wifi-iface', _('Interface Configuration'));
++	o.modalonly = true;
++	const ap = o.subsection;
++	ap.tab('general', _('General Setup'));
++	ap.tab('encryption', _('Wireless Security'));
++	const enable = ap.taboption('general', form.Flag, 'disabled', _('Enable'));
++	enable.enabled = '0';
++	enable.disabled = '1';
++	enable.default = '0';
++	enable.rmempty = false;
++	enable.cfgvalue = () => net.get('disabled') === '1' ||
++		uci.get('wireless', id, 'disabled') === '1' ? '1' : '0';
++	enable.write = function(section, value) {
++		uci.set('wireless', section, 'disabled', value);
++		if (value === '0') uci.unset('wireless', id, 'disabled');
++	};
++	o = ap.taboption('general', form.Value, 'ssid', _('SSID'));
++	o.rmempty = false;
++	o.datatype = 'maxlength(32)';
++	o = ap.taboption('general', widgets.NetworkSelect, 'network', _('Network'));
++	o.novirtual = true;
++	o.rmempty = false;
++	if (net.getMode() === 'sta') {
++		o.exclude = 'lan';
++		o = ap.taboption('general', form.Value, 'bssid', _('BSSID'));
++		o.datatype = 'macaddr';
++	}
++	else {
++		ap.taboption('general', form.Flag, 'hidden', _('Hide <abbr title="Extended Service Set Identifier">ESSID</abbr>'));
++		ap.taboption('general', form.Flag, 'isolate', _('Isolate Clients'));
++	}
++	o = ap.taboption('encryption', form.ListValue, 'encryption', _('Encryption'));
++	o.value('sae', 'WPA3-SAE');
++	if (uci.get('wireless', id, 'band') !== '6g') {
++		o.value('sae-mixed', 'WPA2/WPA3');
++		o.value('psk2', 'WPA2-PSK');
++		o.value('psk2+ccmp', 'WPA2-PSK (CCMP)');
++	}
++	o.rmempty = false;
++	const encryption = o;
++	const pmf = ap.taboption('encryption', form.ListValue, 'ieee80211w', _('802.11w Management Frame Protection'));
++	pmf.value('', _('Automatic'));
++	pmf.value('0', _('Disabled'));
++	pmf.value('1', _('Optional'));
++	pmf.value('2', _('Required'));
++	pmf.validate = function(section, value) {
++		const min = ({ sae: 2, 'sae-mixed': 1 })[encryption.formvalue(section)] || 0;
++		return !value || +value >= min || _('Select automatic or stronger protection for SAE.');
++	};
++	o = ap.taboption('encryption', form.Value, 'key', _('Key'));
++	o.password = true;
++	o.rmempty = false;
++	o.validate = function(section, value) {
++		const size = new TextEncoder().encode(value).length;
++		if (encryption.formvalue(section)?.startsWith('psk2') && /^[0-9a-fA-F]{64}$/.test(value))
++			return true;
++		return (size >= 8 && size <= 63) || _('Use 8 to 63 bytes or a 64-digit hexadecimal WPA2 key.');
++	};
++}
++
++
++function wirelessEncryption(net) {
++	if (mtwifi7Active(net)) {
++		const enc = net.ubus('net', 'config', 'encryption') || net.get('encryption');
++		return ({ sae: 'WPA3-SAE', 'sae-mixed': 'WPA2/WPA3', psk2: 'WPA2-PSK', 'psk2+ccmp': 'WPA2-PSK' })[enc] || '-';
++	}
++	return net.getActiveEncryption() ?? _('None');
++}
++
+ function render_network_status(radioNet) {
+ 	const mode = radioNet.getActiveMode();
+ 	const bssid = radioNet.getActiveBSSID();
+ 	const channel = radioNet.getChannel();
+-	const disabled = (radioNet.get('disabled') == '1' || uci.get('wireless', radioNet.getWifiDeviceName(), 'disabled') == '1');
++	const disabled = !mtwifi7Active(radioNet) && (radioNet.get('disabled') == '1' || uci.get('wireless', radioNet.getWifiDeviceName(), 'disabled') == '1');
+ 	const is_assoc = (bssid && bssid != '00:00:00:00:00:00' && channel && mode != 'Unknown' && !disabled);
+ 	const is_mesh = (radioNet.getMode() == 'mesh');
+ 	const changecount = count_changes(radioNet.getName());
+@@ -164,7 +253,7 @@
+ 		is_mesh ? _('Mesh ID') : _('SSID'), (is_mesh ? radioNet.getMeshID() : radioNet.getSSID()) ?? '?',
+ 		_('Mode'),       mode,
+ 		_('BSSID'),      (!changecount && is_assoc) ? bssid : null,
+-		_('Encryption'), (!changecount && is_assoc) ? radioNet.getActiveEncryption() ?? _('None') : null,
++		_('Encryption'), (!changecount && is_assoc) ? wirelessEncryption(radioNet) : null,
+ 		'',            status_text
+ 	], [ ' | ', E('br') ]);
+ }
+@@ -176,7 +265,7 @@
+ 	const noise = radioNet.getNoise();
+ 	const bssid = radioNet.getActiveBSSID();
+ 	const channel = radioNet.getChannel();
+-	const disabled = (radioNet.get('disabled') == '1');
++	const disabled = !mtwifi7Active(radioNet) && (radioNet.get('disabled') == '1');
+ 	const is_assoc = (bssid && bssid != '00:00:00:00:00:00' && channel && mode != 'Unknown' && !disabled);
+ 
+ 	if (node == null)
+@@ -190,7 +279,7 @@
+ 		_('Mode'),       mode,
+ 		_('SSID'),       radioNet.getSSID() ?? '?',
+ 		_('BSSID'),      is_assoc ? bssid : null,
+-		_('Encryption'), is_assoc ? radioNet.getActiveEncryption() ?? _('None') : null,
++		_('Encryption'), is_assoc ? wirelessEncryption(radioNet) : null,
+ 		_('Channel'),    is_assoc ? `${radioNet.getChannel()} (${radioNet.getFrequency() ?? 0} ${_('GHz')})` : null,
+ 		_('Tx-Power'),   is_assoc ? `${radioNet.getTXPower()} ${_('dBm')}` : null,
+ 		_('Signal'),     is_assoc ? `${radioNet.getSignal()} ${_('dBm')}` : null,
+@@ -621,6 +710,54 @@
+ 	}
+ });
+ 
++// Keep LuCI's native frequency editor and UCI mapping. Each radio has a
++// fixed band per radio and iwinfo cannot query capabilities by UCI name.
++var MTWifi7FrequencyValue = CBIWifiFrequencyValue.extend({
++	load: function(section_id) {
++		const band = uci.get('wireless', section_id, 'band');
++		const low = band === '2g';
++		const channels = band === '6g' ? Array.from({length: 59}, (_, i) => 1 + i * 4) : low ? Array.from({length: 13}, (_, i) => i + 1) :
++			[36, 40, 44, 48, 52, 56, 60, 64, 100, 104, 108, 112, 116, 120, 124, 128,
++			 132, 136, 140, 144, 149, 153, 157, 161, 165];
++		this.channels = { [band]: channels.flatMap(ch => [String(ch), String(ch), { available: true }]) };
++		this.modes = [];
++		this.bands = {};
++		for (const mode of ['', 'n', 'ac', 'ax', 'be']) {
++			if ((low && mode === 'ac') || (band === '6g' && !['ax', 'be'].includes(mode))) continue;
++			this.modes.push(mode, mode ? mode.toUpperCase() : 'Legacy', { available: true });
++			this.bands[mode] = [band, low ? '2.4 GHz' : band === '6g' ? '6 GHz' : '5 GHz', { available: true }];
++		}
++	},
++
++	toggleWifiHTMode: function(elem) {
++		const mode = elem.querySelector('.mode').value;
++		const channel = +elem.querySelector('.channel').value;
++		const width = elem.querySelector('.htmode');
++		const current = +width.value.replace(/^\D+/, '') || 20;
++		const prefix = { n: 'HT', ac: 'VHT', ax: 'HE', be: 'EHT' }[mode];
++		const max = this.channels['6g'] ?
++			(channel > 229 ? 20 : channel > 221 ? 40 : channel > 189 ? 160 : mode === 'be' ? 320 : 160) : !mode || channel === 165 ? 20 :
++			mode === 'n' || this.channels['2g'] ? 40 : channel >= 132 ? 80 : 160;
++		const values = [];
++		for (const bw of [20, 40, 80, 160, 320]) {
++			if (bw <= max)
++				values.push(prefix ? prefix + bw : 'NOHT', bw + ' MHz', { available: true });
++		}
++		this.setValues(width, values);
++		width.value = prefix ? prefix + Math.min(current, max) : 'NOHT';
++	},
++
++	setInitialValues: function(section_id, elem) {
++		CBIWifiFrequencyValue.prototype.setInitialValues.call(this, section_id, elem);
++		this.toggleWifiHTMode(elem);
++		elem.querySelector('.channel').addEventListener('change', () => {
++			this.toggleWifiHTMode(elem);
++			this.map.checkDepends();
++		});
++		return elem;
++	}
++});
++
+ var CBIWifiTxPowerValue = form.ListValue.extend({
+ 	callTxPowerList: rpc.declare({
+ 		object: 'iwinfo',
+@@ -703,7 +840,7 @@
+ 			const badge = row.querySelector('[data-name="_badge"] > div');
+ 			const stat = row.querySelector('[data-name="_stat"]');
+ 			const btns = row.querySelectorAll('.cbi-section-actions button');
+-			const busy = btns[0].classList.contains('spinning') || btns[1].classList.contains('spinning') || btns[2].classList.contains('spinning');
++			const busy = Array.from(btns).some(btn => btn.classList.contains('spinning'));
+ 
+ 			if (radioDev) {
+ 				dom.content(badge, render_radio_badge(radioDev));
+@@ -718,8 +855,8 @@
+ 				dom.content(stat, E('em', _('Device is restarting…')));
+ 
+ 			btns[0].disabled = isReadonlyView || busy;
+-			btns[1].disabled = (isReadonlyView && radioDev) || busy;
+-			btns[2].disabled = isReadonlyView || busy;
++			if (btns[1]) btns[1].disabled = (isReadonlyView && (radioDev || btns.length === 2)) || busy;
++			if (btns[2]) btns[2].disabled = isReadonlyView || busy;
+ 		});
+ 
+ 		const table = document.querySelector('#wifi_assoclist_table');
+@@ -1012,6 +1149,9 @@
+ 				}, this, radioNet);
+ 				o.write = function() {};
+ 
++				if (hwtype === 'mtwifi7')
++					return mtwifi7Options(s, ss, radioNet);
++
+ 				o = ss.taboption('general', form.Button, '_toggle', isDisabled ? _('Wireless network is disabled') : _('Wireless network is enabled'));
+ 				o.inputstyle = isDisabled ? 'apply' : 'reset';
+ 				o.inputtitle = isDisabled ? _('Enable') : _('Disable');
+@@ -2277,7 +2417,11 @@
+ 		};
+ 
+ 		s.handleScanRefresh = function(radioDev, scanCache, table, stop) {
+-			return radioDev.getScanList().then(L.bind(function(results) {
++			const id = radioDev.getName();
++			const mtk = uci.get('wireless', id, 'type') === 'mtwifi7';
++			const band = uci.get('wireless', id, 'band');
++			const scan = mtk ? mtwifi7Scan(({ '2g': 'ra0', '5g': 'rai0', '6g': 'rax0' })[band]) : radioDev.getScanList();
++			return scan.then(L.bind(function(results) {
+ 				const rows = [];
+ 
+ 				for (let r of results)
+@@ -2384,7 +2528,7 @@
+ 			const is_psk = (enc && Array.isArray(enc.wpa) && L.toArray(enc.authentication).some(a => a == 'psk'));
+ 			const is_sae = (enc && Array.isArray(enc.wpa) && L.toArray(enc.authentication).some(a => a == 'sae'));
+ 
+-			if (nameval == null || (passopt && passval == null))
++			if (nameval == null || (passopt && passval == null) || (ssidopt && !ssidval))
+ 				return;
+ 
+ 			let section_id = null;
+@@ -2392,7 +2536,7 @@
+ 			return this.map.save(function() {
+ 				const wifi_sections = uci.sections('wireless', 'wifi-iface');
+ 
+-				if (replopt.formvalue('_new_') == '1') {
++				if (replopt?.formvalue('_new_') == '1') {
+ 					for (let ws of wifi_sections)
+ 						if (ws.device == radioDev.getName())
+ 							uci.remove('wireless', ws['.name']);
+@@ -2408,7 +2552,14 @@
+ 
+ 				const htmodes = radioDev.getHTModes();
+ 
+-				if (bss.vht_operation && htmodes && htmodes.indexOf('VHT20') !== -1) {
++				if (uci.get('wireless', radioDev.getName(), 'type') === 'mtwifi7') {
++					// Keep the AP generation when the upstream advertises older modes.
++					const mode = uci.get('wireless', radioDev.getName(), 'htmode');
++					const max = bss.channel === 165 ? 20 : bss.channel >= 132 ? 80 : 160;
++					if (mode && +mode.replace(/^\D+/, '') > max)
++						uci.set('wireless', radioDev.getName(), 'htmode', mode.replace(/\d+$/, String(max)));
++				}
++				else if (bss.vht_operation && htmodes && htmodes.indexOf('VHT20') !== -1) {
+ 					for (let w = bss.vht_operation.channel_width; w >= 20; w /= 2) {
+ 						if (htmodes.indexOf('VHT'+w) !== -1) {
+ 							uci.set('wireless', radioDev.getName(), 'htmode', 'VHT'+w);
+@@ -2518,12 +2669,28 @@
+ 				]).then(this.renderContents.bind(this));
+ 			};
+ 
+-			if (bss.ssid == null) {
++			if (!bss.ssid) {
+ 				name = s2.option(form.Value, 'ssid', _('Network SSID'), _('The correct SSID must be manually specified when joining a hidden wireless network'));
+ 				name.rmempty = false;
+ 			}
+ 
+-			replace = s2.option(form.Flag, 'replace', _('Replace wireless configuration'), _('Check this option to delete the existing networks from this radio.'));
++			const id = radioDev.getName();
++			if (uci.get('wireless', id, 'type') === 'mtwifi7') {
++				const active = uci.sections('wireless', 'wifi-iface').filter(v => v.device === id && v.disabled !== '1');
++				let reason;
++				if (!active.some(v => v.mode === 'ap') || uci.get('wireless', id, 'disabled') === '1')
++					reason = _('Wireless is disabled');
++				else if (active.some(v => v.mode === 'sta'))
++					reason = _('A configuration for the device "%s" already exists').format(id + ' / STA');
++				else if (bss.mode !== 'Master' || !is_psk || !(enc.wpa.includes(2) || enc.authentication.includes('sae')))
++					reason = _('Not supported') + ' (WPA2-PSK / WPA3-SAE)';
++				if (reason) {
++					ui.addNotification(null, E('p', {}, reason));
++					return;
++				}
++			}
++			else
++				replace = s2.option(form.Flag, 'replace', _('Replace wireless configuration'), _('Check this option to delete the existing networks from this radio.'));
+ 
+ 			name = s2.option(form.Value, 'name', _('Name of the new network'),
+ 				_('Name for OpenWrt network configuration. (No relation to wireless network name/SSID)') + '<br />' +
+@@ -2582,7 +2749,12 @@
+ 			uci.set('wireless', section_id, 'device', radioDev.getName());
+ 			uci.set('wireless', section_id, 'mode', 'ap');
+ 			uci.set('wireless', section_id, 'ssid', 'ImmortalWrt');
+-			uci.set('wireless', section_id, 'encryption', 'none');
++			if (uci.get('wireless', radioDev.getName(), 'type') === 'mtwifi7') {
++				uci.set('wireless', section_id, 'encryption', 'sae');
++				uci.set('wireless', section_id, 'network', 'lan');
++			}
++			else
++				uci.set('wireless', section_id, 'encryption', 'none');
+ 
+ 			m.addedSection = section_id;
+ 			return this.renderMoreOptionsModal(section_id);

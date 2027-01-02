@@ -25,7 +25,7 @@ PKG_KCONFIG:= \
 
 PKG_CONFIG_DEPENDS:=$(foreach c, $(PKG_KCONFIG),$(if $(CONFIG_$c),CONFIG_$(c)))
 
-PKG_CONFIG_DEPENDS += CONFIG_MTK_WHNAT_SUPPORT CONFIG_MTK_CHIP_MT7981
+PKG_CONFIG_DEPENDS += CONFIG_MTK_WIFI7_SKU_TYPE CONFIG_MTK_WARP7_MT7987 CONFIG_MTK_HWIFI_WED_SUPPORT CONFIG_MTK_WHNAT_SUPPORT CONFIG_MTK_CHIP_MT7981
 include $(INCLUDE_DIR)/package.mk
 
 define Package/wifi-profile
@@ -149,3 +149,41 @@ endef
 
 $(eval $(call BuildPackage,wifi-dats))
 $(eval $(call BuildPackage,wifi-profile))
+
+define Package/wifi7-profile
+  SECTION:=net
+  CATEGORY:=MTK Properties
+  VERSION:=2
+  TITLE:=MT7990/MT7992/MT7993 Wi-Fi 7 profiles
+  DEPENDS:=@!PACKAGE_wifi-dats
+endef
+
+WIFI7_CHIP:=$(if $(CONFIG_MTK_WIFI7_BE3600),mt7993,mt7992)
+WIFI7_BANDS:=b0 b1
+ifeq ($(CONFIG_MTK_WIFI7_BE14000),y)
+  WIFI7_CHIP:=mt7990
+  WIFI7_BANDS+=b2
+endif
+WIFI7_DAT:=$(if $(CONFIG_MTK_WIFI7_BE5040),mt7992.5040,$(WIFI7_CHIP))
+
+WIFI7_SRC:=./files/$(WIFI7_DAT)
+
+define Package/wifi7-profile/install
+	$(INSTALL_DIR) $(1)/etc/wireless/mediatek
+	$(foreach suffix,1 $(WIFI7_BANDS),$(INSTALL_DATA) $(WIFI7_SRC)/$(WIFI7_CHIP).$(suffix).dat $(1)/etc/wireless/mediatek/;)
+	$(INSTALL_DATA) ./files/$(WIFI7_CHIP)/*-sku*.dat $(1)/etc/wireless/mediatek/
+	$(if $(CONFIG_MTK_WIFI7_BE14000),$(SED) 's/^\(HT_[RT]xStream\|CCKTxStream\)=.*/\1=2/' $(1)/etc/wireless/mediatek/mt7990.b0.dat)
+	$(if $(CONFIG_MTK_WIFI7_BE14000),$(SED) 's/^\(HT_[RT]xStream\|CCKTxStream\)=.*/\1=3/' $(1)/etc/wireless/mediatek/mt7990.b[12].dat)
+	echo "$(WIFI7_CHIP) $(if $(CONFIG_MTK_WARP7_MT7987),mt7987,mt7988)" > $(1)/etc/wireless/mediatek/hardware
+	$(if $(CONFIG_MTK_HWIFI_WED_SUPPORT),$(SED) 's/^WHNAT=0/WHNAT=1/' $(1)/etc/wireless/mediatek/$(WIFI7_CHIP).1.dat)
+	$(if $(CONFIG_MTK_WIFI7_BE5040),$(INSTALL_DATA) ./files/$(WIFI7_DAT)/MT7991_MT7976_EEPROM_BE5040_iPAiLNA.bin $(1)/etc/wireless/mediatek/h5000m-eeprom.bin)
+	$(if $(CONFIG_MTK_WIFI7_BE14000),$(INSTALL_DATA) ./files/mt7990/MT7990_EEPROM_iFEM233.bin $(1)/etc/wireless/mediatek/)
+	$(INSTALL_DATA) ./files/$(WIFI7_CHIP)/l1profile $(1)/etc/wireless/mediatek/l1profile.template
+	$(LN) /tmp/mtwifi7/l1profile.dat $(1)/etc/wireless/l1profile.dat
+	$(INSTALL_DIR) $(1)/lib/firmware/mediatek
+	$(LN) /tmp/mtwifi7/e2p $(1)/lib/firmware/e2p
+	$(LN) /etc/wireless/l1profile.dat $(1)/lib/firmware/l1profile.dat
+	$(foreach f,$(WIFI7_CHIP).1.dat $(WIFI7_CHIP)-sku.dat $(WIFI7_CHIP)-sku-bf.dat,$(LN) /etc/wireless/mediatek/$(f) $(1)/lib/firmware/mediatek/;)
+	$(foreach band,$(WIFI7_BANDS),$(LN) /tmp/mtwifi7/$(WIFI7_CHIP).$(band).dat $(1)/lib/firmware/mediatek/;)
+endef
+$(eval $(call BuildPackage,wifi7-profile))
