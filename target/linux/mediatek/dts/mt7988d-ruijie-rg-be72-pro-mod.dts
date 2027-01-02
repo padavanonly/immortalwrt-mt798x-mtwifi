@@ -1,0 +1,15 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Based on RuijieNetworksCommunity/MT798X-6.6-24.10 (693e283747b2).
+#include "mt7988d-ruijie-rg-be72-pro.dtsi"
+
+/ {
+	model = "Ruijie RG-BE72 Pro (U-Boot mod)";
+	compatible = "ruijie,rg-be72-pro-mod", "mediatek,mt7988d";
+};
+
+&partitions {
+	partition@780000 {
+		label = "ubi";
+		reg = <0x780000 0xE880000>;
+	};
+};

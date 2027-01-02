@@ -43,7 +43,7 @@ define KernelPackage/mt76-default
 	+@DRIVER_11AC_SUPPORT \
 	+@KERNEL_PAGE_POOL \
 	@!TARGET_uml \
-	@!TARGET_mediatek_filogic
+	@(!TARGET_mediatek_filogic||TARGET_mediatek_filogic_DEVICE_tplink_tl-7dr7299-v1)
 endef
 
 define KernelPackage/mt76

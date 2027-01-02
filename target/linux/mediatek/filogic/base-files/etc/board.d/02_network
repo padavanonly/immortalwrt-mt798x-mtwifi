@@ -75,6 +75,8 @@ mediatek_setup_interfaces()
 	routerich,ax3000|\
 	routerich,ax3000-ubootmod|\
 	routerich,be7200|\
+	ruijie,rg-be68-ultra|\
+	ruijie,rg-be68-ultra-mod|\
 	tenbay,wr3000k|\
 	teralink,tl3020-256mb|\
 	tplink,tl-7dr7250-v1)
@@ -227,12 +229,20 @@ mediatek_setup_interfaces()
 	tplink,be450)
 		ucidef_set_interfaces_lan_wan "lan1 lan2 lan3 eth2" eth1
 		;;
+	ruijie,rg-be72-pro|\
+	ruijie,rg-be72-pro-mod)
+		# The fourth 2.5G port is GMAC1, outside the two DSA switches.
+		ucidef_set_interfaces_lan_wan "lan1 lan2 lan3 eth1 lan5 lan6 lan7 lan8" wan
+		;;
 	tplink,re6000xd)
 		ucidef_set_interface_lan "lan1 lan2 eth1"
 		;;
 	tplink,tl-7dr7230-v1|\
 	tplink,tl-7dr7230-v2)
 		ucidef_set_interfaces_lan_wan "lan1 lan2 lan3 lan4" wan
+		;;
+	tplink,tl-7dr7299-v1)
+		ucidef_set_interfaces_lan_wan "lan1 lan2 lan3 lan4 lan5 lan6 sfp" "eth1"
 		;;
 	xiaomi,mi-router-ax3000t|\
 	xiaomi,mi-router-ax3000t-ubootmod|\
@@ -348,6 +358,14 @@ mediatek_setup_macs()
 		lan_mac=$(mtd_get_mac_ascii factory lanMac)
 		wan_mac=$(macaddr_add "$lan_mac" 1)
 		label_mac=$wan_mac
+		;;
+	ruijie,rg-be68-ultra|\
+	ruijie,rg-be68-ultra-mod|\
+	ruijie,rg-be72-pro|\
+	ruijie,rg-be72-pro-mod)
+		label_mac=$(mtd_get_mac_ascii product_info ethaddr)
+		lan_mac=$label_mac
+		[ -n "$label_mac" ] && wan_mac=$(macaddr_add "$label_mac" 1)
 		;;
 	ruijie,rg-x60-pro)
 		label_mac=$(mtd_get_mac_ascii product_info ethaddr)

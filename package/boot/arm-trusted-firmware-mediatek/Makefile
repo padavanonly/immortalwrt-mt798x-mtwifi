@@ -686,6 +686,16 @@ define Trusted-Firmware-A/mt7988-spim-nand-ubi-ddr4
   USE_UBI:=1
 endef
 
+define Trusted-Firmware-A/mt7988-tplink-tl-7dr7299-comb
+  NAME:=MediaTek MT7988 (SPI-NAND via SPIM)
+  BOOT_DEVICE:=spim-nand
+  BUILD_SUBTARGET:=filogic
+  PLAT:=mt7988
+  DRAM_USE_COMB:=1
+  FIP_OFFSET:=0x580000
+  FIP_SIZE:=0x100000
+endef
+
 TFA_TARGETS:= \
 	mt7622-nor-1ddr \
 	mt7622-nor-2ddr \
@@ -759,6 +769,7 @@ TFA_TARGETS:= \
 	mt7988-sdmmc-comb \
 	mt7988-snand-comb \
 	mt7988-snand-ubi-comb \
+	mt7988-tplink-tl-7dr7299-comb \
 	mt7988-spim-nand-comb \
 	mt7988-spim-nand-ubi-comb \
 	mt7988-spim-nand-ubi-ddr4

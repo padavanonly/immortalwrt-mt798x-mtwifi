@@ -3233,6 +3233,46 @@ define Device/routerich_be7200
 endef
 TARGET_DEVICES += routerich_be7200
 
+define Device/ruijie_be_common
+  DEVICE_VENDOR := Ruijie
+  DEVICE_DTS_DIR := ../dts
+  DEVICE_PACKAGES := kmod-dsa-rtl837x kmod-mt7996e kmod-mt7992-firmware mt7988-wo-firmware
+  KERNEL_IN_UBI := 1
+  IMAGE/sysupgrade.bin := sysupgrade-tar | append-metadata
+endef
+
+define Device/ruijie_rg-be68-ultra
+  $(call Device/ruijie_be_common)
+  DEVICE_MODEL := RG-BE68 Ultra
+  DEVICE_DTS := mt7988d-ruijie-rg-be68-ultra
+endef
+TARGET_DEVICES += ruijie_rg-be68-ultra
+
+define Device/ruijie_rg-be68-ultra-mod
+  $(call Device/ruijie_be_common)
+  DEVICE_MODEL := RG-BE68 Ultra
+  DEVICE_VARIANT := U-Boot mod
+  DEVICE_DTS := mt7988d-ruijie-rg-be68-ultra-mod
+endef
+TARGET_DEVICES += ruijie_rg-be68-ultra-mod
+
+define Device/ruijie_rg-be72-pro
+  $(call Device/ruijie_be_common)
+  DEVICE_MODEL := RG-BE72 Pro
+  DEVICE_DTS := mt7988d-ruijie-rg-be72-pro
+  DEVICE_PACKAGES += mt7988-2p5g-phy-firmware kmod-usb3 automount
+endef
+TARGET_DEVICES += ruijie_rg-be72-pro
+
+define Device/ruijie_rg-be72-pro-mod
+  $(call Device/ruijie_be_common)
+  DEVICE_MODEL := RG-BE72 Pro
+  DEVICE_VARIANT := U-Boot mod
+  DEVICE_DTS := mt7988d-ruijie-rg-be72-pro-mod
+  DEVICE_PACKAGES += mt7988-2p5g-phy-firmware kmod-usb3 automount
+endef
+TARGET_DEVICES += ruijie_rg-be72-pro-mod
+
 define Device/ruijie_rg-x60
   DEVICE_VENDOR := Ruijie
   DEVICE_MODEL := RG-X60
@@ -3519,6 +3559,33 @@ define Device/tplink_tl-7dr7250-v1
   DEVICE_PACKAGES += kmod-phy-airoha-en8811h airoha-en8811h-firmware
 endef
 TARGET_DEVICES += tplink_tl-7dr7250-v1
+
+define Device/tplink_tl-7dr7299-v1
+  DEVICE_VENDOR := TP-Link
+  DEVICE_MODEL := TL-7DR7299
+  DEVICE_VARIANT := v1
+  DEVICE_DTS := mt7988a-tplink-tl-7dr7299-v1
+  DEVICE_DTS_DIR := ../dts
+  DEVICE_DTS_LOADADDR := 0x47f00000
+  DEVICE_PACKAGES := kmod-dsa-rtl837x kmod-sfp kmod-usb3 automount
+  KERNEL_LOADADDR := 0x48000000
+  UBINIZE_OPTS := -E 5
+  BLOCKSIZE := 128k
+  PAGESIZE := 2048
+  KERNEL_IN_UBI := 1
+  UBOOTENV_IN_UBI := 1
+  IMAGES := sysupgrade.itb
+  KERNEL_INITRAMFS_SUFFIX := -recovery.itb
+  KERNEL := kernel-bin | libdeflate-gzip
+  KERNEL_INITRAMFS := kernel-bin | lzma | \
+	fit lzma $$(KDIR)/image-$$(firstword $$(DEVICE_DTS)).dtb with-initrd | pad-to 64k
+  IMAGE/sysupgrade.itb := append-kernel | \
+	fit gzip $$(KDIR)/image-$$(firstword $$(DEVICE_DTS)).dtb external-with-rootfs | append-metadata
+  ARTIFACTS := preloader.bin bl31-uboot.fip
+  ARTIFACT/preloader.bin := mt7988-bl2 tplink-tl-7dr7299-comb
+  ARTIFACT/bl31-uboot.fip := mt7988-bl31-uboot tplink_tl-7dr7299-v1
+endef
+TARGET_DEVICES += tplink_tl-7dr7299-v1
 
 define Device/tplink_tl-xdr-common
   DEVICE_VENDOR := TP-Link
