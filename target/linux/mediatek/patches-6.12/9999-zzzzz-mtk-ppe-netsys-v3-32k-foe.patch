@@ -1,0 +1,247 @@
+Subject: [PATCH] net: mediatek: use 32K FOE tables on NETSYS v3
+
+--- a/drivers/net/ethernet/mediatek/mtk_ppe.h
++++ b/drivers/net/ethernet/mediatek/mtk_ppe.h
+@@ -11,9 +11,8 @@
+ #include "mtk_eth_soc.h"
+ 
+ #define MTK_PPE_EXCEPTION_TAG		0x99
+-#define MTK_PPE_ENTRIES_SHIFT		4
+-#define MTK_PPE_ENTRIES			(1024 << MTK_PPE_ENTRIES_SHIFT)
+-#define MTK_PPE_HASH_MASK		(MTK_PPE_ENTRIES - 1)
++#define MTK_PPE_ENTRIES(ppe)		(1024U << (ppe)->entries_shift)
++#define MTK_PPE_HASH_MASK(ppe)		(MTK_PPE_ENTRIES(ppe) - 1)
+ #define MTK_PPE_WAIT_TIMEOUT_US		1000000
+ 
+ #define MTK_FOE_IB1_UNBIND_TIMESTAMP	GENMASK(7, 0)
+@@ -379,6 +378,7 @@
+ 	char dirname[5];
+ 	bool accounting;
+ 	u8 hash_mode;
++	u8 entries_shift;
+ 
+ 	void *foe_table;
+ 	dma_addr_t foe_phys;
+@@ -386,7 +386,7 @@
+ 	struct mtk_mib_entry *mib_table;
+ 	dma_addr_t mib_phys;
+ 
+-	u16 foe_check_time[MTK_PPE_ENTRIES];
++	u16 *foe_check_time;
+ 	struct hlist_head *foe_flow;
+ 
+ 	struct rhashtable l2_flows;
+@@ -415,7 +415,7 @@
+ 	if (!ppe)
+ 		return;
+ 
+-	if (hash > MTK_PPE_HASH_MASK)
++	if (hash == 0x7fff || hash > MTK_PPE_HASH_MASK(ppe))
+ 		return;
+ 
+ 	now = (u16)jiffies;
+--- a/drivers/net/ethernet/mediatek/mtk_ppe_regs.h
++++ b/drivers/net/ethernet/mediatek/mtk_ppe_regs.h
+@@ -180,7 +180,7 @@
+ 
+ #define MTK_PPE_MIB_SER_CR			0x33C
+ #define MTK_PPE_MIB_SER_CR_ST			BIT(16)
+-#define MTK_PPE_MIB_SER_CR_ADDR			GENMASK(13, 0)
++#define MTK_PPE_MIB_SER_CR_ADDR			GENMASK(14, 0)
+ 
+ #define MTK_PPE_MIB_SER_R0			0x340
+ #define MTK_PPE_MIB_SER_R0_BYTE_CNT_LOW		GENMASK(31, 0)
+--- a/drivers/net/ethernet/mediatek/mtk_ppe.c
++++ b/drivers/net/ethernet/mediatek/mtk_ppe.c
+@@ -357,7 +357,7 @@
+ 		break;
+ 	default:
+ 		WARN_ON_ONCE(1);
+-		return MTK_PPE_HASH_MASK;
++		return U32_MAX;
+ 	}
+ 
+ 	hash = (hv1 & hv2) | ((~hv1) & hv3);
+@@ -407,7 +407,7 @@
+ 		return 0;
+ 	}
+ 
+-	hash &= MTK_PPE_ENTRIES - 1;
++	hash &= MTK_PPE_HASH_MASK(ppe);
+ 
+ 	return hash;
+ }
+@@ -994,7 +994,7 @@
+ 
+ 	spin_lock_bh(&ppe_lock);
+ 	hash = entry->hash;
+-	if (hash >= MTK_PPE_ENTRIES || entry->type != MTK_FLOW_TYPE_L4 ||
++	if (hash >= MTK_PPE_ENTRIES(ppe) || entry->type != MTK_FLOW_TYPE_L4 ||
+ 	    !ppe->accounting || hlist_unhashed(&entry->list))
+ 		goto out;
+ 
+@@ -1125,7 +1125,9 @@
+ 	for (i = 0; i < ARRAY_SIZE(eth->ppe); i++) {
+ 		struct mtk_ppe *ppe = eth->ppe[i];
+ 
+-		for (j = 0; j < MTK_PPE_ENTRIES; j++) {
++		if (!ppe)
++			continue;
++		for (j = 0; j < MTK_PPE_ENTRIES(ppe); j++) {
+ 			struct mtk_foe_entry *entry = mtk_foe_get_entry(ppe, j);
+ 			struct mtk_foe_mac_info *l2 = mtk_foe_entry_l2(eth, entry);
+ 			struct flow_offload_tuple tuple;
+@@ -1396,32 +1398,38 @@
+ 	ppe->index = index;
+ 	ppe->version = eth->soc->offload_version;
+ 	ppe->accounting = accounting;
++	ppe->entries_shift = mtk_is_netsys_v3_or_greater(eth) ? 5 : 4;
++
++	ppe->foe_check_time = devm_kcalloc(dev, MTK_PPE_ENTRIES(ppe),
++					   sizeof(*ppe->foe_check_time), GFP_KERNEL);
++	if (!ppe->foe_check_time)
++		goto err_free_l2_flows;
+ 
+ 	foe = dmam_alloc_coherent(ppe->dev,
+-				  MTK_PPE_ENTRIES * soc->foe_entry_size,
++				  MTK_PPE_ENTRIES(ppe) * soc->foe_entry_size,
+ 				  &ppe->foe_phys, GFP_KERNEL);
+ 	if (!foe)
+ 		goto err_free_l2_flows;
+ 
+-	memset(foe, 0, MTK_PPE_ENTRIES * soc->foe_entry_size);
++	memset(foe, 0, MTK_PPE_ENTRIES(ppe) * soc->foe_entry_size);
+ 	ppe->foe_table = foe;
+ 
+-	foe_flow_size = (MTK_PPE_ENTRIES / soc->hash_offset) *
++	foe_flow_size = (MTK_PPE_ENTRIES(ppe) / soc->hash_offset) *
+ 			sizeof(*ppe->foe_flow);
+ 	ppe->foe_flow = devm_kzalloc(dev, foe_flow_size, GFP_KERNEL);
+ 	if (!ppe->foe_flow)
+ 		goto err_free_l2_flows;
+ 
+ 	if (accounting) {
+-		mib = dmam_alloc_coherent(ppe->dev, MTK_PPE_ENTRIES * sizeof(*mib),
++		mib = dmam_alloc_coherent(ppe->dev, MTK_PPE_ENTRIES(ppe) * sizeof(*mib),
+ 					  &ppe->mib_phys, GFP_KERNEL);
+ 		if (!mib)
+ 			goto err_free_l2_flows;
+ 
+-		memset(mib, 0, MTK_PPE_ENTRIES * sizeof(*mib));
++		memset(mib, 0, MTK_PPE_ENTRIES(ppe) * sizeof(*mib));
+ 		ppe->mib_table = mib;
+ 
+-		acct = devm_kzalloc(dev, MTK_PPE_ENTRIES * sizeof(*acct),
++		acct = devm_kzalloc(dev, MTK_PPE_ENTRIES(ppe) * sizeof(*acct),
+ 				    GFP_KERNEL);
+ 
+ 		if (!acct)
+@@ -1459,13 +1467,13 @@
+ 	int i, k;
+ 
+ 	memset(ppe->foe_table, 0,
+-	       MTK_PPE_ENTRIES * ppe->eth->soc->foe_entry_size);
++	       MTK_PPE_ENTRIES(ppe) * ppe->eth->soc->foe_entry_size);
+ 
+ 	if (!IS_ENABLED(CONFIG_SOC_MT7621))
+ 		return;
+ 
+ 	/* skip all entries that cross the 1024 byte boundary */
+-	for (i = 0; i < MTK_PPE_ENTRIES; i += 128) {
++	for (i = 0; i < MTK_PPE_ENTRIES(ppe); i += 128) {
+ 		for (k = 0; k < ARRAY_SIZE(skip); k++) {
+ 			struct mtk_foe_entry *hwe;
+ 
+@@ -1532,7 +1540,7 @@
+ 			 mtk_is_netsys_v2_or_greater(ppe->eth) ?
+ 			 MTK_PPE_SCAN_MODE_KEEPALIVE_AGE : MTK_PPE_SCAN_MODE_CHECK_AGE) |
+ 	      FIELD_PREP(MTK_PPE_TB_CFG_ENTRY_NUM,
+-			 MTK_PPE_ENTRIES_SHIFT);
++			 ppe->entries_shift);
+ 	if (mtk_is_netsys_v2_or_greater(ppe->eth))
+ 		val |= MTK_PPE_TB_CFG_INFO_SEL |
+ 		       FIELD_PREP(MTK_PPE_TB_CFG_HASH_DBG,
+@@ -1639,7 +1647,7 @@
+ 	if (!ppe)
+ 		return 0;
+ 
+-	for (i = 0; i < MTK_PPE_ENTRIES; i++) {
++	for (i = 0; i < MTK_PPE_ENTRIES(ppe); i++) {
+ 		struct mtk_foe_entry *hwe = mtk_foe_get_entry(ppe, i);
+ 
+ 		hwe->ib1 = FIELD_PREP(MTK_FOE_IB1_STATE,
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -45,7 +45,7 @@
+ {
+ 	struct mtk_foe_entry *foe;
+ 
+-	if (!ppe || !ppe->foe_table || hash == invalid || hash >= MTK_PPE_ENTRIES)
++	if (!ppe || !ppe->foe_table || hash == invalid || hash >= MTK_PPE_ENTRIES(ppe))
+ 		return -EINVAL;
+ 	foe = mtk_foe_get_entry(ppe, hash);
+ 	return FIELD_GET(MTK_FOE_IB1_STATE, READ_ONCE(foe->ib1)) ==
+@@ -125,7 +125,7 @@
+ 	if (meta.reason == MTK_PPE_CPU_REASON_KEEPALIVE_DUP_OLD_HDR) {
+ 		ka = mtk_ka_classify(ppe, meta.entry, 0x7fff);
+ 		skb->ppe_ka = ka > 0;
+-	} else if (ppe && meta.entry != 0x7fff && meta.entry < MTK_PPE_ENTRIES) {
++	} else {
+ 		mtk_ppe_check_skb(ppe, skb, meta.entry);
+ 	}
+ 	rcu_read_unlock();
+--- a/drivers/net/ethernet/mediatek/mtk_ppe_debugfs.c
++++ b/drivers/net/ethernet/mediatek/mtk_ppe_debugfs.c
+@@ -87,7 +87,7 @@
+ 	struct mtk_ppe *ppe = m->private;
+ 	int i;
+ 
+-	for (i = 0; i < MTK_PPE_ENTRIES; i++) {
++	for (i = 0; i < MTK_PPE_ENTRIES(ppe); i++) {
+ 		struct mtk_foe_entry *entry = mtk_foe_get_entry(ppe, i);
+ 		struct mtk_foe_mac_info *l2;
+ 		struct mtk_flow_addr_info ai = {};
+@@ -214,7 +214,7 @@
+ 	/* Readers share a one-second snapshot. Hardware ages slots independently. */
+ 	mutex_lock(&ppe->bind_count_lock);
+ 	if (time_after_eq(jiffies, ppe->bind_count_until)) {
+-		for (i = 0; i < MTK_PPE_ENTRIES; i++) {
++		for (i = 0; i < MTK_PPE_ENTRIES(ppe); i++) {
+ 			struct mtk_foe_entry *entry = mtk_foe_get_entry(ppe, i);
+ 			u32 ib1 = READ_ONCE(entry->ib1);
+ 
+@@ -231,6 +231,15 @@
+ }
+ DEFINE_SHOW_ATTRIBUTE(mtk_ppe_bind_count);
+ 
++static int mtk_ppe_capacity_show(struct seq_file *m, void *private)
++{
++	struct mtk_ppe *ppe = m->private;
++
++	seq_printf(m, "%u\n", MTK_PPE_ENTRIES(ppe));
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(mtk_ppe_capacity);
++
+ int mtk_ppe_debugfs_init(struct mtk_ppe *ppe, int index)
+ {
+ 	struct dentry *root;
+@@ -240,6 +249,7 @@
+ 	mutex_init(&ppe->bind_count_lock);
+ 	ppe->bind_count_until = jiffies;
+ 	root = debugfs_create_dir(ppe->dirname, NULL);
++	debugfs_create_file("capacity", 0444, root, ppe, &mtk_ppe_capacity_fops);
+ 	debugfs_create_file("bind_count", S_IRUGO, root, ppe,
+ 			    &mtk_ppe_bind_count_fops);
+ 	debugfs_create_file("entries", S_IRUGO, root, ppe, &mtk_ppe_debugfs_foe_all_fops);
+--- a/drivers/net/ethernet/mediatek/mtk_ppe_offload.c
++++ b/drivers/net/ethernet/mediatek/mtk_ppe_offload.c
+@@ -545,7 +545,7 @@
+ 	for (i = 0; i < eth->soc->ppe_num; i++) {
+ 		ppe = eth->ppe[i];
+ 
+-		for (j = 0; j < MTK_PPE_ENTRIES; j++) {
++		for (j = 0; j < MTK_PPE_ENTRIES(ppe); j++) {
+ 			hwe = mtk_foe_get_entry(ppe, j);
+ 			state = FIELD_GET(MTK_FOE_IB1_STATE, hwe->ib1);
+ 			pkt_type = mtk_get_ib1_pkt_type(eth, hwe->ib1);

@@ -1,0 +1,25 @@
+Subject: [PATCH] net: ethernet: mediatek: expose 64 QDMA queues on MT7987 and MT7988
+
+Use four pages of 16 queues for the PPE EQOS upload and download
+queue ranges. MT7988D shares the MT7988 Ethernet configuration.
+
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -8412,7 +8412,7 @@ static const struct mtk_soc_data mt7987_
+ 	.required_clks = MT7987_CLKS_BITMAP,
+ 	.required_pctl = false,
+ 	.version = 3,
+-	.num_tx_queues = 16,
++	.num_tx_queues = 64,
+ 	.offload_version = 2,
+ 	.ppe_num = 2,
+ 	.hash_offset = 4,
+@@ -8443,7 +8443,7 @@ static const struct mtk_soc_data mt7988_
+ 	.required_clks = MT7988_CLKS_BITMAP,
+ 	.required_pctl = false,
+ 	.version = 3,
+-	.num_tx_queues = 32,
++	.num_tx_queues = 64,
+ 	.offload_version = 2,
+ 	.ppe_num = 3,
+ 	.hash_offset = 4,

@@ -5,7 +5,6 @@
 IEEE_PATH="/sys/class/ieee80211"
 THERMAL_PATH="/sys/class/thermal"
 DEBUGFS_PATH="/sys/kernel/debug"
-PPE_ENTRIES="16384"
 
 get_mtwifi_temp() {
 	local ifname="$1"
@@ -19,13 +18,24 @@ get_mtwifi_temp() {
 }
 
 get_ppe_info() {
-	local index node count info=""
-	for index in 0 1; do
-		node="$DEBUGFS_PATH/ppe${index}/bind"
-		[ -r "$node" ] || continue
-		count="$(awk 'END {print NR}' "$node" 2>"/dev/null")"
-		[ -n "$count" ] || continue
-		info="${info:+$info, }PPE${index}: ${count}/${PPE_ENTRIES}"
+	local dir index count capacity info=""
+	for dir in "$DEBUGFS_PATH"/ppe[0-9]*; do
+		index="${dir##*/ppe}"
+		case "$index" in *[!0-9]*) continue ;; esac
+		if [ -r "$dir/bind_count" ]; then
+			read -r count < "$dir/bind_count" || continue
+		elif [ -r "$dir/bind" ]; then
+			count="$(awk 'END {print NR}' "$dir/bind" 2>/dev/null)" || continue
+		else
+			continue
+		fi
+		case "$count" in ""|*[!0-9]*) continue ;; esac
+		capacity=""
+		if [ -r "$dir/capacity" ]; then
+			read -r capacity < "$dir/capacity" || capacity=""
+			case "$capacity" in 0|*[!0-9]*) capacity="" ;; esac
+		fi
+		info="${info:+$info, }PPE${index}: ${count}${capacity:+/$capacity}"
 	done
 	echo -n "$info"
 }

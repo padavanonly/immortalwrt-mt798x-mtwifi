@@ -172,7 +172,7 @@
  		entry->ib1 = val;
  
  		val = FIELD_PREP(MTK_FOE_IB2_DEST_PORT_V2, pse_port) |
-@@ -955,19 +982,61 @@
+@@ -955,19 +982,60 @@
  	}
  }
  
@@ -195,7 +195,6 @@
 +	len = mtk_flow_entry_match_len(ppe->eth, &entry->data);
 +	memcpy(&foe, mtk_foe_get_entry(ppe, hash), len);
 +	if (FIELD_GET(MTK_FOE_IB1_STATE, foe.ib1) != MTK_FOE_STATE_BIND ||
-+	    !(foe.ib1 & MTK_FOE_IB1_BIND_KEEPALIVE_V2) ||
 +	    mtk_get_ib1_pkt_type(ppe->eth, foe.ib1) !=
 +	    mtk_get_ib1_pkt_type(ppe->eth, entry->data.ib1) ||
 +	    !mtk_flow_entry_match(ppe->eth, entry, &foe, len))
@@ -238,7 +237,7 @@
  	*idle = __mtk_foe_entry_idle_time(ppe, entry->data.ib1);
  
  	spin_unlock_bh(&ppe_lock);
-@@ -1223,6 +1292,12 @@
+@@ -1223,6 +1291,12 @@
  		    skb->len < 100 && ppe->eth->soc->caps != MT7987_CAPS)
  			goto out;
  
@@ -251,7 +250,7 @@
  		entry->hash = hash;
  		__mtk_foe_entry_commit(ppe, &entry->data, hash);
  		found = true;
-@@ -1448,10 +1523,14 @@
+@@ -1448,10 +1522,14 @@
  	      FIELD_PREP(MTK_PPE_TB_CFG_SEARCH_MISS,
  			 MTK_PPE_SEARCH_MISS_ACTION_FORWARD_BUILD) |
  	      FIELD_PREP(MTK_PPE_TB_CFG_KEEPALIVE,
@@ -268,7 +267,7 @@
  	      FIELD_PREP(MTK_PPE_TB_CFG_ENTRY_NUM,
  			 MTK_PPE_ENTRIES_SHIFT);
  	if (mtk_is_netsys_v2_or_greater(ppe->eth))
-@@ -1497,6 +1576,14 @@
+@@ -1497,6 +1575,14 @@
  	      FIELD_PREP(MTK_PPE_BIND_AGE1_DELTA_TCP, 30);
  	ppe_w32(ppe, MTK_PPE_BIND_AGE1, val);
  
@@ -426,9 +425,9 @@
  	ppe = rcu_dereference(wifi_ppe0);
 -	mtk_ppe_check_skb(ppe, skb, meta.entry);
 +	if (meta.reason == MTK_PPE_CPU_REASON_KEEPALIVE_DUP_OLD_HDR) {
-+		ka = mtk_ka_classify(ppe, meta.entry, 0x3fff);
++		ka = mtk_ka_classify(ppe, meta.entry, 0x7fff);
 +		skb->ppe_ka = ka > 0;
-+	} else if (ppe && meta.entry != 0x3fff && meta.entry < MTK_PPE_ENTRIES) {
++	} else if (ppe && meta.entry != 0x7fff && meta.entry < MTK_PPE_ENTRIES) {
 +		mtk_ppe_check_skb(ppe, skb, meta.entry);
 +	}
  	rcu_read_unlock();

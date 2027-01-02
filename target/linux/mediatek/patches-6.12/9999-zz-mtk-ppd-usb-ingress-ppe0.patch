@@ -1,7 +1,8 @@
 Subject: [PATCH] net: mediatek: inject USB Ethernet ingress into PPE0 via QDMA
 
-Enable with echo +usb0 > /sys/class/net/eth0/ppd on the first GMAC.
-Use -usb0 to detach. Enable before establishing flows. The USB port
+Attach USB Ethernet devices automatically on registration in init_net.
+Write -usb0 or +usb0 to /sys/class/net/eth0/ppd to detach or reattach
+before establishing flows. Overrides last until unregister. The USB port
 must share a hardware flowtable with a working MTK callback. Reserve
 skb mark bit 31 for returned frames. Requires in-band VLAN with DEI
 on QDMA returns. USB egress remains a software path.
@@ -268,10 +269,10 @@ index 2e4e40e..2e37cf9 100644
  void mtk_flow_offload_cleanup(struct mtk_eth *eth, struct list_head *list);
 diff --git a/drivers/net/ethernet/mediatek/mtk_ppd.c b/drivers/net/ethernet/mediatek/mtk_ppd.c
 new file mode 100644
-index 0000000..cc786d7
+index 0000000..a1f8f8b
 --- /dev/null
 +++ b/drivers/net/ethernet/mediatek/mtk_ppd.c
-@@ -0,0 +1,317 @@
+@@ -0,0 +1,331 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/* USB Ethernet ingress via QDMA and PPE0. Internal VLAN VID = ifindex. */
 +#include <linux/etherdevice.h>
@@ -488,9 +489,23 @@ index 0000000..cc786d7
 +static int ppd_event(struct notifier_block *nb, unsigned long event, void *ptr)
 +{
 +	struct mtk_eth *eth = container_of(nb, struct mtk_eth, ppd_nb);
++	struct net_device *dev = netdev_notifier_info_to_dev(ptr);
++	int err;
 +
-+	if (event == NETDEV_UNREGISTER)
-+		ppd_del(eth, netdev_notifier_info_to_dev(ptr));
++	if (!net_eq(dev_net(dev), &init_net))
++		return NOTIFY_DONE;
++
++	switch (event) {
++	case NETDEV_REGISTER:
++		err = ppd_add(eth, dev);
++		if (err && err != -EOPNOTSUPP && err != -EEXIST)
++			netdev_warn(dev, "Failed to attach PPD: %d\n", err);
++		break;
++	case NETDEV_UNREGISTER:
++		ppd_del(eth, dev);
++		break;
++	}
++
 +	return NOTIFY_DONE;
 +}
 +

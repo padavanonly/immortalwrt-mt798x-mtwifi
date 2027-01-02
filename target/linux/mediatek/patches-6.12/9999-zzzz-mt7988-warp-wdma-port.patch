@@ -1,0 +1,44 @@
+--- a/include/linux/mtk_ppe_wifi.h
++++ b/include/linux/mtk_ppe_wifi.h
+@@ -34,5 +34,6 @@
+ 		memcpy(skb->head, &meta, sizeof(meta));
+ }
+ 
++int mtk_ppe_wdma_port_set(u8 idx, bool up);
+ bool mtk_ppe_wifi_rx_check(struct sk_buff *skb);
+ #endif
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -76,6 +76,32 @@
+ 	return ok;
+ }
+ EXPORT_SYMBOL_GPL(mtk_ppe_ka_read);
++
++/* Mirror the native WED port transition when vendor WARP resets DMA. */
++int mtk_ppe_wdma_port_set(u8 idx, bool up)
++{
++	struct mtk_ppe *ppe;
++	int ret = -ENODEV;
++
++	if (idx > 2)
++		return -EINVAL;
++
++	rcu_read_lock();
++	ppe = rcu_dereference(wifi_ppe0);
++	if (ppe && (ppe->eth->soc->caps == MT7988_CAPS ||
++		    (ppe->eth->soc->caps == MT7987_CAPS && idx == 0))) {
++		struct mtk_eth *eth = ppe->eth;
++		unsigned long flags;
++
++		spin_lock_irqsave(&eth->page_lock, flags);
++		mtk_pse_wdma_enable(eth, idx, up);
++		spin_unlock_irqrestore(&eth->page_lock, flags);
++		ret = 0;
++	}
++	rcu_read_unlock();
++	return ret;
++}
++EXPORT_SYMBOL_GPL(mtk_ppe_wdma_port_set);
+ 
+ bool mtk_ppe_wifi_rx_check(struct sk_buff *skb)
+ {

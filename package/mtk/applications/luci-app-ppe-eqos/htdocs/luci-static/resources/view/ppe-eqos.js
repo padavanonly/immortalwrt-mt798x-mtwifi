@@ -193,7 +193,7 @@ return view.extend({
 			const table = stats.querySelector('#ppe-client-stats');
 
 			this.updateStats(table);
-			poll.add(L.bind(this.updateStats, this, table), 1);
+			poll.add(L.bind(this.updateStats, this, table), 4);
 			poll.start();
 			return E([ stats, nodes ]);
 		}, this));

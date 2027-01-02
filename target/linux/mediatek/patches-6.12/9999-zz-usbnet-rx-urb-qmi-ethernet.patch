@@ -1,0 +1,74 @@
+Subject: [PATCH] net: usb: enlarge RX buffers and frame QMI IP packets for PPE
+
+Use 32 KiB RX URBs for QMI and RNDIS. Keep larger negotiated NTBs
+for NCM and MBIM. Give plain QMI IP packets an Ethernet header for
+usbnet to pull before ingress, including when the modem uses raw IP.
+Leave multiplexed traffic and the transmit format unchanged.
+
+--- a/drivers/net/usb/cdc_ncm.c
++++ b/drivers/net/usb/cdc_ncm.c
+@@ -427,8 +427,9 @@
+ 	}
+ 
+ 	/* usbnet use these values for sizing rx queues */
+-	if (dev->rx_urb_size != ctx->rx_max) {
+-		dev->rx_urb_size = ctx->rx_max;
++	val = max_t(u32, ctx->rx_max, 32 * 1024);
++	if (dev->rx_urb_size != val) {
++		dev->rx_urb_size = val;
+ 		if (netif_running(dev->net))
+ 			usbnet_unlink_rx_urbs(dev);
+ 	}
+@@ -980,6 +981,7 @@
+ 	/* must handle MTU changes */
+ 	dev->net->netdev_ops = &cdc_ncm_netdev_ops;
+ 	dev->net->max_mtu = cdc_ncm_max_dgram_size(dev) - cdc_ncm_eth_hlen(dev);
++	dev->rx_urb_size = max_t(u32, ctx->rx_max, 32 * 1024);
+ 
+ 	return 0;
+ 
+--- a/drivers/net/usb/qmi_wwan.c
++++ b/drivers/net/usb/qmi_wwan.c
+@@ -599,19 +599,14 @@
+ 		/* pass along other packets without modifications */
+ 		return 1;
+ 	}
+-	if (rawip) {
+-		skb_reset_mac_header(skb);
+-		skb->dev = dev->net; /* normally set by eth_type_trans */
+-		skb->protocol = proto;
+-		return 1;
+-	}
+-
++
++	/* Keep an Ethernet header behind the IP data for PPE ingress. */
+ 	if (skb_headroom(skb) < ETH_HLEN)
+ 		return 0;
+ 	skb_push(skb, ETH_HLEN);
+ 	skb_reset_mac_header(skb);
+ 	eth_hdr(skb)->h_proto = proto;
+-	eth_zero_addr(eth_hdr(skb)->h_source);
++	ether_addr_copy(eth_hdr(skb)->h_source, default_modem_addr);
+ fix_dest:
+ 	memcpy(eth_hdr(skb)->h_dest, dev->net->dev_addr, ETH_ALEN);
+ 	return 1;
+@@ -842,6 +837,7 @@
+ 	}
+ 	dev->net->netdev_ops = &qmi_wwan_netdev_ops;
+ 	dev->net->sysfs_groups[0] = &qmi_wwan_sysfs_attr_group;
++	dev->rx_urb_size = 32 * 1024;
+ err:
+ 	return status;
+ }
+--- a/drivers/net/usb/rndis_host.c
++++ b/drivers/net/usb/rndis_host.c
+@@ -343,8 +343,7 @@
+ 		goto fail_and_release;
+ 	}
+ 
+-	dev->rx_urb_size = dev->hard_mtu + (dev->maxpacket + 1);
+-	dev->rx_urb_size &= ~(dev->maxpacket - 1);
++	dev->rx_urb_size = 32 * 1024;
+ 	u.init->max_transfer_size = cpu_to_le32(dev->rx_urb_size);
+ 
+ 	net->netdev_ops = &rndis_netdev_ops;

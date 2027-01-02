@@ -1,0 +1,33 @@
+Subject: [PATCH] netfilter: expose queued flow cleanup for Wi-Fi station moves
+
+--- a/include/net/netfilter/nf_flow_table.h
++++ b/include/net/netfilter/nf_flow_table.h
+@@ -301,6 +301,9 @@
+ void nf_flow_table_gc_cleanup(struct nf_flowtable *flowtable,
+ 			      struct net_device *dev);
+ void nf_flow_table_cleanup(struct net_device *dev);
++#if IS_ENABLED(CONFIG_NET_SWITCHDEV)
++void nf_flow_table_cleanup_mac(struct net *net, const u8 *mac);
++#endif
+ void nf_flow_table_cleanup_mac_sync(struct net *net, const u8 *mac);
+ 
+ int nf_flow_table_init(struct nf_flowtable *flow_table);
+--- a/net/netfilter/nf_flow_table_core.c
++++ b/net/netfilter/nf_flow_table_core.c
+@@ -502,7 +502,7 @@
+ /* Queue a teardown of every offloaded flow going to @mac. Callable from atomic
+  * context: the work item does the walking.
+  */
+-static void nf_flow_table_cleanup_mac(struct net *net, const u8 *mac)
++void nf_flow_table_cleanup_mac(struct net *net, const u8 *mac)
+ {
+ 	struct flow_mac_cleanup_work *cleanup;
+ 
+@@ -515,6 +515,7 @@
+ 	INIT_WORK(&cleanup->work, flow_mac_cleanup_work_handler);
+ 	queue_work(flow_mac_cleanup_wq, &cleanup->work);
+ }
++EXPORT_SYMBOL(nf_flow_table_cleanup_mac);
+ 
+ /* br_fdb_update() emits SWITCHDEV_FDB_DEL_TO_DEVICE with the stale port before
+  * it repoints fdb->dst, so this fires on every bridge FDB roam.

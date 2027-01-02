@@ -1,6 +1,0 @@
-#!/bin/sh
-# SPDX-License-Identifier: GPL-2.0-only
-
-[ -x /sbin/smp.sh ] && /sbin/smp.sh
-
-exit 0
